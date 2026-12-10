@@ -1,9 +1,13 @@
 #include "api/HudControlApi.h"
 #include "app/HookLifecycle.h"
+#include "i18n/LanguageStore.h"
+#include "i18n/Translator.h"
 #include "structure/StructureUiState.h"
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
+#include <cstring>
 #include <future>
 #include <iostream>
 #include <limits>
@@ -33,6 +37,9 @@ bool lholoHudControlTestEnabled() {
 }
 int main() {
     using namespace lholo::app::hook_lifecycle;
+    // Production initializes the language store before the menu/HUD API can be
+    // queried; the ABI now reports the active-language label for every slot.
+    lholo::i18n::initLanguageStore();
     auto& state=lholo::structure::detail::StructureUiState::getInstance();
     unsigned checks{},failures{};
     auto check=[&](bool ok,char const* label){++checks;if(!ok){++failures;std::cerr<<label<<'\n';}};
@@ -41,11 +48,25 @@ int main() {
     check(beginEnable(),"enter running");
     check(!lholo_get_hud_control_api_v1(2,&api),"wrong ABI rejected");
     check(lholo_get_hud_control_api_v1(1,&api)&&api.version==1,"acquire actual API");
-    check(api.hotkey_count()==16,"all sixteen persistent slots exposed");
-    for(unsigned id=0;id<16;++id) {
+    check(api.hotkey_count()==lholo::input::kHotkeyCount,"all persistent slots exposed");
+    static constexpr std::array<lholo::i18n::TextKey, lholo::input::kHotkeyCount> labelKeys{
+        lholo::i18n::TextKey::HotkeyOpenMenu,
+        lholo::i18n::TextKey::HotkeyMoveLeft, lholo::i18n::TextKey::HotkeyMoveRight,
+        lholo::i18n::TextKey::HotkeyMoveForward, lholo::i18n::TextKey::HotkeyMoveBackward,
+        lholo::i18n::TextKey::HotkeyMoveUp, lholo::i18n::TextKey::HotkeyMoveDown,
+        lholo::i18n::TextKey::HotkeyLayerIncrease, lholo::i18n::TextKey::HotkeyLayerDecrease,
+        lholo::i18n::TextKey::HotkeyLoadProjection, lholo::i18n::TextKey::HotkeyCloseProjection,
+        lholo::i18n::TextKey::HotkeyToggleManualPlace,
+        lholo::i18n::TextKey::HotkeyOpenPlaced, lholo::i18n::TextKey::HotkeyOpenFiles,
+        lholo::i18n::TextKey::HotkeyOpenVerification, lholo::i18n::TextKey::HotkeyOpenMaterials,
+        lholo::i18n::TextKey::HotkeyToggleEasyPlace, lholo::i18n::TextKey::HotkeyToggleRangePlace,
+        lholo::i18n::TextKey::HotkeyToggleEasyPlaceMulti
+    };
+    for(unsigned id=0;id<lholo::input::kHotkeyCount;++id) {
         HudControlHotkeyV1 value{};value.size=sizeof(value);
         check(api.read_hotkey(id,&value)&&value.id==id&&value.label[0],"slot metadata");
-        check(value.contexts==(id==0||id>=12?3u:1u),"slot contexts");
+        check(std::strcmp(value.label,lholo::i18n::tr(labelKeys[id]))==0,"slot label mapping");
+        check(value.contexts==((id==0||lholo::input::isDirectMenuHotkey(id))?3u:1u),"slot contexts");
         (void)state.consumePendingHotkeyActions();
         check(api.write_hotkey(id,'Q',3,0),"set existing slot");
         check(state.hotkey(id).key=='Q'&&state.hotkey(id).modifiers==3,"native modifiers retained");
@@ -53,7 +74,7 @@ int main() {
         check(api.write_hotkey(id,0,0,1)&&state.hotkey(id).key==0,"clear");
         check(api.write_hotkey(id,0,0,2),"reset");
     }
-    check(!api.write_hotkey(16,'Q',0,0)&&!api.write_hotkey(0,256,0,0)
+    check(!api.write_hotkey(lholo::input::kHotkeyCount,'Q',0,0)&&!api.write_hotkey(0,256,0,0)
         &&!api.write_hotkey(0,'Q',8,0)&&!api.write_hotkey(0,'Q',0,3),"reject malformed bindings");
     check(!api.write_hotkey(0,0x79,0,0)&&!api.write_hotkey(0,0x7A,0,0),"F10/F11 preserved");
     HudControlHotkeyV1 bad{};bad.size=1;

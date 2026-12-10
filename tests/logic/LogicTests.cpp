@@ -25,6 +25,11 @@
 #include "overlay/ImGuiFrameRecovery.h"
 #include "block/BlockPlacementRules.h"
 #include "ManualPlacementChecks.h"
+#include "ProjectionPickBlockChecks.h"
+#include "ProjectionEditChecks.h"
+#include "ProjectionEditDraftChecks.h"
+#include "EasyPlaceTelemetryChecks.h"
+#include "WorldEditChecks.h"
 #include "ManualVerificationChecks.h"
 #include "DirectMenuChecks.h"
 #include "ActiveProjectionChecks.h"
@@ -47,6 +52,7 @@
 #include "projection/core/ProjectionLiquidUv.h"
 #include "projection/core/LiquidReplayRules.h"
 #include "projection/core/ProjectionRules.h"
+#include "projection/ProjectionTypes.h"
 #include "projection/core/ProjectionCoordinateBounds.h"
 #include "projection/world/ProjectionWorldLookup.h"
 #include "render/RenderCameraPosition.h"
@@ -74,6 +80,9 @@
 #include "structure/StructureSession.h"
 #include "structure/ClientViewState.h"
 #include "structure/MaterialTypePresence.h"
+#include "structure/MaterialCountDelta.h"
+#include "structure/MaterialGrabRules.h"
+#include "structure/InventoryCountRules.h"
 #include "ui/VerifierHudConsistency.h"
 #include "structure/LoadIntent.h"
 #include "structure/capture/CaptureBounds.h"
@@ -651,8 +660,11 @@ void testMaterialHudAvailabilityRevision() {
     auto& state = StructureUiState::getInstance();
     state.replaceMaterialHudSnapshot(std::vector<MaterialRequirement>(1), {10});
     auto old = state.materialHudSnapshot();
-    LHOLO_CHECK(state.setMaterialHudAvailability(old.revision, {20}));
+    LHOLO_CHECK(state.setMaterialHudAvailability(old.revision, {20}, false));
     LHOLO_CHECK(state.materialHudSnapshot().available == std::vector<int>{20});
+    LHOLO_CHECK(!state.materialHudSnapshot().availabilityComplete);
+    LHOLO_CHECK(state.setMaterialHudAvailability(old.revision, {20}, true));
+    LHOLO_CHECK(state.materialHudSnapshot().availabilityComplete);
     state.clearMaterialHud();
     LHOLO_CHECK(!state.setMaterialHudAvailability(old.revision, {99}));
     LHOLO_CHECK(state.materialHudSnapshot().available.empty());
@@ -1482,8 +1494,14 @@ void testBundledDefaultConfig() {
     std::string const original{
         std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>{}};
     auto const expected = nlohmann::json::parse(original);
-    LHOLO_CHECK(expected.is_object() && expected.size() == 80);
-    LHOLO_CHECK(expected.value("version", 0) == 13);
+    LHOLO_CHECK(expected.is_object() && expected.size() == 90);
+    LHOLO_CHECK(expected.value("version", 0) == 14);
+    // The multi-placement values are safe only because the persisted route
+    // defaults to Off; they are never consulted by ordinary Easy Place.
+    LHOLO_CHECK(expected.value("placementMode", -1) == 0);
+    LHOLO_CHECK(expected.value("easyPlaceMaxPerTick", 0) == 4);
+    LHOLO_CHECK(expected.value("easyPlaceColumnDepth", 0) == 4);
+    LHOLO_CHECK(expected.value("toggleEasyPlaceMultiHotkey", -1) == 0);
     LHOLO_CHECK(expected.value("lastStructurePath", std::string{"not-empty"}).empty());
     LHOLO_CHECK(expected.value("savedStructurePath", std::string{"not-empty"}).empty());
 
@@ -1547,6 +1565,15 @@ void testSettingsStore() {
     LHOLO_CHECK(settings.guiHotkeyModifiers == 0);
     LHOLO_CHECK(settings.toggleManualHotkey == 0);
     LHOLO_CHECK(settings.toggleManualHotkeyModifiers == 0);
+    LHOLO_CHECK(settings.toggleEasyPlaceHotkey == 0);
+    LHOLO_CHECK(settings.toggleRangePlaceHotkey == 0);
+    LHOLO_CHECK(settings.toggleEasyPlaceMultiHotkey == 0);
+    LHOLO_CHECK(settings.toggleEasyPlaceMultiHotkeyModifiers == 0);
+    LHOLO_CHECK(settings.placementMode == 0);
+    LHOLO_CHECK(settings.easyPlaceMaxPerTick == 4);
+    LHOLO_CHECK(settings.easyPlaceColumnDepth == 4);
+    LHOLO_CHECK(settings.projectionOffsetWheelEnabled);
+    LHOLO_CHECK(settings.projectionOffsetModifiers == 2);
     settings.language = "en_US";
     settings.uiScale = 1.25f;
     LHOLO_CHECK(settings.comparisonStrength == 1.f && settings.correctionOutlineWidth == 1.f);
@@ -1556,6 +1583,15 @@ void testSettingsStore() {
     settings.guiHotkeyModifiers = 1;
     settings.toggleManualHotkey = 'R';
     settings.toggleManualHotkeyModifiers = 0;
+    settings.toggleEasyPlaceHotkey = 'E';
+    settings.toggleEasyPlaceHotkeyModifiers = 1;
+    settings.toggleRangePlaceHotkey = 'G';
+    settings.toggleRangePlaceHotkeyModifiers = 2;
+    settings.toggleEasyPlaceMultiHotkey = 'H';
+    settings.toggleEasyPlaceMultiHotkeyModifiers = 4;
+    settings.placementMode = static_cast<int>(lholo::place::PlacementMode::Range);
+    settings.projectionOffsetWheelEnabled = false;
+    settings.projectionOffsetModifiers = 6;
     settings.directMenuHotkeys = {'P','F','V','M'};
     settings.directMenuHotkeyModifiers = {1,2,4,7};
     settings.hudShowProjectedBlockName = false;
@@ -1566,7 +1602,6 @@ void testSettingsStore() {
     settings.correctionSeeThrough = true;
     settings.materialHudEnabled = true;
     settings.materialHudPosition = 3;
-    settings.altWheelOffsetEnabled = false;
     settings.clientOnlyGrabEnabled = true;
     settings.clientOnlyGrabModifiers = 5;
     settings.moveHotkeys[4] = 0x57; // W
@@ -1578,9 +1613,10 @@ void testSettingsStore() {
         std::ifstream saved(path);
         std::ostringstream contents;
         contents << saved.rdbuf();
-        LHOLO_CHECK(contents.str().find("\"version\": 13") != std::string::npos);
+        LHOLO_CHECK(contents.str().find("\"version\": 14") != std::string::npos);
         LHOLO_CHECK(contents.str().find("\"language\": \"en_US\"") != std::string::npos);
         LHOLO_CHECK(contents.str().find("\"altWheelOffsetEnabled\": false") != std::string::npos);
+        LHOLO_CHECK(contents.str().find("\"projectionOffsetModifiers\": 6") != std::string::npos);
         LHOLO_CHECK(contents.str().find("\"moveUpHotkey\": 87") != std::string::npos);
         // The axis-era move key names are gone from new files; they are only
         // read as a fallback (see the legacy config below).
@@ -1588,8 +1624,15 @@ void testSettingsStore() {
         LHOLO_CHECK(contents.str().find("moveYPlusHotkey") == std::string::npos);
         LHOLO_CHECK(contents.str().find("\"toggleManualHotkey\": 82") != std::string::npos);
         LHOLO_CHECK(contents.str().find("\"toggleManualHotkeyModifiers\": 0") != std::string::npos);
-        LHOLO_CHECK(contents.str().find("toggleEasyHotkey") == std::string::npos);
-        LHOLO_CHECK(contents.str().find("toggleRangeHotkey") == std::string::npos);
+        // The easy/range toggle bindings are a supported feature again and are
+        // written under their explicit names.
+        LHOLO_CHECK(contents.str().find("\"toggleEasyPlaceHotkey\": 69") != std::string::npos);
+        LHOLO_CHECK(contents.str().find("\"toggleEasyPlaceHotkeyModifiers\": 1") != std::string::npos);
+        LHOLO_CHECK(contents.str().find("\"toggleRangePlaceHotkey\": 71") != std::string::npos);
+        LHOLO_CHECK(contents.str().find("\"toggleRangePlaceHotkeyModifiers\": 2") != std::string::npos);
+        LHOLO_CHECK(contents.str().find("\"toggleEasyPlaceMultiHotkey\": 72") != std::string::npos);
+        LHOLO_CHECK(contents.str().find("\"toggleEasyPlaceMultiHotkeyModifiers\": 4") != std::string::npos);
+        LHOLO_CHECK(contents.str().find("\"placementMode\": 2") != std::string::npos);
     }
 
     lholo::settings::Settings loaded;
@@ -1601,6 +1644,13 @@ void testSettingsStore() {
     LHOLO_CHECK(loaded.guiHotkeyModifiers == 1);
     LHOLO_CHECK(loaded.toggleManualHotkey == 'R');
     LHOLO_CHECK(loaded.toggleManualHotkeyModifiers == 0);
+    LHOLO_CHECK(loaded.toggleEasyPlaceHotkey == 'E');
+    LHOLO_CHECK(loaded.toggleEasyPlaceHotkeyModifiers == 1);
+    LHOLO_CHECK(loaded.toggleRangePlaceHotkey == 'G');
+    LHOLO_CHECK(loaded.toggleRangePlaceHotkeyModifiers == 2);
+    LHOLO_CHECK(loaded.toggleEasyPlaceMultiHotkey == 'H');
+    LHOLO_CHECK(loaded.toggleEasyPlaceMultiHotkeyModifiers == 4);
+    LHOLO_CHECK(loaded.placementMode == static_cast<int>(lholo::place::PlacementMode::Range));
     LHOLO_CHECK(loaded.directMenuHotkeys == settings.directMenuHotkeys);
     LHOLO_CHECK(loaded.directMenuHotkeyModifiers == settings.directMenuHotkeyModifiers);
     LHOLO_CHECK(!loaded.hudShowProjectedBlockName);
@@ -1611,7 +1661,8 @@ void testSettingsStore() {
     LHOLO_CHECK(loaded.correctionSeeThrough);
     LHOLO_CHECK(loaded.materialHudEnabled);
     LHOLO_CHECK(loaded.materialHudPosition == 3);
-    LHOLO_CHECK(!loaded.altWheelOffsetEnabled);
+    LHOLO_CHECK(!loaded.projectionOffsetWheelEnabled);
+    LHOLO_CHECK(loaded.projectionOffsetModifiers == 6);
     LHOLO_CHECK(loaded.clientOnlyGrabEnabled && loaded.clientOnlyGrabConfigured);
     LHOLO_CHECK(loaded.clientOnlyGrabModifiers == 5);
     LHOLO_CHECK(loaded.moveHotkeys[4] == 0x57);
@@ -1691,20 +1742,78 @@ void testSettingsStore() {
     LHOLO_CHECK(migrated.language == "ja_JP");
     LHOLO_CHECK(migrated.guiHotkey == VK_INSERT);
     LHOLO_CHECK(migrated.guiHotkeyModifiers == 0);
-    // The historic manual-placement binding is accepted again when it is still
-    // present in an older config; easy/range bindings remain retired.
+    // The historic manual/easy/range toggle bindings are accepted when they are
+    // still present in an older config: schema 12 already wrote the short
+    // "toggleEasyHotkey"/"toggleRangeHotkey" names as fallbacks.
     LHOLO_CHECK(migrated.toggleManualHotkey == 'R');
     LHOLO_CHECK(migrated.toggleManualHotkeyModifiers == 0);
-    // Likewise, a config written before the Alt+wheel switch existed keeps the
-    // gesture enabled, so upgrading never silently changes input behavior.
+    LHOLO_CHECK(migrated.toggleEasyPlaceHotkey == 70);
+    LHOLO_CHECK(migrated.toggleEasyPlaceHotkeyModifiers == 0);
+    LHOLO_CHECK(migrated.toggleRangePlaceHotkey == 89);
+    LHOLO_CHECK(migrated.toggleRangePlaceHotkeyModifiers == 0);
+    // A file predating the high-speed key has no binding and cannot select the
+    // high-speed mode by accident.
+    LHOLO_CHECK(migrated.toggleEasyPlaceMultiHotkey == 0);
+    LHOLO_CHECK(migrated.toggleEasyPlaceMultiHotkeyModifiers == 0);
+    // The selected mode is new in schema 14: a legacy file has no mode and
+    // must default to Off instead of arming an arbitrary route.
+    LHOLO_CHECK(migrated.placementMode == static_cast<int>(lholo::place::PlacementMode::Off));
+    // Likewise, a config written before the wheel switch existed keeps the
+    // gesture enabled with its historic Alt modifier, so upgrading never
+    // silently changes input behavior.
     LHOLO_CHECK((migrated.directMenuHotkeys == std::array<int,4>{}));
     LHOLO_CHECK((migrated.directMenuHotkeyModifiers == std::array<int,4>{}));
-    LHOLO_CHECK(migrated.altWheelOffsetEnabled);
+    LHOLO_CHECK(migrated.projectionOffsetWheelEnabled);
+    LHOLO_CHECK(migrated.projectionOffsetModifiers == 2);
     // Move bindings survive the rename of the move slots from world axes to
     // view-relative directions: the old key names are still read as a fallback.
     LHOLO_CHECK(migrated.moveHotkeys[0] == 65);
     LHOLO_CHECK(migrated.moveHotkeyModifiers[0] == 2);
     LHOLO_CHECK(migrated.moveHotkeys[4] == 87);
+
+    // Schema 13 already persisted the explicit toggle fields. It had no mode
+    // field, so upgrading still defaults the route to Off while preserving the
+    // bindings and a valid Alt-containing wheel chord.
+    {
+        std::ofstream schema13(path, std::ios::trunc);
+        schema13 << R"({"version":13,"toggleEasyPlaceHotkey":70,"toggleEasyPlaceHotkeyModifiers":1,"toggleRangePlaceHotkey":89,"projectionOffsetModifiers":6})";
+    }
+    lholo::settings::Settings schema13;
+    LHOLO_CHECK(lholo::settings::loadSettingsFile(path, schema13));
+    LHOLO_CHECK(schema13.placementMode == static_cast<int>(lholo::place::PlacementMode::Off));
+    LHOLO_CHECK(schema13.toggleEasyPlaceHotkey == 70);
+    LHOLO_CHECK(schema13.toggleEasyPlaceHotkeyModifiers == 1);
+    LHOLO_CHECK(schema13.toggleRangePlaceHotkey == 89);
+    LHOLO_CHECK(schema13.projectionOffsetModifiers == 6);
+    {
+        std::ofstream explicitMode(path, std::ios::trunc);
+        explicitMode << R"({"version":14,"placementMode":3,"projectionOffsetModifiers":3})";
+    }
+    lholo::settings::Settings explicitMode;
+    LHOLO_CHECK(lholo::settings::loadSettingsFile(path, explicitMode));
+    LHOLO_CHECK(explicitMode.placementMode == static_cast<int>(lholo::place::PlacementMode::Manual));
+    LHOLO_CHECK(explicitMode.projectionOffsetModifiers == 3);
+    {
+        std::ofstream fastMode(path, std::ios::trunc);
+        fastMode << R"({"version":14,"placementMode":4,"toggleEasyPlaceMultiHotkey":72})";
+    }
+    lholo::settings::Settings fastMode;
+    LHOLO_CHECK(lholo::settings::loadSettingsFile(path, fastMode));
+    LHOLO_CHECK(fastMode.placementMode == static_cast<int>(lholo::place::PlacementMode::EasyMulti));
+    LHOLO_CHECK(fastMode.toggleEasyPlaceMultiHotkey == 72);
+    // The reverse migration is deliberately conservative: a prior file with
+    // ordinary Easy selected plus burst/depth values stays ordinary; it is not
+    // upgraded to the high-speed mode without a new explicit user choice.
+    {
+        std::ofstream legacyBurst(path, std::ios::trunc);
+        legacyBurst << R"({"version":14,"placementMode":1,"easyPlaceMaxPerTick":4,"easyPlaceColumnDepth":4})";
+    }
+    lholo::settings::Settings legacyBurst;
+    LHOLO_CHECK(lholo::settings::loadSettingsFile(path, legacyBurst));
+    LHOLO_CHECK(legacyBurst.placementMode == static_cast<int>(lholo::place::PlacementMode::Easy));
+    LHOLO_CHECK(legacyBurst.easyPlaceMaxPerTick == 4);
+    LHOLO_CHECK(legacyBurst.easyPlaceColumnDepth == 4);
+    LHOLO_CHECK(legacyBurst.toggleEasyPlaceMultiHotkey == 0);
 
     {
         std::ofstream invalidLanguage(path, std::ios::trunc);
@@ -1713,6 +1822,26 @@ void testSettingsStore() {
     lholo::settings::Settings invalid;
     LHOLO_CHECK(lholo::settings::loadSettingsFile(path, invalid));
     LHOLO_CHECK(invalid.language == "ja_JP");
+
+    // Invalid mode/modifier values fall back safely instead of arming an
+    // unknown route or a wheel chord without Alt.
+    for (auto const* invalidMode : {
+             R"({"placementMode":9,"projectionOffsetModifiers":1})",
+             R"({"placementMode":-1,"projectionOffsetModifiers":4})",
+             R"({"placementMode":9,"projectionOffsetModifiers":0})",
+             R"({"placementMode":9,"projectionOffsetModifiers":8})"}) {
+        {
+            std::ofstream bad(path, std::ios::trunc);
+            bad << invalidMode;
+        }
+        lholo::settings::Settings rejectedMode;
+        rejectedMode.placementMode = static_cast<int>(lholo::place::PlacementMode::Easy);
+        rejectedMode.projectionOffsetModifiers = 6;
+        LHOLO_CHECK(lholo::settings::loadSettingsFile(path, rejectedMode));
+        LHOLO_CHECK(rejectedMode.placementMode
+            == static_cast<int>(lholo::place::PlacementMode::Easy));
+        LHOLO_CHECK(rejectedMode.projectionOffsetModifiers == 6);
+    }
 
     // An invalid exception list never grants a partial exemption and does not
     // prevent unrelated, valid preferences from loading.
@@ -1927,6 +2056,27 @@ void testPlacementState() {
     LHOLO_CHECK(state.manualHeld());
     LHOLO_CHECK(state.nextPlaceAt() == 140);
     LHOLO_CHECK(state.nextSwapAt() == 150);
+    // Event continuation state is value-only and serial-scoped: a late or
+    // superseded request cannot revive another exchange's receipt.
+    auto const receipt = state.recordInventorySwap({19, 3, 1, 64, 2, 5, 100, 300});
+    LHOLO_CHECK(receipt.serial != 0);
+    auto const pending = state.pendingInventorySwap();
+    LHOLO_CHECK(pending.has_value() && pending->serial == receipt.serial);
+    lholo::place::detail::InventoryResumeTicket ticket{};
+    ticket.serial = receipt.serial;
+    ticket.ordinaryEasy = true;
+    state.armInventoryResume(ticket);
+    LHOLO_CHECK(state.inventoryResumeTicket().has_value());
+    LHOLO_CHECK(!state.requestInventoryResume(receipt.serial + 1));
+    LHOLO_CHECK(state.requestInventoryResume(receipt.serial));
+    LHOLO_CHECK(!state.requestInventoryResume(receipt.serial));
+    LHOLO_CHECK(state.takeInventoryResumeRequest() == receipt.serial);
+    LHOLO_CHECK(state.takeInventoryResumeRequest() == 0);
+    state.clearInventorySwap();
+    LHOLO_CHECK(!state.pendingInventorySwap().has_value());
+    LHOLO_CHECK(!state.inventoryResumeTicket().has_value());
+    LHOLO_CHECK(state.nextSwapAt() == 0);
+    state.setNextSwapAt(150);
     state.releaseManualPress();
     LHOLO_CHECK(!state.manualHeld());
     LHOLO_CHECK(state.manualPlaceRequested());
@@ -2005,6 +2155,140 @@ void testPlacementState() {
     LHOLO_CHECK(state.radius() == 3);
     LHOLO_CHECK(state.autoPlacementBreakCooldownSeconds() == 12);
 
+    // Exclusive mode selection is the persisted preference. A malformed
+    // snapshot with two flags must still leave exactly one route armed, and a
+    // world transition must restore the desired route after clearing queues.
+    (void)state.setPlacementMode(lholo::place::PlacementMode::Off);
+    LHOLO_CHECK(!state.setPlacementMode(lholo::place::PlacementMode::Off));
+    LHOLO_CHECK(state.placementMode() == lholo::place::PlacementMode::Off);
+    LHOLO_CHECK(state.setPlacementMode(lholo::place::PlacementMode::Easy));
+    LHOLO_CHECK(state.enabled() && !state.rangeEnabled() && !state.manualMode());
+    LHOLO_CHECK(state.desiredMode() == lholo::place::PlacementMode::Easy);
+    LHOLO_CHECK(state.setPlacementMode(lholo::place::PlacementMode::Range));
+    LHOLO_CHECK(!state.enabled() && state.rangeEnabled() && !state.manualMode());
+    LHOLO_CHECK(state.setPlacementMode(lholo::place::PlacementMode::Manual));
+    LHOLO_CHECK(!state.enabled() && !state.rangeEnabled() && state.manualMode());
+    LHOLO_CHECK(state.setPlacementMode(lholo::place::PlacementMode::Easy));
+
+    // The high-speed route is a separate explicit mode. Enabling ordinary Easy
+    // (or loading legacy burst values) must never set it, and its own key is a
+    // variant toggle that returns to ordinary Easy rather than Off.
+    LHOLO_CHECK(!state.easyMultiMode());
+    LHOLO_CHECK(state.setPlacementMode(lholo::place::PlacementMode::EasyMulti));
+    LHOLO_CHECK(state.enabled() && state.easyMultiMode()
+        && !state.rangeEnabled() && !state.manualMode());
+    LHOLO_CHECK(state.placementMode() == lholo::place::PlacementMode::EasyMulti);
+    LHOLO_CHECK(state.desiredMode() == lholo::place::PlacementMode::EasyMulti);
+    auto multiToggle = state.toggleMode(lholo::place::PlacementMode::EasyMulti);
+    LHOLO_CHECK(multiToggle && *multiToggle == lholo::place::PlacementMode::Easy);
+    LHOLO_CHECK(state.enabled() && !state.easyMultiMode());
+    multiToggle = state.toggleMode(lholo::place::PlacementMode::EasyMulti);
+    LHOLO_CHECK(multiToggle && *multiToggle == lholo::place::PlacementMode::EasyMulti);
+    LHOLO_CHECK(state.easyMultiMode());
+    LHOLO_CHECK(state.setPlacementMode(lholo::place::PlacementMode::Easy));
+
+    // The keyboard path uses toggleMode(): one target key replaces any other
+    // route and pressing the active route again turns it off. Every transition
+    // must stay exclusive and update the persisted desired mode.
+    auto toggled = state.toggleMode(lholo::place::PlacementMode::Easy);
+    LHOLO_CHECK(toggled && *toggled == lholo::place::PlacementMode::Off);
+    LHOLO_CHECK(state.placementMode() == lholo::place::PlacementMode::Off);
+    LHOLO_CHECK(state.desiredMode() == lholo::place::PlacementMode::Off);
+    toggled = state.toggleMode(lholo::place::PlacementMode::Range);
+    LHOLO_CHECK(toggled && *toggled == lholo::place::PlacementMode::Range);
+    LHOLO_CHECK(!state.enabled() && state.rangeEnabled() && !state.manualMode());
+    toggled = state.toggleMode(lholo::place::PlacementMode::Manual);
+    LHOLO_CHECK(toggled && *toggled == lholo::place::PlacementMode::Manual);
+    LHOLO_CHECK(!state.enabled() && !state.rangeEnabled() && state.manualMode());
+    toggled = state.toggleMode(lholo::place::PlacementMode::Easy);
+    LHOLO_CHECK(toggled && *toggled == lholo::place::PlacementMode::Easy);
+    LHOLO_CHECK(state.enabled() && !state.rangeEnabled() && !state.manualMode());
+    LHOLO_CHECK(state.desiredMode() == lholo::place::PlacementMode::Easy);
+    toggled = state.toggleMode(lholo::place::PlacementMode::Manual);
+    LHOLO_CHECK(toggled && *toggled == lholo::place::PlacementMode::Manual);
+    LHOLO_CHECK(!state.toggleMode(lholo::place::PlacementMode::Off));
+    LHOLO_CHECK(state.placementMode() == lholo::place::PlacementMode::Manual);
+
+    // A menu frame that was built before the key press must not resurrect the
+    // old mode or overwrite the new desired mode.
+    auto const staleMenuFrame = state.modes();
+    toggled = state.toggleMode(lholo::place::PlacementMode::Easy);
+    LHOLO_CHECK(toggled && *toggled == lholo::place::PlacementMode::Easy);
+    LHOLO_CHECK(!state.applyModes(staleMenuFrame));
+    LHOLO_CHECK(state.placementMode() == lholo::place::PlacementMode::Easy);
+    LHOLO_CHECK(state.desiredMode() == lholo::place::PlacementMode::Easy);
+
+    // A multi-flag menu snapshot resolves to the executor's manual > easy >
+    // range priority and updates the desired mode too.
+    auto snapshotModes = state.modes();
+    snapshotModes.enabled = false;
+    snapshotModes.range = true;
+    snapshotModes.manual = true;
+    LHOLO_CHECK(state.applyModes(snapshotModes));
+    LHOLO_CHECK(!state.enabled() && !state.rangeEnabled() && state.manualMode());
+    LHOLO_CHECK(state.desiredMode() == lholo::place::PlacementMode::Manual);
+    snapshotModes = state.modes();
+    snapshotModes.enabled = true;
+    snapshotModes.range = true;
+    snapshotModes.manual = false;
+    LHOLO_CHECK(state.applyModes(snapshotModes));
+    LHOLO_CHECK(state.enabled() && !state.rangeEnabled() && !state.manualMode());
+    LHOLO_CHECK(state.desiredMode() == lholo::place::PlacementMode::Easy);
+    // A malformed snapshot carrying both Easy and EasyMulti resolves to the
+    // explicit high-speed variant, never to an accidental ordinary route.
+    snapshotModes = state.modes();
+    snapshotModes.enabled = true;
+    snapshotModes.multi = true;
+    snapshotModes.range = true;
+    snapshotModes.manual = false;
+    LHOLO_CHECK(state.applyModes(snapshotModes));
+    LHOLO_CHECK(state.easyMultiMode() && !state.rangeEnabled() && !state.manualMode());
+    LHOLO_CHECK(state.desiredMode() == lholo::place::PlacementMode::EasyMulti);
+
+    // World transitions clear EasyMulti runtime state too and restore it only
+    // from the separately persisted desired mode.
+    state.resetWorldSession();
+    LHOLO_CHECK(state.placementMode() == lholo::place::PlacementMode::Off);
+    LHOLO_CHECK(!state.easyMultiMode());
+    LHOLO_CHECK(state.desiredMode() == lholo::place::PlacementMode::EasyMulti);
+    LHOLO_CHECK(state.restoreDesiredMode());
+    LHOLO_CHECK(state.placementMode() == lholo::place::PlacementMode::EasyMulti);
+    LHOLO_CHECK(state.setPlacementMode(lholo::place::PlacementMode::Easy));
+
+    state.suppressAutoPlacement(suppressedCell, 900);
+    state.cacheFailedPlan(failedKey, 500, 900);
+    state.resetWorldSession();
+    // The transition itself leaves every route off and every queue empty...
+    LHOLO_CHECK(state.placementMode() == lholo::place::PlacementMode::Off);
+    LHOLO_CHECK(state.desiredMode() == lholo::place::PlacementMode::Easy);
+    LHOLO_CHECK(!state.manualHeld());
+    LHOLO_CHECK(!state.autoPlacementSuppressionsActive(500));
+    LHOLO_CHECK(!state.failedPlanCached(failedKey, 500));
+    LHOLO_CHECK(state.radius() == 3);
+    // ...and the world-exit owner then restores the persisted preference.
+    LHOLO_CHECK(state.restoreDesiredMode());
+    LHOLO_CHECK(state.placementMode() == lholo::place::PlacementMode::Easy);
+    LHOLO_CHECK(!state.restoreDesiredMode());
+
+    LHOLO_CHECK(state.setPlacementMode(lholo::place::PlacementMode::Off));
+    state.resetWorldSession();
+    LHOLO_CHECK(state.placementMode() == lholo::place::PlacementMode::Off);
+    LHOLO_CHECK(state.desiredMode() == lholo::place::PlacementMode::Off);
+
+    // A stale all-off menu model must not erase a desired mode that is waiting
+    // to be restored (disable -> enable leaves runtime off, desired retained).
+    state.setPlacementMode(lholo::place::PlacementMode::Manual);
+    state.resetWorldSession();
+    LHOLO_CHECK(state.placementMode() == lholo::place::PlacementMode::Off);
+    LHOLO_CHECK(state.desiredMode() == lholo::place::PlacementMode::Manual);
+    LHOLO_CHECK(state.applyModes(state.modes()));
+    LHOLO_CHECK(state.placementMode() == lholo::place::PlacementMode::Off);
+    LHOLO_CHECK(state.desiredMode() == lholo::place::PlacementMode::Manual);
+    LHOLO_CHECK(state.restoreDesiredMode());
+    LHOLO_CHECK(state.placementMode() == lholo::place::PlacementMode::Manual);
+    LHOLO_CHECK(state.setPlacementMode(lholo::place::PlacementMode::Off));
+    state.resetWorldSession();
+
     state.setRadius(4);
     state.setAutoPlacementBreakCooldownSeconds(10);
 }
@@ -2037,11 +2321,37 @@ void testStructureUiState() {
     state.stopHotkeyCapture();
     (void)state.consumePendingHotkeyActions();
     state.clearMaterials();
-    LHOLO_CHECK(state.altWheelOffsetEnabled());
-    LHOLO_CHECK(state.setAltWheelOffsetEnabled(false));
-    LHOLO_CHECK(!state.setAltWheelOffsetEnabled(false));
-    LHOLO_CHECK(state.setAltWheelOffsetEnabled(true));
-    LHOLO_CHECK(state.altWheelOffsetEnabled());
+    LHOLO_CHECK(state.projectionOffsetWheelEnabled());
+    LHOLO_CHECK(state.projectionOffsetModifiers() == lholo::ui::kHotkeyModifierAlt);
+    LHOLO_CHECK(state.setProjectionOffsetWheelEnabled(false));
+    LHOLO_CHECK(!state.setProjectionOffsetWheelEnabled(false));
+    LHOLO_CHECK(state.setProjectionOffsetWheelEnabled(true));
+    LHOLO_CHECK(state.projectionOffsetWheelEnabled());
+    // Ctrl-only/Shift-only masks would steal sprint/sneak wheel scrolling, so
+    // they normalize to the mandatory Alt default instead of being armed.
+    LHOLO_CHECK(!state.setProjectionOffsetModifiers(lholo::ui::kHotkeyModifierControl));
+    LHOLO_CHECK(!state.setProjectionOffsetModifiers(lholo::ui::kHotkeyModifierShift));
+    LHOLO_CHECK(!state.setProjectionOffsetModifiers(0));
+    LHOLO_CHECK(state.projectionOffsetModifiers() == lholo::ui::kHotkeyModifierAlt);
+    LHOLO_CHECK(state.setProjectionOffsetModifiers(
+        lholo::ui::kHotkeyModifierAlt | lholo::ui::kHotkeyModifierShift));
+    LHOLO_CHECK(state.projectionOffsetModifiers()
+        == (lholo::ui::kHotkeyModifierAlt | lholo::ui::kHotkeyModifierShift));
+    state.setAltHeld(true);
+    LHOLO_CHECK(!state.projectionOffsetModifiersHeld());
+    state.setShiftHeld(true);
+    LHOLO_CHECK(state.projectionOffsetModifiersHeld());
+    state.setControlHeld(true);
+    LHOLO_CHECK(!state.projectionOffsetModifiersHeld());
+    state.setControlHeld(false);
+    LHOLO_CHECK(state.projectionOffsetModifiersHeld());
+    state.setShiftHeld(false);
+    LHOLO_CHECK(!state.projectionOffsetModifiersHeld());
+    LHOLO_CHECK(state.setProjectionOffsetWheelEnabled(false));
+    LHOLO_CHECK(!state.projectionOffsetModifiersHeld());
+    LHOLO_CHECK(state.setProjectionOffsetWheelEnabled(true));
+    LHOLO_CHECK(state.setProjectionOffsetModifiers(lholo::ui::kHotkeyModifierAlt));
+    state.setAltHeld(false);
 
     auto hud = state.hud();
     hud.enabled = false;
@@ -2066,6 +2376,9 @@ void testStructureUiState() {
     auto const loadProjectionSlot = lholo::input::hotkeyIndex(lholo::input::HotkeyId::LoadProjection);
     auto const closeProjectionSlot = lholo::input::hotkeyIndex(lholo::input::HotkeyId::CloseProjection);
     auto const toggleManualSlot = lholo::input::hotkeyIndex(lholo::input::HotkeyId::ToggleManualPlacement);
+    auto const toggleEasySlot = lholo::input::hotkeyIndex(lholo::input::HotkeyId::ToggleEasyPlace);
+    auto const toggleRangeSlot = lholo::input::hotkeyIndex(lholo::input::HotkeyId::ToggleRangePlace);
+    auto const toggleMultiSlot = lholo::input::hotkeyIndex(lholo::input::HotkeyId::ToggleEasyPlaceMulti);
     LHOLO_CHECK(state.hotkey(guiSlot).key == VK_INSERT);
     LHOLO_CHECK(state.hotkey(guiSlot).modifiers == 0);
     LHOLO_CHECK(state.hotkey(moveLeftSlot).key == VK_LEFT);
@@ -2073,6 +2386,41 @@ void testStructureUiState() {
     LHOLO_CHECK(state.hotkey(loadProjectionSlot).key == 0);
     LHOLO_CHECK(state.hotkey(closeProjectionSlot).key == 0);
     LHOLO_CHECK(state.hotkey(toggleManualSlot).key == 0);
+    LHOLO_CHECK(state.hotkey(toggleEasySlot).key == 0);
+    LHOLO_CHECK(state.hotkey(toggleRangeSlot).key == 0);
+    LHOLO_CHECK(state.hotkey(toggleMultiSlot).key == 0);
+    LHOLO_CHECK(toggleManualSlot < toggleEasySlot && toggleEasySlot < toggleRangeSlot
+        && toggleRangeSlot < toggleMultiSlot);
+
+    // Every persistent slot has an explicit default; a shifted table would
+    // silently bind one action to another slot.
+    struct ExpectedDefault { std::size_t slot; unsigned key; unsigned modifiers; };
+    std::array<ExpectedDefault, lholo::input::kHotkeyCount> const expectedDefaults{{
+        {guiSlot, VK_INSERT, 0},
+        {moveLeftSlot, VK_LEFT, lholo::ui::kHotkeyModifierControl},
+        {moveRightSlot, VK_RIGHT, lholo::ui::kHotkeyModifierControl},
+        {lholo::input::hotkeyIndex(lholo::input::HotkeyId::MoveForward), VK_UP, lholo::ui::kHotkeyModifierControl},
+        {lholo::input::hotkeyIndex(lholo::input::HotkeyId::MoveBackward), VK_DOWN, lholo::ui::kHotkeyModifierControl},
+        {lholo::input::hotkeyIndex(lholo::input::HotkeyId::MoveUp), VK_UP, lholo::ui::kHotkeyModifierShift},
+        {lholo::input::hotkeyIndex(lholo::input::HotkeyId::MoveDown), VK_DOWN, lholo::ui::kHotkeyModifierShift},
+        {layerIncreaseSlot, VK_UP, lholo::ui::kHotkeyModifierAlt},
+        {lholo::input::hotkeyIndex(lholo::input::HotkeyId::LayerDecrease), VK_DOWN, lholo::ui::kHotkeyModifierAlt},
+        {loadProjectionSlot, 0, 0},
+        {closeProjectionSlot, 0, 0},
+        {toggleManualSlot, 0, 0},
+        {lholo::input::hotkeyIndex(lholo::input::HotkeyId::OpenPlaced), 0, 0},
+        {lholo::input::hotkeyIndex(lholo::input::HotkeyId::OpenFiles), 0, 0},
+        {lholo::input::hotkeyIndex(lholo::input::HotkeyId::OpenVerification), 0, 0},
+        {lholo::input::hotkeyIndex(lholo::input::HotkeyId::OpenMaterials), 0, 0},
+        {toggleEasySlot, 0, 0},
+        {toggleRangeSlot, 0, 0},
+        {toggleMultiSlot, 0, 0}
+    }};
+    for (auto const& expected : expectedDefaults) {
+        LHOLO_CHECK(expected.slot < lholo::input::kHotkeyCount);
+        LHOLO_CHECK(state.hotkey(expected.slot).key == expected.key);
+        LHOLO_CHECK(state.hotkey(expected.slot).modifiers == expected.modifiers);
+    }
 
     state.beginHotkeyCapture(moveLeftSlot);
     LHOLO_CHECK(state.capturingHotkey() == moveLeftSlot);
@@ -2081,6 +2429,26 @@ void testStructureUiState() {
     LHOLO_CHECK(state.hotkey(moveLeftSlot).key == 'K');
     LHOLO_CHECK(state.hotkey(moveRightSlot).key == 0);
     LHOLO_CHECK(!state.capturingHotkey());
+
+    // Closing the menu or losing focus must cancel a pending rebind instead of
+    // swallowing the next in-game keystroke.
+    state.setGuiVisible(true);
+    state.beginHotkeyCapture(moveLeftSlot);
+    LHOLO_CHECK(state.capturingHotkey() == moveLeftSlot);
+    state.setGuiVisible(false);
+    LHOLO_CHECK(!state.capturingHotkey());
+    state.beginHotkeyCapture(moveLeftSlot);
+    state.resetHotkeyState(); // WM_KILLFOCUS path
+    LHOLO_CHECK(!state.capturingHotkey());
+
+    // Ordinary (non-direct-route) duplicates are reported too, so the page can
+    // warn that the later handler is unreachable.
+    state.setHotkey(moveLeftSlot, 'J', 0);
+    state.setHotkey(moveRightSlot, 'J', 0);
+    LHOLO_CHECK(state.firstHotkeyConflict(moveLeftSlot) == moveRightSlot);
+    LHOLO_CHECK(state.firstHotkeyConflict(moveRightSlot) == moveLeftSlot);
+    state.clearHotkey(moveLeftSlot);
+    state.clearHotkey(moveRightSlot);
 
     state.setControlHeld(true);
     state.setShiftHeld(true);
@@ -2105,6 +2473,8 @@ void testStructureUiState() {
     state.queueLoadProjection();
     state.queueCloseProjection();
     state.queueToggleManualPlacement();
+    state.queueToggleEasyPlace();
+    state.queueToggleRangePlace();
     state.requestSettingsSave();
     auto const pending = state.consumePendingHotkeyActions();
     LHOLO_CHECK(pending.offsetX == -1);
@@ -2114,6 +2484,8 @@ void testStructureUiState() {
     LHOLO_CHECK(pending.loadProjection);
     LHOLO_CHECK(pending.closeProjection);
     LHOLO_CHECK(pending.toggleManualPlacement);
+    LHOLO_CHECK(pending.toggleEasyPlace);
+    LHOLO_CHECK(pending.toggleRangePlace);
     LHOLO_CHECK(pending.settingsSave);
 
     state.clearMaterials();
@@ -2182,7 +2554,9 @@ void testStructureUiState() {
     state.queueLoadProjection();
     state.queueCloseProjection();
     state.requestSettingsSave();
-    state.setAltWheelOffsetEnabled(false);
+    state.setProjectionOffsetWheelEnabled(false);
+    state.setProjectionOffsetModifiers(
+        lholo::ui::kHotkeyModifierAlt | lholo::ui::kHotkeyModifierShift);
     state.replaceMaterialRequirements({
         {.displayName = "Stone", .typeName = "minecraft:stone",
          .itemId = "minecraft:stone", .count = 4}
@@ -2210,19 +2584,25 @@ void testStructureUiState() {
     LHOLO_CHECK(afterWorldExit.layerDelta == 0);
     LHOLO_CHECK(!afterWorldExit.loadProjection);
     LHOLO_CHECK(!afterWorldExit.closeProjection);
+    LHOLO_CHECK(!afterWorldExit.toggleManualPlacement);
+    LHOLO_CHECK(!afterWorldExit.toggleEasyPlace);
+    LHOLO_CHECK(!afterWorldExit.toggleRangePlace);
     // A pending settings write is not world-owned and must still complete.
     LHOLO_CHECK(afterWorldExit.settingsSave);
     LHOLO_CHECK(state.experimentalConsentGiven());
     LHOLO_CHECK(state.materialHudEnabled());
     LHOLO_CHECK(state.materialHudPosition() == 3);
-    // The fixed-gesture switch is a user preference, so leaving a world keeps
-    // it whereas the transient flags above are cleared.
-    LHOLO_CHECK(!state.altWheelOffsetEnabled());
+    // The wheel gesture switch and its modifier chord are user preferences, so
+    // leaving a world keeps them whereas the transient flags above are cleared.
+    LHOLO_CHECK(!state.projectionOffsetWheelEnabled());
+    LHOLO_CHECK(state.projectionOffsetModifiers()
+        == (lholo::ui::kHotkeyModifierAlt | lholo::ui::kHotkeyModifierShift));
 
     state.setGuiVisible(false);
     state.resetHotkeys();
-    // "Reset all hotkeys" also restores the fixed-gesture switch.
-    LHOLO_CHECK(state.altWheelOffsetEnabled());
+    // "Reset all hotkeys" also restores the wheel gesture and Alt default.
+    LHOLO_CHECK(state.projectionOffsetWheelEnabled());
+    LHOLO_CHECK(state.projectionOffsetModifiers() == lholo::ui::kHotkeyModifierAlt);
     state.resetHotkeyState();
     state.clearMaterials();
     LHOLO_CHECK(!state.materialListReady());
@@ -2257,6 +2637,64 @@ void testMaterialAndVerifierHudConsistency() {
     LHOLO_CHECK(complete == (MaterialBodyPresent|MaterialLiquidPresent));
     LHOLO_CHECK(!materialStillNeeded(complete,false)
         && !materialStillNeeded(complete,true));
+    LHOLO_CHECK(materialNeededDelta(0, MaterialBodyPresent, false) == -1);
+    LHOLO_CHECK(materialNeededDelta(MaterialBodyPresent, 0, false) == 1);
+    LHOLO_CHECK(materialNeededDelta(0, MaterialLiquidPresent, false) == 0);
+    LHOLO_CHECK(materialNeededDelta(0, MaterialLiquidPresent, true) == -1);
+    LHOLO_CHECK(materialNeededDelta(MaterialBodyPresent, complete, false) == 0);
+    LHOLO_CHECK(materialNeededDelta(MaterialBodyPresent, complete, true) == -1);
+    LHOLO_CHECK(materialNeededDelta(complete, MaterialBodyPresent, true) == 1);
+    LHOLO_CHECK(materialNeededDelta(complete, complete, true) == 0);
+    std::vector<lholo::projection::MaterialProgressChange> history{
+        {2, 0, 0, MaterialBodyPresent},
+        {4, 0, MaterialBodyPresent, 0},
+        {6, 0, 0, MaterialLiquidPresent}
+    };
+    auto changes = lholo::projection::materialChangesSince(history, 1, 2, 6);
+    LHOLO_CHECK(changes && changes->size() == 2
+        && (*changes)[0].revision == 4 && (*changes)[1].revision == 6);
+    changes = lholo::projection::materialChangesSince(history, 1, 6, 7);
+    LHOLO_CHECK(changes && changes->empty()); // correctness-only revision
+    LHOLO_CHECK(!lholo::projection::materialChangesSince(history, 3, 2, 6));
+    LHOLO_CHECK(!lholo::projection::materialChangesSince(history, 1, 8, 7));
+
+    LHOLO_CHECK(isShulkerInventoryContainer("minecraft:shulker_box"));
+    LHOLO_CHECK(isShulkerInventoryContainer("minecraft:blue_shulker_box"));
+    LHOLO_CHECK(!isShulkerInventoryContainer("minecraft:bundle"));
+    ShulkerInventorySlotState slots{};
+    LHOLO_CHECK(claimShulkerInventorySlot(slots, 0, 64));
+    LHOLO_CHECK(!claimShulkerInventorySlot(slots, 0, 1));
+    LHOLO_CHECK(!claimShulkerInventorySlot(slots, 27, 1));
+    LHOLO_CHECK(!claimShulkerInventorySlot(slots, 1, 0));
+    LHOLO_CHECK(inventoryCountAfterStack((std::numeric_limits<int>::max)() - 1, 64)
+        == (std::numeric_limits<int>::max)());
+    // 36 full shulker boxes (972 nested slots) plus 36 full 64-slot bundles
+    // (2304) must all fit in one normal inventory read.
+    int nestedBudget = kInventoryNestedSlotBudget;
+    for (int box = 0; box < 36; ++box)
+        LHOLO_CHECK(claimNestedInventorySlots(nestedBudget, 27, 27));
+    for (int bundle = 0; bundle < 36; ++bundle)
+        LHOLO_CHECK(claimNestedInventorySlots(nestedBudget, 64, 64));
+    LHOLO_CHECK(nestedBudget == kInventoryNestedSlotBudget - 3276);
+    LHOLO_CHECK(!claimNestedInventorySlots(nestedBudget, 65, 64) && nestedBudget == 820);
+    LHOLO_CHECK(claimNestedInventorySlots(nestedBudget, 0, 64) && nestedBudget == 820);
+    int exactBudget = 64;
+    LHOLO_CHECK(claimNestedInventorySlots(exactBudget, 64, 64) && exactBudget == 0);
+    LHOLO_CHECK(!claimNestedInventorySlots(exactBudget, 1, 64));
+    LHOLO_CHECK(claimNestedInventorySlots(exactBudget, 0, 64) && exactBudget == 0);
+    int negativeBudget = -1;
+    LHOLO_CHECK(!claimNestedInventorySlots(negativeBudget, 0, 64) && negativeBudget == -1);
+    LHOLO_CHECK(inventoryDepthAllowsExpansion(0));
+    LHOLO_CHECK(inventoryDepthAllowsExpansion(kInventoryNestingDepthLimit - 1));
+    LHOLO_CHECK(!inventoryDepthAllowsExpansion(kInventoryNestingDepthLimit));
+    LHOLO_CHECK(!inventoryDepthAllowsExpansion(-1));
+    std::array<bool, 64> storageSlots{};
+    LHOLO_CHECK(claimInventorySlot(storageSlots, 63, 1));
+    LHOLO_CHECK(!claimInventorySlot(storageSlots, 63, 1));
+    LHOLO_CHECK(!claimInventorySlot(storageSlots, 64, 1));
+    LHOLO_CHECK(!claimInventorySlot(storageSlots, -1, 1));
+    LHOLO_CHECK(!claimInventorySlot(storageSlots, 0, 0));
+    LHOLO_CHECK(!claimInventorySlot(storageSlots, 1, 128));
 
     MaterialCount sameTypeWrongState;
     sameTypeWrongState.add(4,VerificationState::WrongState);
@@ -2290,7 +2728,154 @@ void testMaterialAndVerifierHudConsistency() {
         ==hud.total);
 }
 
+void testMaterialDeltaLedger() {
+    using namespace lholo::structure;
+    using lholo::projection::MaterialProgressChange;
+    constexpr std::size_t kCells = 512;
+    std::vector<unsigned char> mask(kCells, 0);
+    for (std::size_t index = 0; index < kCells; ++index) {
+        if (index % 11 == 0) continue;
+        mask[index] = index % 3 == 0 ? MaterialLiquidPresent : MaterialBodyPresent;
+    }
+    auto const bodyKey = [](std::size_t index) { return 1 + static_cast<int>(index % 7); };
+    auto const liquidKey = [](std::size_t index) { return 1 + static_cast<int>(index % 5); };
+    using Counts = std::map<int, int>;
+    auto fullCounts = [&](std::vector<unsigned char> const& present) {
+        std::pair<Counts, Counts> counts;
+        for (std::size_t index = 0; index < present.size(); ++index) {
+            if (materialStillNeeded(present[index], false)) ++counts.first[bodyKey(index)];
+            if (materialStillNeeded(present[index], true)) ++counts.second[liquidKey(index)];
+        }
+        return counts;
+    };
+
+    auto counts = fullCounts(mask);
+    LHOLO_CHECK(!counts.first.empty() && !counts.second.empty());
+    std::vector<MaterialProgressChange> history;
+    std::uint64_t baseRevision{};
+    std::uint64_t previousRevision{};
+    std::uint64_t revision{};
+    std::uint32_t random = 0x9e3779b9u;
+    auto nextRandom = [&] {
+        random = random * 1664525u + 1013904223u;
+        return random;
+    };
+    for (int round = 0; round < 200; ++round) {
+        for (int edit = 0; edit < 8; ++edit) {
+            auto const index = static_cast<std::size_t>(nextRandom()) % kCells;
+            auto const before = mask[index];
+            auto const after = before == 0
+                ? static_cast<unsigned char>((edit & 1) ? MaterialBodyPresent : MaterialLiquidPresent)
+                : static_cast<unsigned char>(0);
+            if (before == after) continue;
+            mask[index] = after;
+            ++revision;
+            lholo::projection::recordMaterialProgressChange(
+                history, baseRevision, revision, {revision, index, before, after});
+        }
+        if (round % 17 == 0) ++revision; // correctness-only revision
+        auto changes = lholo::projection::materialChangesSince(
+            history, baseRevision, previousRevision, revision);
+        LHOLO_CHECK(changes.has_value());
+        if (!changes) break;
+        for (auto const& change : *changes) {
+            LHOLO_CHECK(applyMaterialPresenceChange(
+                counts.first, counts.second,
+                bodyKey(change.index), liquidKey(change.index),
+                change.before, change.after));
+        }
+        auto const expected = fullCounts(mask);
+        LHOLO_CHECK(counts == expected);
+        previousRevision = revision;
+    }
+
+    // A transform/reset drops the change window. A consumer that published
+    // before the reset must fall back to a full baseline, while a consumer
+    // exactly at the reset revision can use the (empty) retained window.
+    auto const olderThanReset = revision > 0 ? revision - 1 : 0;
+    resetMaterialProgressHistory(history, baseRevision, revision);
+    LHOLO_CHECK(!lholo::projection::materialChangesSince(
+        history, baseRevision, olderThanReset, revision));
+    auto const atReset = lholo::projection::materialChangesSince(
+        history, baseRevision, revision, revision);
+    LHOLO_CHECK(atReset && atReset->empty());
+
+    // Simulate the reset mask: an all-missing baseline followed by changes must
+    // converge to the same counts as a full recount.
+    std::fill(mask.begin(), mask.end(), 0);
+    counts = fullCounts(mask);
+    previousRevision = revision;
+    for (int round = 0; round < 40; ++round) {
+        for (int edit = 0; edit < 3; ++edit) {
+            auto const index = static_cast<std::size_t>(nextRandom()) % kCells;
+            auto const before = mask[index];
+            auto const after = before == 0
+                ? static_cast<unsigned char>(MaterialBodyPresent)
+                : static_cast<unsigned char>(0);
+            mask[index] = after;
+            ++revision;
+            lholo::projection::recordMaterialProgressChange(
+                history, baseRevision, revision, {revision, index, before, after});
+        }
+        auto changes = lholo::projection::materialChangesSince(
+            history, baseRevision, previousRevision, revision);
+        LHOLO_CHECK(changes.has_value());
+        if (!changes) break;
+        for (auto const& change : *changes) {
+            LHOLO_CHECK(applyMaterialPresenceChange(
+                counts.first, counts.second,
+                bodyKey(change.index), liquidKey(change.index),
+                change.before, change.after));
+        }
+        LHOLO_CHECK(counts == fullCounts(mask));
+        previousRevision = revision;
+    }
+
+    // Bounded history: after truncation an older consumer is rejected, while a
+    // consumer at the retained base can still apply the remaining window.
+    std::vector<MaterialProgressChange> bounded;
+    std::uint64_t boundedBase{};
+    for (std::uint64_t rev = 1; rev <= 20; ++rev) {
+        lholo::projection::recordMaterialProgressChange(
+            bounded, boundedBase, rev, {rev, rev % 4, 0, MaterialBodyPresent}, 8);
+    }
+    LHOLO_CHECK(bounded.size() <= 8);
+    LHOLO_CHECK(boundedBase == 16);
+    LHOLO_CHECK(!lholo::projection::materialChangesSince(bounded, boundedBase, 0, 20));
+    auto const retained = lholo::projection::materialChangesSince(
+        bounded, boundedBase, boundedBase, 20);
+    LHOLO_CHECK(retained && retained->size() == 4
+        && retained->front().revision == 17 && retained->back().revision == 20);
+
+    Counts deltaBody{{1, 1}};
+    Counts deltaLiquid;
+    LHOLO_CHECK(applyMaterialPresenceChange(
+        deltaBody, deltaLiquid, 1, 1, 0, MaterialBodyPresent));
+    LHOLO_CHECK(deltaBody.empty());
+    LHOLO_CHECK(applyMaterialPresenceChange(
+        deltaBody, deltaLiquid, 1, 1, MaterialBodyPresent, 0));
+    LHOLO_CHECK(deltaBody.at(1) == 1);
+    LHOLO_CHECK(!applyMaterialPresenceChange(
+        deltaBody, deltaLiquid, 424242, 424242, 0, MaterialBodyPresent));
+    LHOLO_CHECK(adjustMaterialCount(deltaBody, 1, false));
+    LHOLO_CHECK(deltaBody.empty());
+    LHOLO_CHECK(!adjustMaterialCount(deltaBody, 1, false));
+
+    // Availability unknown must fail the grab closed instead of assuming zero.
+    std::vector<lholo::structure::detail::MaterialRequirement> rows(1);
+    rows[0].itemId = "minecraft:stone";
+    rows[0].count = 10;
+    std::map<std::string, int> inventory{{"minecraft:stone", 2}};
+    LHOLO_CHECK(lholo::structure::detail::computeGrabBudget(rows, inventory, false).empty());
+    auto const budget = lholo::structure::detail::computeGrabBudget(rows, inventory, true);
+    LHOLO_CHECK(budget.size() == 1 && budget.at("minecraft:stone") == 8);
+
+    lholo::structure::detail::MaterialHudSnapshot snapshot{};
+    LHOLO_CHECK(snapshot.availabilityComplete);
+}
+
 void testHotkeyFormat() {
+
     LHOLO_CHECK(lholo::ui::isModifierKey(VK_CONTROL));
     LHOLO_CHECK(lholo::ui::isModifierKey(VK_MENU));
     LHOLO_CHECK(lholo::ui::isModifierKey(VK_LWIN));
@@ -2321,6 +2906,39 @@ void testHotkeyFormat() {
         if (actual != expected) std::fprintf(stderr, "extended key 0x%02X actual='%s' expected='%s'\n",
             key, actual.c_str(), expected.c_str());
         LHOLO_CHECK(bytes > 0 && actual == expected);
+    }
+
+    // The projection-offset modifier chord is a first-class, human-readable
+    // binding: every mask renders, and the empty mask stays empty.
+    LHOLO_CHECK(lholo::ui::modifierChordName(0).empty());
+    LHOLO_CHECK(lholo::ui::modifierChordName(lholo::ui::kHotkeyModifierControl) == "Ctrl + ");
+    LHOLO_CHECK(lholo::ui::modifierChordName(lholo::ui::kHotkeyModifierAlt) == "Alt + ");
+    LHOLO_CHECK(lholo::ui::modifierChordName(lholo::ui::kHotkeyModifierShift) == "Shift + ");
+    LHOLO_CHECK(lholo::ui::modifierChordName(
+        lholo::ui::kHotkeyModifierControl | lholo::ui::kHotkeyModifierAlt) == "Ctrl + Alt + ");
+    LHOLO_CHECK(lholo::ui::hotkeyChordName(lholo::ui::kHotkeyModifierAlt, 'M')
+        == "Alt + " + lholo::ui::hotkeyName('M'));
+
+    // No binding may surface a raw VK number. Unmappable keys use the localized
+    // unknown-key label instead, which is what keeps JIS/IME keys readable.
+    for (unsigned int key = 1; key < 256; ++key) {
+        auto const name = lholo::ui::hotkeyName(key);
+        if (name.empty() || name.find("VK 0x") != std::string::npos) {
+            std::fprintf(stderr, "raw/empty hotkey name for VK 0x%02X: '%s'\n", key, name.c_str());
+        }
+        LHOLO_CHECK(!name.empty());
+        LHOLO_CHECK(name.find("VK 0x") == std::string::npos);
+    }
+    // Keys that are specifically meaningful on a JIS layout must still resolve
+    // to a readable layout name through GetKeyNameTextW.
+    for (auto const key : {VK_OEM_1, VK_OEM_PLUS, VK_OEM_COMMA, VK_OEM_MINUS,
+             VK_OEM_PERIOD, VK_OEM_2, VK_OEM_3, VK_OEM_4, VK_OEM_5, VK_OEM_6,
+             VK_OEM_7, VK_OEM_102}) {
+        auto const name = lholo::ui::hotkeyName(static_cast<unsigned int>(key));
+        if (name == lholo::i18n::tr(TextKey::KeyUnknown)) {
+            std::fprintf(stderr, "OEM key 0x%02X has no layout name\n", key);
+        }
+        LHOLO_CHECK(!name.empty() && name != lholo::i18n::tr(TextKey::KeyNotSet));
     }
 }
 
@@ -2776,6 +3394,9 @@ int runStructureBlocksCompactTests();
 int runCorrectionBulkEventTests();
 int main() {
     try {
+    // Display helpers such as hotkeyName resolve localized fallbacks, so the
+    // production startup step must run before any check exercises them.
+    lholo::i18n::initLanguageStore();
     testRedstoneNativeRenderPass();
     testDiodeCurrentShapeIsolation();
     testDiodeVirtualAirNeighborhood();
@@ -2804,6 +3425,7 @@ int main() {
     testFutureResult();
     testMaterialHudAvailabilityRevision();
     testMaterialAndVerifierHudConsistency();
+    testMaterialDeltaLedger();
     testMaterialHudPublicationRetirement();
     testMaterialHudImmutableView();
     testCaptureRequestsAndBounds();
@@ -2824,6 +3446,11 @@ int main() {
     lholo::tests::runVerifierHighlightChecks([](bool ok) { LHOLO_CHECK(ok); });
     lholo::tests::runProjectedPistonChecks([](bool ok) { LHOLO_CHECK(ok); });
     lholo::tests::runManualPlacementChecks([](bool ok) { LHOLO_CHECK(ok); });
+lholo::tests::runProjectionPickBlockChecks([](bool ok) { LHOLO_CHECK(ok); });
+    lholo::tests::runProjectionEditChecks([](bool ok) { LHOLO_CHECK(ok); });
+    lholo::tests::runProjectionEditDraftChecks([](bool ok) { LHOLO_CHECK(ok); });
+    lholo::tests::runEasyPlaceTelemetryChecks([](bool ok) { LHOLO_CHECK(ok); });
+    lholo::tests::runWorldEditChecks([](bool ok) { LHOLO_CHECK(ok); });
     lholo::tests::runManualVerificationChecks([](bool ok) { LHOLO_CHECK(ok); });
     lholo::tests::runDirectMenuChecks([](bool ok) { LHOLO_CHECK(ok); });
     testNativeLiquidUvRemap();

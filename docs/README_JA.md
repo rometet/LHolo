@@ -1,5 +1,7 @@
 # LHolo | 日本語ガイド
 
+> **26.60 development candidate (2026-12-10).** The source on this branch is an unreleased Windows x64 client candidate for Minecraft 1.26.60.05, using LeviLamina 26.60.8. See [candidate changes](../RELEASE_CANDIDATE.md). Historical release instructions below refer to previously published packages, not a new download.
+
 [トップページ](../README.md) · [English](README_EN.md) · [简体中文](README_ZH_CN.md) · [Releases](https://github.com/rometet/LHolo/releases)
 
 LHolo は、Minecraft Bedrock（Windows）で設計図を表示できる LeviLamina Client 用 Mod です。`.mcstructure` と `.litematic` に対応しています。現在の公開プレリリースの対象は **Minecraft 1.26.60.05 / LeviLamina Client 26.60系** です。
@@ -21,9 +23,9 @@ LHolo は、Minecraft Bedrock（Windows）で設計図を表示できる LeviLam
 | 構造を左・右・前・後へ移動 | `Ctrl + 矢印キー` |
 | 構造を上・下へ移動 | `Shift + ↑ / ↓` |
 | 表示レイヤーを変更 | `Alt + ↑ / ↓` |
-| 視線方向へ投影を移動 | `Alt + マウスホイール` |
+| 視線方向へ投影を移動 | `Alt + マウスホイール`（修飾キーは変更可、既定 Alt） |
 
-キーは **「ホットキー」** で変更できます。保存済みの設定がある場合は、ゲーム内で表示されている割り当てを優先してください。
+キーは各機能ページの「割当」「初期化」「解除」で変更できます。**「ホットキー」** ページは同じ割り当てを一覧する補助画面です。保存済みの設定がある場合は、ゲーム内で表示されている割り当てを優先してください。
 
 ## 主な画面
 
@@ -37,7 +39,7 @@ LHolo は、Minecraft Bedrock（Windows）で設計図を表示できる LeviLam
 | HUD | 進捗と材料の画面表示 |
 | ホットキー | キーの変更、競合の確認 |
 | インターフェース | 言語や UI 設定 |
-| 実験的機能 | 手動設置、Easy Place、範囲設置、材料取得など |
+| 実験的機能 | 手動設置、通常のEasy Place、高速Easy Place（複数設置）、範囲設置、材料取得、クリエイティブ時の投影ゴースト中央ボタン取得など |
 
 **旧設定からの移行:** このフォークでは初期言語が日本語、初期メニューキーが `Insert` です。以前に自分で指定した言語やキーは維持される場合があります。必要ならメニューから変更・初期化してください。
 

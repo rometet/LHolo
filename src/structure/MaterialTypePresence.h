@@ -25,4 +25,12 @@ inline constexpr std::uint8_t MaterialLiquidPresent = 2u;
 ) noexcept {
     return (presentMask & (liquid ? MaterialLiquidPresent : MaterialBodyPresent)) == 0u;
 }
+
+// Change in the number still needed for one cell and one material layer.
+[[nodiscard]] constexpr int materialNeededDelta(
+    std::uint8_t before, std::uint8_t after, bool liquid
+) noexcept {
+    return static_cast<int>(materialStillNeeded(after, liquid))
+        - static_cast<int>(materialStillNeeded(before, liquid));
+}
 } // namespace lholo::structure

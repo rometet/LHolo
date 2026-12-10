@@ -38,6 +38,8 @@ struct MaterialHudSnapshot {
     std::vector<int>                 available;
     bool                             ready{};
     std::uint64_t                    revision{};
+    // A failed nested inventory read must not be shown as zero owned items.
+    bool                             availabilityComplete{true};
 };
 
 struct HudStateSnapshot {
@@ -74,6 +76,9 @@ struct PendingHotkeyActions {
     bool loadProjection{};
     bool closeProjection{};
     bool toggleManualPlacement{};
+    bool toggleEasyPlace{};
+    bool toggleRangePlace{};
+    bool toggleEasyPlaceMulti{};
 };
 
 class StructureUiState {
@@ -137,13 +142,21 @@ public:
     void setShiftHeld(bool held);
     [[nodiscard]] unsigned int currentHotkeyModifiers() const;
     // Raw modifier tracking (event-driven keydown/keyup), not tied to any
-    // rebindable hotkey slot. Drives the fixed Alt+wheel projection offset.
-    [[nodiscard]] bool altHeld() const;
-    // Preference for that fixed gesture: the key handler, the wheel handler
-    // and the hotbar lock all consult it, so turning it off releases all three
-    // at once instead of leaving a half-claimed Alt or a stuck hotbar lock.
-    [[nodiscard]] bool altWheelOffsetEnabled() const;
-    bool setAltWheelOffsetEnabled(bool enabled);
+    // rebindable hotkey slot. Drives the wheel projection offset.
+    // Preferences for that fixed gesture: the key handler, the wheel handler
+    // and the hotbar lock all consult the same predicate, so disabling or
+    // rebinding it releases the old wheel claim immediately instead of
+    // leaving a half-claimed modifier or a stuck hotbar lock.
+    [[nodiscard]] bool projectionOffsetWheelEnabled() const;
+    bool setProjectionOffsetWheelEnabled(bool enabled);
+    [[nodiscard]] unsigned int projectionOffsetModifiers() const;
+    // Ctrl=1, Alt=2, Shift=4. Alt is mandatory so the gesture cannot steal
+    // the wheel from sprint (Ctrl) or sneak (Shift) scrolling.
+    bool setProjectionOffsetModifiers(unsigned int modifiers);
+    // True only while the gesture is enabled, a projection exists conceptually,
+    // and exactly the configured modifier mask is held. Callers still check the
+    // loaded projection/GUI state they own.
+    [[nodiscard]] bool projectionOffsetModifiersHeld() const;
     [[nodiscard]] bool tryPressHotkey(std::size_t index);
     [[nodiscard]] bool releaseHotkeysForKey(unsigned int key, std::uint64_t now);
     void resetHotkeyState();
@@ -158,6 +171,9 @@ public:
     void queueLoadProjection();
     void queueCloseProjection();
     void queueToggleManualPlacement();
+    void queueToggleEasyPlace();
+    void queueToggleRangePlace();
+    void queueToggleEasyPlaceMulti();
     void requestSettingsSave();
     [[nodiscard]] PendingHotkeyActions consumePendingHotkeyActions();
 
@@ -196,9 +212,10 @@ public:
     bool replaceMaterialHudSnapshot(
         std::vector<MaterialRequirement> materials,
         std::vector<int>                 available,
-        std::optional<std::uint64_t>     expectedRevision = std::nullopt
+        std::optional<std::uint64_t>     expectedRevision = std::nullopt,
+        bool                             availabilityComplete = true
     );
-    bool setMaterialHudAvailability(std::uint64_t revision, std::vector<int> counts);
+    bool setMaterialHudAvailability(std::uint64_t revision, std::vector<int> counts, bool complete = true);
     [[nodiscard]] MaterialHudSnapshot materialHudSnapshot() const;
     // A Present frame keeps this immutable owner alive until all borrowed
     // display-name pointers have been drawn. Publication and acquisition are
@@ -254,7 +271,8 @@ private:
     std::atomic_bool mControlHeld{false};
     std::atomic_bool mAltHeld{false};
     std::atomic_bool mShiftHeld{false};
-    std::atomic_bool mAltWheelOffsetEnabled{true};
+    std::atomic_bool mProjectionOffsetWheelEnabled{true};
+    std::atomic_uint mProjectionOffsetModifiers{2};
     std::array<std::atomic_uint64_t, 256> mConsumeKeyReleaseUntil{};
 
     std::atomic_int      mPendingOffsetX{0};
@@ -264,6 +282,9 @@ private:
     std::atomic_bool     mPendingLoadProjection{false};
     std::atomic_bool     mPendingCloseProjection{false};
     std::atomic_bool     mPendingToggleManualPlacement{false};
+    std::atomic_bool     mPendingToggleEasyPlace{false};
+    std::atomic_bool     mPendingToggleRangePlace{false};
+    std::atomic_bool     mPendingToggleEasyPlaceMulti{false};
     std::atomic_bool     mPendingSettingsSave{false};
     std::atomic_uint64_t mIgnoreHotkeyUntil{0};
 

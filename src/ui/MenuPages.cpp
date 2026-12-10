@@ -1,6 +1,7 @@
 // LHolo - Fluent-style menu pages
 
 #include "ui/MenuPages.h"
+#include "ui/HotkeyFormat.h"
 #include "ui/MaterialsPage.h"
 #include "ui/PresentationText.h"
 #include "projection/core/ComparisonStyle.h"
@@ -8,6 +9,7 @@
 #include "structure/LayerDisplayTypes.h"
 #include "structure/capture/CaptureBounds.h"
 #include "ui/MenuWidgets.h"
+#include "ui/ManualPlacementSettings.h"
 
 #include <algorithm>
 #include <array>
@@ -16,6 +18,7 @@
 #include <cstdio>
 #include <limits>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <imgui.h>
@@ -54,17 +57,6 @@ char const* pageName(MenuPage page) {
 std::string materialPopupName() {
     return std::string{i18n::tr(i18n::TextKey::MaterialListTitle)} + "###LHoloMaterialList";
 }
-
-// Keep the navigation indicator independent from the page content.  This
-// makes a page change feel connected even though the right-hand panel is
-// rebuilt immediately for the newly selected page.
-struct NavigationIndicator {
-    float y{};
-    float height{};
-    bool  initialized{};
-};
-
-NavigationIndicator gNavigationIndicator;
 
 using CaptureCoordinateText = std::array<std::array<char, 16>, 3>;
 
@@ -106,6 +98,147 @@ int maxLayer(MenuModel const& model) {
     auto const axis=structure::layerAxisFromInt(model.layerAxis);
     auto const size=structure::PlacementTransform{{model.sizeX,model.sizeY,model.sizeZ},{},model.rotation,model.mirror}.placedSize();
     return std::max(0,(axis==structure::LayerAxis::X ? model.maxLayerX+1 : structure::layerCount(size,axis))-1);
+}
+
+// The one binding editor in the menu. Every editable HotkeyId slot is listed
+// here on the Hotkeys page; feature pages keep only their non-binding settings
+// and never render a second copy of these controls. The control IDs are stable,
+// so a rebind request always targets the same slot the controller persists.
+void renderHotkeyControls(HotkeyRow const& hotkey, MenuActions const& actions,
+    float preferredBindingWidth) {
+    auto const bindingPadding = ImGui::GetStyle().FramePadding.x * 2.0f;
+    auto const clearWidth = ImGui::CalcTextSize(i18n::tr(i18n::TextKey::ButtonClearHotkey)).x
+        + ImGui::GetStyle().FramePadding.x * 2.0f;
+    auto const resetWidth=ImGui::CalcTextSize(i18n::tr(i18n::TextKey::ButtonResetHotkey)).x
+        + ImGui::GetStyle().FramePadding.x*2.0f;
+    auto const available = ImGui::GetContentRegionAvail().x;
+    auto const controlSpacing = ImGui::GetStyle().ItemSpacing.x;
+    auto const minimumBinding=ImGui::CalcTextSize("---").x+bindingPadding;
+    bool const stacked=available<minimumBinding+resetWidth+clearWidth+controlSpacing*2;
+    auto const bindWidth=stacked?std::max(1.f,available):std::min(preferredBindingWidth,
+        std::max(1.f,available-resetWidth-clearWidth-controlSpacing*2));
+    std::string bindLabel = hotkey.capturing
+        ? i18n::tr(i18n::TextKey::HintPressKeys)
+        : hotkey.display;
+    bindLabel += "###HotkeyBind";
+    if (ImGui::Button(bindLabel.c_str(), ImVec2(bindWidth, 0.0f))
+        && !hotkey.capturing && actions.beginHotkeyCapture) {
+        actions.beginHotkeyCapture(hotkey.id);
+    }
+    if(!stacked)ImGui::SameLine();
+    std::string const resetLabel = std::string{i18n::tr(i18n::TextKey::ButtonResetHotkey)}
+        + "###HotkeyReset";
+    if (ImGui::Button(resetLabel.c_str()) && actions.resetHotkey) {
+        actions.resetHotkey(hotkey.id);
+    }
+    if(!stacked || available>=resetWidth+clearWidth+controlSpacing)ImGui::SameLine();
+    std::string const clearLabel = std::string{i18n::tr(i18n::TextKey::ButtonClearHotkey)}
+        + "###HotkeyClear";
+    if (ImGui::Button(clearLabel.c_str()) && actions.clearHotkey) {
+        actions.clearHotkey(hotkey.id);
+    }
+    if(!hotkey.conflict.empty()) {
+        auto const conflictKey = hotkey.conflictDirect
+            ? i18n::TextKey::HotkeyRouteConflict
+            : i18n::TextKey::HotkeyConflict;
+        ImGui::TextWrapped(i18n::tr(conflictKey),hotkey.conflict.c_str());
+    }
+    if(hotkey.reserved)ImGui::TextWrapped("%s",i18n::tr(i18n::TextKey::HotkeyRouteReserved));
+}
+
+// Read-only shortcut reminder for a feature page. It shows the binding that is
+// edited on the Hotkeys page and never offers a bind/reset/clear control here.
+// The display text is already resolved by the controller, so this cannot change
+// a stored key just by being rendered.
+void renderHotkeySummary(MenuModel const& model, HotkeyId id) {
+    auto const it = std::find_if(model.hotkeys.begin(), model.hotkeys.end(),
+        [id](HotkeyRow const& row) { return row.id == id; });
+    if (it == model.hotkeys.end()) return;
+    ImGui::PushStyleColor(ImGuiCol_Text,ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+    ImGui::TextWrapped("%s: %s",it->label.c_str(),it->display.c_str());
+    ImGui::PopStyleColor();
+}
+
+// Projection-offset wheel switch. Its wheel modifier is a key configuration and
+// lives on the Hotkeys page; the on/off switch stays with the projection offset
+// controls because it enables a movement feature, not a binding. Alt stays
+// mandatory in the stored chord: Ctrl-only/Shift-only would steal sprint/sneak
+// wheel scrolling.
+void renderProjectionOffsetSwitch(MenuModel& model, UiMetrics const& metrics) {
+    renderCheckboxRow(
+        "##ProjectionOffsetWheel",
+        i18n::tr(i18n::TextKey::CheckboxAltWheelOffset),
+        model.projectionOffsetWheelEnabled,
+        metrics
+    );
+}
+
+// Projection-offset wheel modifier chord (part of the Hotkeys page).
+void renderProjectionOffsetGesture(MenuModel& model, UiMetrics const& metrics) {
+    ImGui::BeginDisabled(!model.projectionOffsetWheelEnabled);
+    {
+        std::array<std::string, kWheelGestureMasks.size()> names;
+        std::array<char const*, kWheelGestureMasks.size()> labels{};
+        for (std::size_t index = 0; index < kWheelGestureMasks.size(); ++index) {
+            // The trigger is always the wheel, so only the chord is listed.
+            names[index] = modifierChordName(kWheelGestureMasks[index]);
+            labels[index] = names[index].c_str();
+        }
+        int selected = 0; // Alt, also the default
+        for (std::size_t index = 0; index < kWheelGestureMasks.size(); ++index) {
+            if (static_cast<unsigned int>(model.projectionOffsetModifiers)
+                == kWheelGestureMasks[index]) {
+                selected = static_cast<int>(index);
+                break;
+            }
+        }
+        renderValueRow(i18n::tr(i18n::TextKey::LabelProjectionOffsetModifier), metrics, [&] {
+            ImGui::SetNextItemWidth(adaptiveComboWidth(labels.data(), static_cast<int>(labels.size())));
+            if (ImGui::Combo("##ProjectionOffsetModifier", &selected, labels.data(),
+                    static_cast<int>(labels.size()))) {
+                model.projectionOffsetModifiers
+                    = static_cast<int>(kWheelGestureMasks[static_cast<std::size_t>(selected)]);
+            }
+        });
+    }
+    ImGui::EndDisabled();
+    ImGui::TextDisabled("%s", i18n::tr(i18n::TextKey::HintProjectionOffsetModifier));
+}
+
+int grabGestureIndex(int modifiers) {
+    for (std::size_t index = 0; index < kGrabGestureMasks.size(); ++index) {
+        if (modifiers == kGrabGestureMasks[index]) return static_cast<int>(index);
+    }
+    return 1; // Alt, also the default; mirrors the settings migration.
+}
+
+std::string grabGestureDisplay(int modifiers) {
+    if (grabGestureIndex(modifiers) != 0
+        && std::find(kGrabGestureMasks.begin(), kGrabGestureMasks.end(), modifiers)
+            == kGrabGestureMasks.end()) {
+        modifiers = kGrabGestureMasks[1];
+    }
+    return modifierChordName(static_cast<unsigned int>(modifiers)) + " + Right Click";
+}
+
+std::string wheelGestureDisplay(MenuModel const& model) {
+    return modifierChordName(static_cast<unsigned int>(model.projectionOffsetModifiers))
+        + " + Wheel";
+}
+
+// Material-grab gesture modifier (part of the Hotkeys page). Right mouse button
+// is fixed; only the modifier chord is selectable, so there is one editable
+// value rather than a second copy on the Experimental page.
+void renderMaterialGrabGesture(MenuModel& model) {
+    ImGui::TextUnformatted(i18n::tr(i18n::TextKey::SectionGrabMaterials));
+    int selected = grabGestureIndex(model.clientOnlyGrabModifiers);
+    ImGui::SetNextItemWidth(std::min(ImGui::GetContentRegionAvail().x,
+                                     ImGui::GetFontSize() * 21.0f));
+    if (ImGui::Combo("##GrabMaterialsMouseGesture", &selected,
+            kGrabGestureLabels.data(), static_cast<int>(kGrabGestureLabels.size()))) {
+        model.clientOnlyGrabModifiers = kGrabGestureMasks[static_cast<std::size_t>(selected)];
+    }
+    ImGui::TextDisabled("%s", i18n::tr(i18n::TextKey::HintGrabModifierGesture));
 }
 
 void renderPathRow(MenuModel& model, MenuActions const& actions, UiMetrics const& metrics) {
@@ -283,20 +416,19 @@ void renderSharedTab(MenuModel& model, MenuActions const& actions, UiMetrics con
 void renderSchematicsPage(MenuModel& model, MenuActions const& actions, UiMetrics const& metrics) {
     using namespace structure;
     auto const tr=[](i18n::TextKey key){return i18n::tr(key);};
-    ImGui::RadioButton(tr(i18n::TextKey::SharedTabLocal),&model.schematicsTab,0);
-    ImGui::SameLine();
-    ImGui::RadioButton(tr(i18n::TextKey::SharedTabShared),&model.schematicsTab,1);
-    ImGui::Separator();
-    if(model.schematicsTab==1){
-        renderSharedTab(model,actions,metrics);
-        return;
-    }
+    // A single mode selection, above the long placement editor, is reachable
+    // without leaving the selected schematic or scrolling past region details.
+    renderSection("##BuildModeQuick",tr(i18n::TextKey::SectionAssistedPlacement),metrics,[&]{
+        renderPlacementModeSelector(model,metrics);
+    });
     auto const& snap=model.schematic;
     auto const& placements=snap.session.document;
     if(!snap.status.empty())ImGui::TextWrapped("%s",presentationStatus(snap.status).c_str());
     if(!snap.session.status.empty())ImGui::TextWrapped("%s",presentationStatus(snap.session.status).c_str());
     renderSection("##SchematicPlacements",tr(i18n::TextKey::SchematicPlacements),metrics,[&] {
     ImGui::TextWrapped("%s",i18n::tr(i18n::TextKey::HintPlacedHowTo));
+        renderHotkeySummary(model, HotkeyId::OpenPlaced);
+        ImGui::Separator();
         ImGui::BeginDisabled(!snap.worldAvailable || !snap.session.writable);
         if(ImGui::Button(tr(i18n::TextKey::SchematicDeselect)) && actions.selectPlacement)actions.selectPlacement(0);
         for(auto const& p:placements.placements){
@@ -345,7 +477,7 @@ void renderSchematicsPage(MenuModel& model, MenuActions const& actions, UiMetric
             int const max=p.layerAxis==LayerAxis::Material?std::max(0,model.materialCount-1):std::max(0,(p.layerAxis==LayerAxis::X?model.sizeX:layerCount(size,p.layerAxis))-1);
             renderSteppedInt("PlacementLayer",tr(i18n::TextKey::LabelCurrentLayer),p.layer,0,max,metrics);
             ImGui::Separator();
-            ImGui::TextUnformatted("リージョン管理");
+            if(ImGui::CollapsingHeader("リージョン管理")){
             if(model.regionRows.empty()){
                 ImGui::TextDisabled("設計図の読み込み後にリージョンを管理できます");
             } else {
@@ -499,12 +631,117 @@ void renderSchematicsPage(MenuModel& model, MenuActions const& actions, UiMetric
                 }
                 ImGui::TextDisabled("ONの複数領域を同時表示・設置・検証対象にします");
             }
+            } // region controls
             if(p!=*selected && actions.editPlacement)actions.editPlacement(p,snap.session.revision);
         }
         ImGui::EndDisabled();
     });
     if(placements.selected && ImGui::Button(tr(i18n::TextKey::PageVerification)))model.page=MenuPage::Verification;
-    renderTransformPage(model,metrics);
+    if(ImGui::CollapsingHeader(tr(i18n::TextKey::PageTransform)))renderTransformPage(model,actions,metrics,false);
+    if(ImGui::CollapsingHeader(tr(i18n::TextKey::PageExperimental))){
+        renderExperimentalPage(model,actions,metrics,false);
+        renderManualPlacementSettings(model,metrics);
+    }
+    // Retain the existing editor, including its own draft lifecycle.
+    renderProjectionEditSection(model,actions,metrics);
+}
+
+// Projection editing (LH-03/04/05). The section only collects intent; every
+// mutation runs through structure::edit on the game tick thread, and the
+// published blueprint is never modified in place.
+ProjectionEditControlState projectionEditControls(
+    MenuModel const& model,MenuActions const& actions
+) {
+    ProjectionEditControlState state;
+    bool const hasBlock=!model.editBlockName.empty();
+    state.set=static_cast<bool>(actions.editSetCell) && hasBlock;
+    state.erase=static_cast<bool>(actions.editEraseCell);
+    state.fill=static_cast<bool>(actions.editFillBox) && hasBlock;
+    state.replace=static_cast<bool>(actions.editReplaceAll) && hasBlock;
+    state.undo=static_cast<bool>(actions.editUndo) && model.editCanUndo;
+    state.redo=static_cast<bool>(actions.editRedo) && model.editCanRedo;
+    state.commit=static_cast<bool>(actions.editCommit) && model.editCount>0;
+    state.discard=static_cast<bool>(actions.editDiscard) && model.editCount>0;
+    state.save=static_cast<bool>(actions.editSave) && model.editCanSave;
+    return state;
+}
+
+void renderProjectionEditSection(MenuModel& model,MenuActions const& actions,UiMetrics const& metrics) {
+    using namespace structure;
+    auto const tr=[](i18n::TextKey key){return i18n::tr(key);};
+    if(!model.hasLoadedStructure)return;
+    auto const controls=projectionEditControls(model,actions);
+    renderSection("##ProjectionEdit",tr(i18n::TextKey::EditTitle),metrics,[&] {
+        ImGui::TextWrapped("%s",tr(i18n::TextKey::EditHint));
+        ImGui::TextDisabled("%s: %zu",tr(i18n::TextKey::EditPending),
+            static_cast<std::size_t>(model.editCount));
+        // Cell coordinates are source-local, matching the region editor above.
+        renderValueRow("X",metrics,[&]{ImGui::InputScalar("##EditX",ImGuiDataType_S32,&model.editX);});
+        renderValueRow("Y",metrics,[&]{ImGui::InputScalar("##EditY",ImGuiDataType_S32,&model.editY);});
+        renderValueRow("Z",metrics,[&]{ImGui::InputScalar("##EditZ",ImGuiDataType_S32,&model.editZ);});
+        char blockName[128]{};std::snprintf(blockName,sizeof(blockName),"%s",model.editBlockName.c_str());
+        renderValueRow(tr(i18n::TextKey::EditBlock),metrics,[&]{
+            if(ImGui::InputText("##EditBlockName",blockName,sizeof(blockName)))model.editBlockName=blockName;
+        });
+        Cell const cell{model.editX,model.editY,model.editZ};
+        ImGui::BeginDisabled(!controls.set);
+        if(ImGui::Button(tr(i18n::TextKey::EditSet)) && controls.set)
+            actions.editSetCell(cell,model.editBlockName);
+        ImGui::EndDisabled();
+        if(!metrics.compact)ImGui::SameLine();
+        ImGui::BeginDisabled(!controls.erase);
+        if(ImGui::Button(tr(i18n::TextKey::EditErase)) && controls.erase)
+            actions.editEraseCell(cell);
+        ImGui::EndDisabled();
+        // Box fill uses the same two-point capture tool as the region editor.
+        ImGui::BeginDisabled(!controls.fill);
+        if(ImGui::Button(tr(i18n::TextKey::EditFill)) && controls.fill) {
+            Cell minimum{model.editX,model.editY,model.editZ};
+            Cell maximum{model.editX+1,model.editY+1,model.editZ+1};
+            if(model.capture.first.set && model.capture.second.set) {
+                auto const a=model.capture.first,b=model.capture.second;
+                minimum={std::min(a.x,b.x),std::min(a.y,b.y),std::min(a.z,b.z)};
+                maximum={std::max(a.x,b.x)+1,std::max(a.y,b.y)+1,std::max(a.z,b.z)+1};
+            }
+            actions.editFillBox(minimum,maximum,model.editBlockName);
+        }
+        ImGui::EndDisabled();
+        ImGui::TextDisabled("%s",tr(i18n::TextKey::EditFillHint));
+        ImGui::BeginDisabled(!controls.replace);
+        if(ImGui::Button(tr(i18n::TextKey::EditReplace)) && controls.replace)
+            actions.editReplaceAll(model.editReplaceFrom,model.editBlockName);
+        ImGui::EndDisabled();
+        if(!metrics.compact)ImGui::SameLine();
+        char fromName[128]{};std::snprintf(fromName,sizeof(fromName),"%s",model.editReplaceFrom.c_str());
+        ImGui::SetNextItemWidth(ImGui::CalcTextSize("minecraft:deepslate_tiles").x);
+        if(ImGui::InputText("##EditReplaceFrom",fromName,sizeof(fromName)))model.editReplaceFrom=fromName;
+        ImGui::Separator();
+        ImGui::BeginDisabled(!controls.undo);
+        if(ImGui::Button(tr(i18n::TextKey::EditUndo)) && controls.undo)actions.editUndo();
+        ImGui::EndDisabled();
+        if(!metrics.compact)ImGui::SameLine();
+        ImGui::BeginDisabled(!controls.redo);
+        if(ImGui::Button(tr(i18n::TextKey::EditRedo)) && controls.redo)actions.editRedo();
+        ImGui::EndDisabled();
+        if(!metrics.compact)ImGui::SameLine();
+        ImGui::BeginDisabled(!controls.commit);
+        if(ImGui::Button(tr(i18n::TextKey::EditCommit)) && controls.commit)actions.editCommit();
+        ImGui::EndDisabled();
+        if(!metrics.compact)ImGui::SameLine();
+        ImGui::BeginDisabled(!controls.discard);
+        if(ImGui::Button(tr(i18n::TextKey::EditDiscard)) && controls.discard)actions.editDiscard();
+        ImGui::EndDisabled();
+        if(model.editCanUndo && !model.editUndoLabel.empty())
+            ImGui::TextDisabled("%s: %s",tr(i18n::TextKey::EditUndo),model.editUndoLabel.c_str());
+        ImGui::Separator();
+        ImGui::BeginDisabled(!controls.save);
+        if(ImGui::Button(tr(i18n::TextKey::EditSave)) && controls.save)actions.editSave();
+        ImGui::EndDisabled();
+        ImGui::TextDisabled("%s",tr(i18n::TextKey::EditSaveHint));
+        // The save result is published as the session status; show it here too
+        // so the user sees it without leaving the edit section.
+        if(!model.status.empty())ImGui::TextWrapped("%s",model.status.c_str());
+    });
 }
 
 void renderSelectedMaterials(MenuModel const& model) {
@@ -528,6 +765,15 @@ void renderSelectedMaterials(MenuModel const& model) {
 }
 
 void renderProjectionPage(MenuModel& model, MenuActions const& actions, UiMetrics const& metrics) {
+    ImGui::RadioButton(i18n::tr(i18n::TextKey::SharedTabLocal),&model.schematicsTab,0);
+    ImGui::SameLine();
+    ImGui::RadioButton(i18n::tr(i18n::TextKey::SharedTabShared),&model.schematicsTab,1);
+    ImGui::Separator();
+    if(model.schematicsTab==1){
+        renderSharedTab(model,actions,metrics);
+        return;
+    }
+    if(ImGui::Button(i18n::tr(i18n::TextKey::PagePlaced)))model.page=MenuPage::Schematics;
     renderSection(
         "##ProjectionFile", i18n::tr(i18n::TextKey::SectionProjectionFile), metrics, [&] {
         ImGui::TextWrapped("%s", model.status.c_str());
@@ -538,12 +784,11 @@ void renderProjectionPage(MenuModel& model, MenuActions const& actions, UiMetric
             actions.loadStructure(model.pathBuffer ? model.pathBuffer : "");
         }
         ImGui::SameLine();
-        if (ImGui::Button("元の座標で読み込む") && actions.loadStructureAtSourceOrigin) {
+        if (ImGui::Button(i18n::tr(i18n::TextKey::ButtonLoadAtSourceOrigin)) && actions.loadStructureAtSourceOrigin) {
             actions.loadStructureAtSourceOrigin(model.pathBuffer ? model.pathBuffer : "");
         }
         if (ImGui::IsItemHovered())
-            ImGui::SetTooltip("structure_world_origin を使用して最初から投影します。\n"
-                "元座標が記録されていない設計図は読み込みません。");
+            ImGui::SetTooltip("%s", i18n::tr(i18n::TextKey::HintLoadAtSourceOrigin));
         if (!metrics.compact) ImGui::SameLine();
         if (ImGui::Button(i18n::tr(i18n::TextKey::ButtonCloseProjection)) && actions.closeProjection) {
             actions.closeProjection();
@@ -571,6 +816,17 @@ void renderProjectionPage(MenuModel& model, MenuActions const& actions, UiMetric
         } else {
             ImGui::TextDisabled("%s", i18n::tr(i18n::TextKey::HintNoSavedProjection));
         }
+        // The projection load/close/file and wheel-modifier bindings are edited
+        // on the Hotkeys page. This page keeps the wheel on/off switch, which
+        // enables the movement gesture rather than configuring a key.
+        ImGui::Separator();
+        renderHotkeySummary(model, HotkeyId::LoadProjection);
+        renderHotkeySummary(model, HotkeyId::CloseProjection);
+        renderHotkeySummary(model, HotkeyId::OpenFiles);
+        ImGui::TextDisabled("%s: %s",
+            i18n::tr(i18n::TextKey::LabelProjectionOffsetModifier),
+            wheelGestureDisplay(model).c_str());
+        renderProjectionOffsetSwitch(model, metrics);
     });
     renderSchematicFilesSection(model,actions,metrics);
 }
@@ -629,22 +885,7 @@ bool renderCapturePoint(
 }
 
 void renderCreateStructurePage(MenuModel& model, MenuActions const& actions, UiMetrics const& metrics) {
-    ImGui::TextWrapped("%s",i18n::tr(i18n::TextKey::HintCaptureHowTo));
-    renderSection(
-        "##CaptureSource", i18n::tr(i18n::TextKey::SectionCaptureSource), metrics, [&] {
-        model.capture.mode = 0;
-        char const* modeNames[]{i18n::tr(i18n::TextKey::ComboCaptureModeClient)};
-        ImGui::AlignTextToFramePadding();
-        ImGui::TextUnformatted(i18n::tr(i18n::TextKey::LabelCaptureMode));
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(adaptiveComboWidth(modeNames, 1));
-        if (ImGui::BeginCombo("##CaptureMode", modeNames[0])) {
-            ImGui::Selectable(modeNames[0], true);
-            ImGui::EndCombo();
-        }
-        ImGui::TextDisabled("%s", i18n::tr(i18n::TextKey::HintCaptureClientOnly));
-    });
-
+    model.capture.mode=0;
     renderSection(
         "##CaptureSelection", i18n::tr(i18n::TextKey::SectionCaptureSelection), metrics, [&] {
         ImGui::TextWrapped("%s", model.captureStatus.c_str());
@@ -727,6 +968,8 @@ void renderCreateStructurePage(MenuModel& model, MenuActions const& actions, UiM
         }
         ImGui::EndDisabled();
     });
+    ImGui::TextDisabled("%s",i18n::tr(i18n::TextKey::HintCaptureClientOnly));
+    ImGui::TextWrapped("%s",i18n::tr(i18n::TextKey::HintCaptureHowTo));
 }
 
 namespace {
@@ -758,8 +1001,10 @@ bool renderExperimentalInfoButton(char const* label) {
 }
 
 // The experimental-features consent modal. On "启用" it records consent and
-// enables the feature the user was trying to turn on (pendingFeature: 1 manual,
-// 2 easy, 3 range, 4 client-only grab; -1 view-only, 0 none).
+// enables the client-only material grab the user was trying to turn on
+// (pendingFeature: 4 client-only grab; -1 view-only, 0 none). The three normal
+// assisted-placement routes no longer ask for consent; their authorization and
+// placement-safety checks remain in the executor.
 void renderExperimentalConsentModal(
     MenuModel& model, MenuActions const& actions, int& pendingFeature
 ) {
@@ -794,7 +1039,11 @@ void renderExperimentalConsentModal(
     ImGui::TextWrapped("%s", i18n::tr(i18n::TextKey::ExperimentalWarningManualSafe));
     ImGui::PopTextWrapPos();
     ImGui::Separator();
-    if (model.experimentalConsent) {
+    // The notice is also reachable as plain information. In that view there is
+    // nothing to enable, so only a close action is offered instead of a
+    // misleading no-op "enable" button. The enable/cancel pair is reserved for
+    // the client-only material grab, which still requires explicit consent.
+    if (model.experimentalConsent || pendingFeature <= 0) {
         if (ImGui::Button(i18n::tr(i18n::TextKey::ButtonClose))) {
             pendingFeature = 0;
             ImGui::CloseCurrentPopup();
@@ -810,10 +1059,6 @@ void renderExperimentalConsentModal(
             model.experimentalConsent = true;
             if(pendingFeature==4) {
                 model.clientOnlyGrabEnabled=true;
-            } else if(pendingFeature>0) {
-                model.manualPlace = pendingFeature == 1;
-                model.easyPlaceEnabled = pendingFeature == 2;
-                model.rangeEnabled = pendingFeature == 3;
             }
             pendingFeature = 0;
             ImGui::CloseCurrentPopup();
@@ -829,7 +1074,40 @@ void renderExperimentalConsentModal(
 
 } // namespace
 
-void renderExperimentalPage(MenuModel& model, MenuActions const& actions, UiMetrics const& metrics) {
+void renderPlacementModeSelector(MenuModel& model, UiMetrics const& metrics) {
+    int mode=model.manualPlace?1:model.easyPlaceMultiEnabled?3:model.easyPlaceEnabled?2:model.rangeEnabled?4:0;
+    char const* labels[]{"OFF",i18n::tr(i18n::TextKey::ModeManual),i18n::tr(i18n::TextKey::ModeEasy),i18n::tr(i18n::TextKey::ModeEasyMulti),i18n::tr(i18n::TextKey::ModeRange)};
+    ImGui::SetNextItemWidth(-1.f);
+    if(ImGui::Combo("##BuildMode",&mode,labels,5)){
+        model.manualPlace=mode==1;model.easyPlaceEnabled=mode==2;
+        model.easyPlaceMultiEnabled=mode==3;model.rangeEnabled=mode==4;
+    }
+        if (model.manualPlace || model.easyPlaceEnabled
+            || model.easyPlaceMultiEnabled || model.rangeEnabled) {
+            char const* mode = model.manualPlace
+                ? i18n::tr(i18n::TextKey::ModeManual)
+                : model.easyPlaceMultiEnabled
+                    ? i18n::tr(i18n::TextKey::ModeEasyMulti)
+                    : model.easyPlaceEnabled
+                        ? i18n::tr(i18n::TextKey::ModeEasy)
+                        : i18n::tr(i18n::TextKey::ModeRange);
+            ImGui::TextWrapped(i18n::tr(i18n::TextKey::HintModeEnabled), mode);
+            if (!model.hasLoadedStructure) {
+                ImGui::TextDisabled(
+                    "%s", i18n::tr(i18n::TextKey::HintModeUnavailableNoStructure)
+                );
+            } else if (!model.placementRuntimeReady) {
+                ImGui::TextDisabled(
+                    "%s", i18n::tr(i18n::TextKey::HintModeUnavailableRuntime)
+                );
+            }
+        } else {
+            ImGui::TextDisabled("%s", i18n::tr(i18n::TextKey::HintAssistedDisabled));
+        }
+    // The execution keys are still edited only on the Hotkeys page.
+}
+
+void renderExperimentalPage(MenuModel& model, MenuActions const& actions, UiMetrics const& metrics, bool includeMode) {
     static int pendingConsentFeature = 0;
     renderSection(
         "##AssistedPlacement", i18n::tr(i18n::TextKey::SectionAssistedPlacement), metrics, [&] {
@@ -850,7 +1128,6 @@ void renderExperimentalPage(MenuModel& model, MenuActions const& actions, UiMetr
         renderExperimentalConsentModal(model, actions, pendingConsentFeature);
         ImGui::Dummy(ImVec2(0.0f, metrics.gap * 0.25f));
 
-        // A feature toggled on without consent is reverted and the popup opened.
         auto const gate = [&](bool& flag, int feature) {
             if (flag && !model.experimentalConsent) {
                 flag = false;
@@ -858,45 +1135,9 @@ void renderExperimentalPage(MenuModel& model, MenuActions const& actions, UiMetr
                 ImGui::OpenPopup("##ExperimentalConsent");
             }
         };
-        renderCheckboxRow(
-            "##ManualPlace",
-            i18n::tr(i18n::TextKey::CheckboxManualPlace),
-            model.manualPlace,
-            metrics
-        );
-        gate(model.manualPlace, 1);
-        if (model.manualPlace) { model.easyPlaceEnabled = false; model.rangeEnabled = false; }
-        renderCheckboxRow(
-            "##EasyPlace",
-            i18n::tr(i18n::TextKey::CheckboxEasyPlace),
-            model.easyPlaceEnabled,
-            metrics
-        );
-        gate(model.easyPlaceEnabled, 2);
-        if (model.easyPlaceEnabled) { model.manualPlace = false; model.rangeEnabled = false; }
-        renderCheckboxRow(
-            "##RangePlace",
-            i18n::tr(i18n::TextKey::CheckboxRangePlace),
-            model.rangeEnabled,
-            metrics
-        );
-        gate(model.rangeEnabled, 3);
-        if (model.rangeEnabled) { model.easyPlaceEnabled = false; model.manualPlace = false; }
-        ImGui::Dummy(ImVec2(0.0f, metrics.gap * 0.25f));
-        if (model.manualPlace || model.easyPlaceEnabled || model.rangeEnabled) {
-            char const* mode = model.manualPlace
-                ? i18n::tr(i18n::TextKey::ModeManual)
-                : model.easyPlaceEnabled
-                    ? i18n::tr(i18n::TextKey::ModeEasy)
-                    : i18n::tr(i18n::TextKey::ModeRange);
-            ImGui::TextWrapped(i18n::tr(i18n::TextKey::HintModeEnabled), mode);
-        } else if (!model.experimentalConsent) {
-            ImGui::TextDisabled(
-                "%s", i18n::tr(i18n::TextKey::HintAssistedDisabledByConsent)
-            );
-        } else {
-            ImGui::TextDisabled("%s", i18n::tr(i18n::TextKey::HintAssistedDisabled));
-        }
+        if(includeMode)renderPlacementModeSelector(model,metrics);
+        ImGui::TextWrapped("%s", i18n::tr(i18n::TextKey::HintEasyPlaceMulti));
+        ImGui::TextWrapped("%s", i18n::tr(i18n::TextKey::HintCreativePickBlock));
         ImGui::Dummy(ImVec2(0.0f, metrics.gap * 0.5f));
         renderCheckboxRow(
             "##ClientOnlyGrab",
@@ -906,7 +1147,14 @@ void renderExperimentalPage(MenuModel& model, MenuActions const& actions, UiMetr
         );
         gate(model.clientOnlyGrabEnabled, 4);
         ImGui::TextWrapped("%s", i18n::tr(i18n::TextKey::HintClientOnlyGrab));
+        // The right-click modifier chord is edited on the Hotkeys page; the
+        // consent gate above stays here because it guards item acquisition.
+        ImGui::TextDisabled("%s: %s",
+            i18n::tr(i18n::TextKey::SectionGrabMaterials),
+            grabGestureDisplay(model.clientOnlyGrabModifiers).c_str());
         ImGui::Dummy(ImVec2(0.0f, metrics.gap * 0.25f));
+        ImGui::TextDisabled("%s", i18n::tr(i18n::TextKey::HintEasyPlaceMultiSettings));
+        ImGui::BeginDisabled(!model.easyPlaceMultiEnabled);
         renderSteppedInt(
             "EasyPlaceMaxPerTick",
             i18n::tr(i18n::TextKey::LabelEasyPlaceMaxPerTick),
@@ -925,6 +1173,7 @@ void renderExperimentalPage(MenuModel& model, MenuActions const& actions, UiMetr
             metrics
         );
         ImGui::TextWrapped("%s", i18n::tr(i18n::TextKey::HintEasyPlaceColumnDepth));
+        ImGui::EndDisabled();
         renderSteppedInt(
             "PlacementRadius",
             i18n::tr(i18n::TextKey::LabelPlacementRadius),
@@ -941,10 +1190,40 @@ void renderExperimentalPage(MenuModel& model, MenuActions const& actions, UiMetr
             60,
             metrics
         );
+        // EP-02: the real dispatch/acceptance counters, not just the periodic
+        // log line. Reading them is non-destructive, so opening this page does
+        // not hide the next log interval. "Sent" is a packet submission, never
+        // a server acknowledgement; the native true/false pair is the return
+        // value of the native build call.
+        if (model.easyPlaceStatsAvailable) {
+            ImGui::Separator();
+            ImGui::TextUnformatted(i18n::tr(i18n::TextKey::SectionEasyPlaceStats));
+            ImGui::TextDisabled("%s", i18n::tr(i18n::TextKey::HintEasyPlaceStats));
+            ImGui::TextWrapped(i18n::tr(i18n::TextKey::LabelEasyPlaceStatsCounts),
+                static_cast<unsigned long long>(model.easyPlaceTicks),
+                static_cast<unsigned long long>(model.easyPlaceSent),
+                static_cast<unsigned long long>(model.easyPlaceNativeTrue),
+                static_cast<unsigned long long>(model.easyPlaceNativeFalse),
+                static_cast<unsigned long long>(model.easyPlaceRejected),
+                static_cast<unsigned long long>(model.easyPlaceNoTarget),
+                static_cast<unsigned long long>(model.easyPlaceNoMaterial),
+                static_cast<unsigned long long>(model.easyPlacePlanRejected),
+                static_cast<unsigned long long>(model.easyPlaceSuppressed),
+                static_cast<unsigned long long>(model.easyPlaceStairDrift),
+                static_cast<unsigned long long>(model.easyPlaceSwapBlocked));
+            ImGui::TextWrapped(i18n::tr(i18n::TextKey::LabelEasyPlaceStatsTiming),
+                static_cast<unsigned long long>(model.easyPlaceTickAvgUs),
+                static_cast<unsigned long long>(model.easyPlaceTickMaxUs),
+                static_cast<unsigned long long>(model.easyPlaceRayAvgUs),
+                static_cast<unsigned long long>(model.easyPlaceRayMaxUs),
+                static_cast<unsigned long long>(model.easyPlacePlanAvgUs),
+                static_cast<unsigned long long>(model.easyPlacePlanMaxUs));
+        }
     });
 }
 
-void renderTransformPage(MenuModel& model, UiMetrics const& metrics) {
+void renderTransformPage(MenuModel& model, MenuActions const& actions, UiMetrics const& metrics,
+    bool includeHotkeys) {
     renderSection("##Transform", i18n::tr(i18n::TextKey::SectionTransform), metrics, [&] {
     ImGui::TextWrapped("%s",i18n::tr(i18n::TextKey::HintTransformHowTo));
         static char const* rotationNames[]{"0°", "90°", "180°", "270°"};
@@ -967,34 +1246,19 @@ void renderTransformPage(MenuModel& model, UiMetrics const& metrics) {
         renderSteppedInt("OffsetX", i18n::tr(i18n::TextKey::LabelOffsetX), model.offsetX, std::numeric_limits<int>::min(), std::numeric_limits<int>::max(), metrics);
         renderSteppedInt("OffsetY", i18n::tr(i18n::TextKey::LabelOffsetY), model.offsetY, std::numeric_limits<int>::min(), std::numeric_limits<int>::max(), metrics);
         renderSteppedInt("OffsetZ", i18n::tr(i18n::TextKey::LabelOffsetZ), model.offsetZ, std::numeric_limits<int>::min(), std::numeric_limits<int>::max(), metrics);
+        if (includeHotkeys) {
+            ImGui::Separator();
+            renderHotkeySummary(model, HotkeyId::MoveLeft);
+            renderHotkeySummary(model, HotkeyId::MoveRight);
+            renderHotkeySummary(model, HotkeyId::MoveForward);
+            renderHotkeySummary(model, HotkeyId::MoveBackward);
+            renderHotkeySummary(model, HotkeyId::MoveUp);
+            renderHotkeySummary(model, HotkeyId::MoveDown);
+        }
     });
 }
 
 void renderRenderPage(MenuModel& model, MenuActions const& actions, UiMetrics const& metrics) {
-    renderSection(
-        "##ProjectionStyle", i18n::tr(i18n::TextKey::SectionProjectionStyle), metrics, [&] {
-        auto opacity = static_cast<int>(std::lround(model.opacity * 100.0f));
-        renderNumericValueRow(i18n::tr(i18n::TextKey::LabelOpacity), metrics, [&] {
-            if (ImGui::InputInt("##Opacity", &opacity, 0, 0)) {
-                model.opacity = static_cast<float>(std::clamp(opacity, 0, 100)) / 100.0f;
-            }
-        });
-        renderCheckboxRow(
-            "##RenderBounds",
-            i18n::tr(i18n::TextKey::CheckboxRenderBounds),
-            model.structureBoundsEnabled,
-            metrics
-        );
-        ImGui::BeginDisabled(!model.structureBoundsEnabled);
-        renderCheckboxRow(
-            "##RegionBorders",
-            "リージョンごとの境界線を表示（黄）",
-            model.regionBoundsEnabled,
-            metrics
-        );
-        ImGui::EndDisabled();
-    });
-
     renderSection(
         "##LayerSettings", i18n::tr(i18n::TextKey::SectionLayerSettings), metrics, [&] {
         char const* axisNames[]{
@@ -1055,6 +1319,36 @@ void renderRenderPage(MenuModel& model, MenuActions const& actions, UiMetrics co
             );
         }
         ImGui::PopTextWrapPos();
+        ImGui::Separator();
+        renderHotkeySummary(model, HotkeyId::LayerIncrease);
+        renderHotkeySummary(model, HotkeyId::LayerDecrease);
+    });
+
+    renderSection(
+        "##ProjectionStyle", i18n::tr(i18n::TextKey::SectionProjectionStyle), metrics, [&] {
+        auto opacity = static_cast<int>(std::lround(model.opacity * 100.0f));
+        renderValueRow(i18n::tr(i18n::TextKey::LabelOpacity),metrics,[&]{
+            if(ImGui::SliderInt("##OpacitySlider",&opacity,0,100,"%d%%"))model.opacity=static_cast<float>(opacity)/100.f;
+        });
+        renderNumericValueRow(i18n::tr(i18n::TextKey::LabelOpacity), metrics, [&] {
+            if (ImGui::InputInt("##Opacity", &opacity, 0, 0)) {
+                model.opacity = static_cast<float>(std::clamp(opacity, 0, 100)) / 100.0f;
+            }
+        });
+        renderCheckboxRow(
+            "##RenderBounds",
+            i18n::tr(i18n::TextKey::CheckboxRenderBounds),
+            model.structureBoundsEnabled,
+            metrics
+        );
+        ImGui::BeginDisabled(!model.structureBoundsEnabled);
+        renderCheckboxRow(
+            "##RegionBorders",
+            "リージョンごとの境界線を表示（黄）",
+            model.regionBoundsEnabled,
+            metrics
+        );
+        ImGui::EndDisabled();
     });
 
     renderSection(
@@ -1155,7 +1449,7 @@ void renderHotkeysPage(MenuModel& model, MenuActions const& actions, UiMetrics c
         for (auto const& hotkey : model.hotkeys) {
             ImGui::PushID(static_cast<int>(hotkey.id));
             auto const rowStart = ImGui::GetCursorPosX();
-            if (metrics.compact) {
+            if (metrics.compact || ImGui::GetContentRegionAvail().x < maxLabelWidth+preferredBindingWidth+metrics.gap*16.f) {
                 ImGui::TextWrapped("%s",hotkey.label.c_str());
             } else {
                 // Put the action first: scanning the left edge now explains
@@ -1168,70 +1462,35 @@ void renderHotkeysPage(MenuModel& model, MenuActions const& actions, UiMetrics c
                 auto const controlX = rowStart + maxLabelWidth + metrics.gap * 1.4f;
                 ImGui::SetCursorPosX(controlX);
             }
-            auto const clearWidth = ImGui::CalcTextSize(i18n::tr(i18n::TextKey::ButtonClearHotkey)).x
-                + ImGui::GetStyle().FramePadding.x * 2.0f;
-            auto const resetWidth=ImGui::CalcTextSize(i18n::tr(i18n::TextKey::ButtonResetHotkey)).x
-                + ImGui::GetStyle().FramePadding.x*2.0f;
-            auto const available = ImGui::GetContentRegionAvail().x;
-            auto const controlSpacing = ImGui::GetStyle().ItemSpacing.x;
-            auto const minimumBinding=ImGui::CalcTextSize("---").x+bindingPadding;
-            bool const stacked=available<minimumBinding+resetWidth+clearWidth+controlSpacing*2;
-            auto const bindWidth=stacked?std::max(1.f,available):std::min(preferredBindingWidth,
-                std::max(1.f,available-resetWidth-clearWidth-controlSpacing*2));
-            auto const label = hotkey.capturing
-                ? i18n::tr(i18n::TextKey::HintPressKeys)
-                : hotkey.display.c_str();
-            if (ImGui::Button(label, ImVec2(bindWidth, 0.0f)) && !hotkey.capturing && actions.beginHotkeyCapture) {
-                actions.beginHotkeyCapture(hotkey.id);
-            }
-            if(!stacked)ImGui::SameLine();
-            if (ImGui::Button(i18n::tr(i18n::TextKey::ButtonResetHotkey)) && actions.resetHotkey) {
-                actions.resetHotkey(hotkey.id);
-            }
-            if(!stacked || available>=resetWidth+clearWidth+controlSpacing)ImGui::SameLine();
-            if (ImGui::Button(i18n::tr(i18n::TextKey::ButtonClearHotkey)) && actions.clearHotkey) {
-                actions.clearHotkey(hotkey.id);
-            }
-            if(!hotkey.conflict.empty())
-                ImGui::TextWrapped(i18n::tr(i18n::TextKey::HotkeyRouteConflict),hotkey.conflict.c_str());
-            if(hotkey.reserved)ImGui::TextWrapped("%s",i18n::tr(i18n::TextKey::HotkeyRouteReserved));
+            renderHotkeyControls(hotkey, actions, preferredBindingWidth);
             ImGui::PopID();
         }
         ImGui::PopStyleVar();
         if(!model.directMenuRoutesReady)ImGui::TextWrapped("%s",i18n::tr(i18n::TextKey::HotkeyRouteUnavailable));
         ImGui::Separator();
-        ImGui::TextUnformatted("材料取得（チェスト・シュルカー）");
-        static constexpr char const* grabLabels[]{
-            "Ctrl + Right Click",
-            "Alt + Right Click",
-            "Ctrl + Alt + Right Click",
-            "Shift + Right Click",
-            "Ctrl + Shift + Right Click",
-            "Alt + Shift + Right Click",
-            "Ctrl + Alt + Shift + Right Click"
-        };
-        static constexpr int grabMasks[]{1,2,3,4,5,6,7};
-        int selected=1;
-        for(int i=0;i<7;++i)if(model.clientOnlyGrabModifiers==grabMasks[i])selected=i;
-        ImGui::SetNextItemWidth(std::min(ImGui::GetContentRegionAvail().x,
-                                        ImGui::GetFontSize()*21.0f));
-        if(ImGui::Combo("##GrabMaterialsMouseGesture",&selected,grabLabels,7))
-            model.clientOnlyGrabModifiers=grabMasks[selected];
-        ImGui::TextDisabled("右クリックと同時に押す修飾キーを選択");
-        ImGui::Dummy(ImVec2(0.0f, metrics.gap * 0.35f));
-        // The fixed Alt+wheel gesture has no rebindable slot of its own, so it
-        // sits between the binding rows and the page-wide reset that also
-        // restores it.
-        renderCheckboxRow(
-            "##AltWheelOffset",
-            i18n::tr(i18n::TextKey::CheckboxAltWheelOffset),
-            model.altWheelOffsetEnabled,
-            metrics
-        );
-        ImGui::Dummy(ImVec2(0.0f, metrics.gap * 0.35f));
-        if (ImGui::Button(i18n::tr(i18n::TextKey::ButtonResetAllHotkeys)) && actions.resetHotkeys) {
-            actions.resetHotkeys();
-            model.clientOnlyGrabModifiers=2;
+        // Wheel-triggered and mouse-triggered gestures are not HotkeyId slots,
+        // so their modifier chords are listed here with the key bindings. They
+        // use the same model fields the controller persists; the feature pages
+        // keep only their switches and consent gates.
+        renderProjectionOffsetGesture(model, metrics);
+        renderMaterialGrabGesture(model);
+        ImGui::Separator();
+        // "Reset all" restores the gesture defaults too. Mirror the reset result
+        // into this frame's model so the apply pass cannot write the pre-reset
+        // values back.
+        auto const resetTitle=i18n::tr(i18n::TextKey::ButtonResetAllHotkeys);
+        auto const resetPopup=std::string(resetTitle)+"###LHoloResetAllHotkeys";
+        if(ImGui::Button(resetTitle)&&actions.resetHotkeys)ImGui::OpenPopup(resetPopup.c_str());
+        if(ImGui::BeginPopupModal(resetPopup.c_str(),nullptr,ImGuiWindowFlags_AlwaysAutoResize)){
+            ImGui::TextWrapped("%s",resetTitle);
+            if(ImGui::Button(i18n::tr(i18n::TextKey::ButtonCancel)))ImGui::CloseCurrentPopup();
+            if(ImGui::GetContentRegionAvail().x>ImGui::CalcTextSize(resetTitle).x+metrics.gap*4.f)ImGui::SameLine();
+            if(ImGui::Button(resetTitle)&&actions.resetHotkeys){
+                actions.resetHotkeys();model.clientOnlyGrabModifiers=2;
+                model.projectionOffsetWheelEnabled=true;model.projectionOffsetModifiers=static_cast<int>(kHotkeyModifierAlt);
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::EndPopup();
         }
         ImGui::TextDisabled("%s", i18n::tr(i18n::TextKey::HintChatCommand));
     });
@@ -1239,7 +1498,6 @@ void renderHotkeysPage(MenuModel& model, MenuActions const& actions, UiMetrics c
 
 void renderHudPage(MenuModel& model, UiMetrics const& metrics) {
     renderSection("##Hud", i18n::tr(i18n::TextKey::SectionHud), metrics, [&] {
-    ImGui::TextWrapped("%s",i18n::tr(i18n::TextKey::HintHudHowTo));
         renderCheckboxRow(
             "##HudEnabled", i18n::tr(i18n::TextKey::CheckboxHudEnabled), model.hudEnabled, metrics
         );
@@ -1316,10 +1574,11 @@ void renderHudPage(MenuModel& model, UiMetrics const& metrics) {
             ImGui::Combo("##MaterialHudPosition", &model.materialHudPosition, positions, 4);
         });
         ImGui::EndDisabled();
+        ImGui::TextWrapped("%s",i18n::tr(i18n::TextKey::HintHudHowTo));
     });
 }
 
-void renderInterfacePage(MenuModel& model, UiMetrics const& metrics) {
+void renderInterfacePage(MenuModel& model, MenuActions const& actions, UiMetrics const& metrics) {
     renderSection(
         "##InterfaceSettings", i18n::tr(i18n::TextKey::SectionInterfaceSettings), metrics, [&] {
         renderSteppedFloat(
@@ -1349,6 +1608,8 @@ void renderInterfacePage(MenuModel& model, UiMetrics const& metrics) {
             // frame then rebuilds every string from the new language.
             ImGui::Combo("##Language", &model.language, languageNames.data(), languageCount);
         }
+        ImGui::Separator();
+        renderHotkeySummary(model, HotkeyId::Gui);
     });
 }
 
@@ -1381,15 +1642,13 @@ void renderMaterialPopup(MenuModel const& model, UiMetrics const& metrics) {
 }
 
 void renderNavigation(MenuModel& model, UiMetrics const& metrics, bool compact) {
-    ImVec2 indicatorMin{};
-    ImVec2 indicatorMax{};
     // Display frequent schematic routes together; enum values and widget IDs
     // remain stable for saved state and future direct hotkey routing.
     constexpr std::array navigation{
         MenuPage::Projection,MenuPage::Schematics,MenuPage::Verification,MenuPage::Materials,
         MenuPage::CreateStructure,MenuPage::Render,
-        MenuPage::Hud,MenuPage::Hotkeys,MenuPage::Interface,MenuPage::Experimental};
-    static_assert(navigation.size()+1==kMenuPageCount); // Transform is included in Placed.
+        MenuPage::Hud,MenuPage::Hotkeys,MenuPage::Interface};
+    static_assert(navigation.size()+2==kMenuPageCount); // Transform and building details live in Placed.
     if (compact) {
         if (ImGui::BeginCombo("##PageNavigation", pageName(model.page))) {
             for (auto const page : navigation) {
@@ -1402,15 +1661,16 @@ void renderNavigation(MenuModel& model, UiMetrics const& metrics, bool compact) 
     for (std::size_t index = 0; index < navigation.size(); ++index) {
         auto const page = navigation[index];
         auto const* name = pageName(page);
-        auto const selected = model.page == page;
+        auto selected = model.page == page;
         ImGui::PushID(static_cast<int>(page));
         auto const min = ImGui::GetCursorScreenPos();
-        auto const height = std::max(
-            ImGui::GetFrameHeight() * 1.08f,
-            ImGui::GetTextLineHeight() + metrics.sectionPadding * 0.72f
-        );
-        auto const size = ImVec2(ImGui::GetContentRegionAvail().x, height);
-        if (ImGui::InvisibleButton("##NavigationItem", size)) model.page = page;
+        auto const width=std::max(1.f,ImGui::GetContentRegionAvail().x);
+        auto const inset=std::min(metrics.sectionPadding*.85f,width*.12f);
+        auto const textWidth=std::max(1.f,width-inset*2.f);
+        auto const textSize=ImGui::CalcTextSize(name,nullptr,false,textWidth);
+        auto const height=std::max(ImGui::GetFrameHeight(),textSize.y+metrics.sectionPadding*.72f);
+        auto const size=ImVec2(width,height);
+        if(ImGui::InvisibleButton("##NavigationItem",size,ImGuiButtonFlags_EnableNav)){model.page=page;selected=true;}
         auto const max = ImGui::GetItemRectMax();
         auto const hovered = ImGui::IsItemHovered();
         auto* drawList = ImGui::GetWindowDrawList();
@@ -1422,48 +1682,16 @@ void renderNavigation(MenuModel& model, UiMetrics const& metrics, bool compact) 
                 metrics.rounding * 0.8f
             );
         }
-        if (selected) {
-            indicatorMin = min;
-            indicatorMax = max;
+        if(selected){
+            auto const strip=std::min(4.f*metrics.scale,inset*.5f);
+            drawList->AddRectFilled({min.x+strip,min.y+height*.2f},{min.x+strip*2.f,max.y-height*.2f},ImGui::GetColorU32(ImGuiCol_CheckMark),strip*.5f);
         }
-        auto const textSize = ImGui::CalcTextSize(name);
-        auto const textInset = metrics.sectionPadding * 1.25f;
-        drawList->AddText(
-            ImGui::GetFont(),
-            ImGui::GetFontSize(),
-            ImVec2(min.x + textInset, min.y + (height - textSize.y) * 0.5f),
-            ImGui::GetColorU32(ImGuiCol_Text),
-            name
-        );
+        drawList->AddText(ImGui::GetFont(),ImGui::GetFontSize(),{min.x+inset,min.y+(height-textSize.y)*.5f},ImGui::GetColorU32(ImGuiCol_Text),name,nullptr,textWidth);
+        if(ImGui::IsItemFocused())drawList->AddRect(min,max,ImGui::GetColorU32(ImGuiCol_CheckMark),metrics.rounding*.55f,0,std::max(1.f,metrics.scale));
         ImGui::PopID();
     }
 
-    // Animate only the accent selection strip. The selected page itself is
-    // updated immediately, so input and configuration changes never wait for
-    // the visual transition.  Exponential interpolation is frame-rate
-    // independent and also behaves well when UI scale changes at runtime.
-    if (indicatorMax.y > indicatorMin.y) {
-        auto const targetY = indicatorMin.y;
-        auto const targetHeight = indicatorMax.y - indicatorMin.y;
-        if (!gNavigationIndicator.initialized) {
-            gNavigationIndicator = {targetY, targetHeight, true};
-        } else {
-            auto const progress = 1.0f - std::exp(-18.0f * ImGui::GetIO().DeltaTime);
-            gNavigationIndicator.y += (targetY - gNavigationIndicator.y) * progress;
-            gNavigationIndicator.height += (targetHeight - gNavigationIndicator.height) * progress;
-        }
 
-        auto const stripInset = std::max(2.0f, metrics.sectionPadding * 0.22f);
-        auto const stripWidth = std::max(4.0f, metrics.scale * 4.0f);
-        auto const stripTop = gNavigationIndicator.y + stripInset;
-        auto const stripBottom = std::max(stripTop, gNavigationIndicator.y + gNavigationIndicator.height - stripInset);
-        ImGui::GetWindowDrawList()->AddRectFilled(
-            ImVec2(indicatorMin.x + stripInset, stripTop),
-            ImVec2(indicatorMin.x + stripInset + stripWidth, stripBottom),
-            ImGui::GetColorU32(ImGuiCol_CheckMark),
-            stripWidth * 0.5f
-        );
-    }
 }
 
 } // namespace lholo::ui

@@ -43,8 +43,11 @@ struct Settings {
     // Per-client preference; modes remain session-only. Empty means no exceptions.
     std::vector<std::string> manualPlacementAllowedItems;
     int placementRadius{4};
-    int easyPlaceColumnDepth{1}; // 1 = unchanged single-layer placement
-    int easyPlaceMaxPerTick{1};  // 1 = legacy single send; 2-4 = experimental burst
+    // Only consulted while PlacementMode::EasyMulti is explicitly selected.
+    // Ordinary Easy Place always places one aim target per tick and never
+    // scans a floor band or a hidden column, regardless of these values.
+    int easyPlaceColumnDepth{4}; // 1 disables hidden-column expansion in multi
+    int easyPlaceMaxPerTick{4};  // 2-4 native burst cap; 1 = single send
     int autoPlacementBreakCooldownSeconds{10};
     bool hudEnabled{true};
     bool hudShowFileName{true};
@@ -67,16 +70,33 @@ struct Settings {
     int loadProjectionHotkeyModifiers{0};
     int closeProjectionHotkey{0};
     int closeProjectionHotkeyModifiers{0};
-    // Session-mode toggle binding. The mode itself is never persisted.
+    // Session-mode toggle bindings. The mode itself is persisted separately in
+    // placementMode; these only describe the keys that change it.
     int toggleManualHotkey{0};
     int toggleManualHotkeyModifiers{0};
+    int toggleEasyPlaceHotkey{0};
+    int toggleEasyPlaceHotkeyModifiers{0};
+    int toggleRangePlaceHotkey{0};
+    int toggleRangePlaceHotkeyModifiers{0};
+    // Dedicated explicit high-speed variant key. Missing in older files => 0.
+    int toggleEasyPlaceMultiHotkey{0};
+    int toggleEasyPlaceMultiHotkeyModifiers{0};
     std::array<int, input::kDirectMenuHotkeyCount> directMenuHotkeys{};
     std::array<int, input::kDirectMenuHotkeyCount> directMenuHotkeyModifiers{};
-    // Fixed-gesture input, not a rebindable slot: while enabled, holding Alt
-    // claims the wheel for the projection offset and locks the hotbar for as
-    // long as Alt is down. The hotkeys page can turn it off so Alt and the
-    // wheel go back to the game.
-    bool altWheelOffsetEnabled{true};
+    // Selected assisted-placement route (place::PlacementMode). Persisted as
+    // user intent so a restart, reconnect or world change restores it, while
+    // the world-local placement queues are always cleared. 0 = off.
+    int placementMode{0};
+    // Fixed-gesture input, not a rebindable key slot: the wheel moves the
+    // projection offset while this exact modifier mask is held. The gesture is
+    // an input preference on the Projection page (the Hotkeys page is only an
+    // overview), so it can be disabled and the wheel released to the game. The
+    // JSON key keeps the historical "altWheelOffsetEnabled" name for backward
+    // compatibility.
+    bool projectionOffsetWheelEnabled{true};
+    // Ctrl=1, Alt=2, Shift=4. Alt is mandatory (the wheel must never be
+    // claimed without it), so only 2/3/6/7 are accepted.
+    int projectionOffsetModifiers{2};
     // Move slots in HotkeyId order: left, right, forward, backward, up, down.
     // The first four follow the player's facing; the JSON keys below keep the
     // names the slots had when they were world-axis offsets.

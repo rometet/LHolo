@@ -51,7 +51,8 @@ void renderMenu(MenuModel& model, MenuActions const& actions, UiMetrics const& m
                 | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoNavFocus
                 | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoScrollbar
         )) {
-        if (!metrics.compact) {
+        bool const twoPane = !metrics.compact || (display.x>=600.f && metrics.scale<=1.5f);
+        if (twoPane) {
             auto const available = ImGui::GetContentRegionAvail();
             auto navText = 0.0f;
             for (std::size_t page = 0; page < kMenuPageCount; ++page) {
@@ -64,7 +65,7 @@ void renderMenu(MenuModel& model, MenuActions const& actions, UiMetrics const& m
             navWidth = std::min(navWidth, available.x * 0.36f);
             if (ImGui::BeginChild(
                     "##Navigation", ImVec2(navWidth, 0.0f), ImGuiChildFlags_Borders,
-                    ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoScrollbar
+                    ImGuiWindowFlags_NoSavedSettings
                 )) {
                 ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_CheckMark));
                 ImGui::TextUnformatted("LHolo");
@@ -87,14 +88,15 @@ void renderMenu(MenuModel& model, MenuActions const& actions, UiMetrics const& m
             auto const closeLabel = i18n::tr(metrics.compact ? i18n::TextKey::ButtonClose : i18n::TextKey::MenuClose);
             auto const closeWidth = ImGui::CalcTextSize(closeLabel).x
                 + ImGui::GetStyle().FramePadding.x * 2.0f;
-            if (metrics.compact) {
+            bool const headerFits=!twoPane||ImGui::GetContentRegionAvail().x>=ImGui::CalcTextSize(pageName(model.page)).x+closeWidth+metrics.gap;
+            if (!twoPane) {
                 ImGui::SetNextItemWidth(std::max(1.f, ImGui::GetContentRegionAvail().x - closeWidth - metrics.gap));
                 renderNavigation(model, metrics, true);
             } else {
                 ImGui::AlignTextToFramePadding();
-                ImGui::TextUnformatted(pageName(model.page));
+                ImGui::TextWrapped("%s",pageName(model.page));
             }
-            ImGui::SameLine();
+            if(headerFits)ImGui::SameLine();
             ImGui::SetCursorPosX(std::max(
                 ImGui::GetCursorPosX(),
                 ImGui::GetWindowContentRegionMax().x - closeWidth
@@ -113,6 +115,7 @@ void renderMenu(MenuModel& model, MenuActions const& actions, UiMetrics const& m
                 }
                 ImGui::EndChild();
             }
+            ImGui::PushID(static_cast<int>(model.page));
             if (ImGui::BeginChild(
                     "##PageScroll", ImVec2(0.0f, 0.0f), ImGuiChildFlags_None,
                     ImGuiWindowFlags_NoSavedSettings
@@ -129,11 +132,11 @@ void renderMenu(MenuModel& model, MenuActions const& actions, UiMetrics const& m
                     renderExperimentalPage(model, actions, metrics);
                     renderManualPlacementSettings(model, metrics);
                     break;
-                case MenuPage::Transform: renderTransformPage(model, metrics); break;
+                case MenuPage::Transform: renderTransformPage(model, actions, metrics); break;
                 case MenuPage::Render: renderRenderPage(model, actions, metrics); break;
                 case MenuPage::Hotkeys: renderHotkeysPage(model, actions, metrics); break;
                 case MenuPage::Hud: renderHudPage(model, metrics); break;
-                case MenuPage::Interface: renderInterfacePage(model, metrics); break;
+                case MenuPage::Interface: renderInterfacePage(model, actions, metrics); break;
                 case MenuPage::Count: break;
                 }
                 if (model.materialPopupRequested) {
@@ -146,6 +149,7 @@ void renderMenu(MenuModel& model, MenuActions const& actions, UiMetrics const& m
                 if(model.directMenuRoute!=input::MenuRoute::None)ImGui::SetScrollY(0);
             }
             ImGui::EndChild();
+            ImGui::PopID();
         }
         ImGui::EndChild();
     }

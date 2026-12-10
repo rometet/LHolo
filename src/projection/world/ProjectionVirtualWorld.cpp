@@ -9,6 +9,7 @@
 #include "projection/world/ProjectionVirtualWorld.h"
 #include "projection/world/ProjectionVirtualAirPolicy.h"
 
+#include <atomic>
 #include <tuple>
 #include <utility>
 
@@ -20,9 +21,26 @@ namespace {
 thread_local ProjectionWorldLookup const* gTessellationLookup{};
 thread_local ExpectedBlockActorMap const* gTessellationBlockActors{};
 thread_local NativeLiquidTelemetry*       gNativeLiquidTelemetry{};
+thread_local BlockSource const*           gTessellationExpectedRegion{};
 thread_local bool                         gSuppressRegionWrites{};
 thread_local Block const*                 gDiodeAir{};
 thread_local int                          gDiodeCenterX{}, gDiodeCenterY{}, gDiodeCenterZ{};
+std::atomic_uint64_t                      gTessellationSubstitutions{};
+
+// A scope without an expected region keeps the historical rendering behaviour.
+// A pick scope pins one exact BlockSource, so a different level/region on the
+// same thread (including a synchronously dispatched server-side query) must
+// fall through to the real world.
+bool regionMatches(BlockSource const* region) noexcept {
+    return !gTessellationExpectedRegion || region == gTessellationExpectedRegion;
+}
+
+Block const* substitute(Block const* block) noexcept {
+    if (block && gTessellationExpectedRegion) {
+        gTessellationSubstitutions.fetch_add(1, std::memory_order_relaxed);
+    }
+    return block;
+}
 
 } // namespace
 
@@ -40,13 +58,18 @@ bool regionWritesSuppressed() {
 ScopedTessellationBlocks::ScopedTessellationBlocks(
     ProjectionWorldLookup const& worldLookup,
     ExpectedBlockActorMap const& blockActors,
-    NativeLiquidTelemetry*       telemetry
+    NativeLiquidTelemetry*       telemetry,
+    BlockSource const*           expectedRegion
 )
 : mPreviousLookup(std::exchange(gTessellationLookup, &worldLookup)),
   mPreviousBlockActors(std::exchange(gTessellationBlockActors, &blockActors)),
-  mPreviousTelemetry(std::exchange(gNativeLiquidTelemetry, telemetry)) {}
+  mPreviousTelemetry(std::exchange(gNativeLiquidTelemetry, telemetry)),
+  mPreviousExpectedRegion(std::exchange(gTessellationExpectedRegion, expectedRegion)) {}
 
 ScopedTessellationBlocks::~ScopedTessellationBlocks() {
+    // Restore every thread-local slot, including the region pin, so a nested
+    // rendering scope keeps its own (usually null) view.
+    gTessellationExpectedRegion = mPreviousExpectedRegion;
     gTessellationLookup      = mPreviousLookup;
     gTessellationBlockActors = mPreviousBlockActors;
     gNativeLiquidTelemetry   = mPreviousTelemetry;
@@ -74,31 +97,39 @@ bool isDiodeVirtualAirPosition(BlockPos const& pos) noexcept {
     );
 }
 
-Block const* findTessellationBlock(BlockPos const& position) {
-    if (!gTessellationLookup) return nullptr;
+Block const* findTessellationBlock(BlockPos const& position, BlockSource const* region) {
+    if (!gTessellationLookup || !regionMatches(region)) return nullptr;
     auto const* found = gTessellationLookup->blockAt(
         std::tuple{position.x, position.y, position.z}
     );
-    if (found) return found;
-    return isDiodeVirtualAirPosition(position) ? gDiodeAir : nullptr;
+    if (found) return substitute(found);
+    return isDiodeVirtualAirPosition(position) ? substitute(gDiodeAir) : nullptr;
 }
 
-Block const* findTessellationLiquid(BlockPos const& position) {
-    if (!gTessellationLookup) return nullptr;
+Block const* findTessellationLiquid(BlockPos const& position, BlockSource const* region) {
+    if (!gTessellationLookup || !regionMatches(region)) return nullptr;
     if (gNativeLiquidTelemetry) ++gNativeLiquidTelemetry->virtualLiquidQueryHits;
     auto const* found = gTessellationLookup->liquidAt(
         std::tuple{position.x, position.y, position.z}
     );
-    if (found) return found;
-    return isDiodeVirtualAirPosition(position) ? gDiodeAir : nullptr;
+    if (found) return substitute(found);
+    return isDiodeVirtualAirPosition(position) ? substitute(gDiodeAir) : nullptr;
 }
 
-BlockActor const* findTessellationBlockActor(BlockPos const& position) {
-    if (!gTessellationBlockActors) return nullptr;
+BlockActor const* findTessellationBlockActor(BlockPos const& position, BlockSource const* region) {
+    if (!gTessellationBlockActors || !regionMatches(region)) return nullptr;
     auto const found = gTessellationBlockActors->find(
         std::tuple{position.x, position.y, position.z}
     );
-    return found == gTessellationBlockActors->end() ? nullptr : found->second.get();
+    if (found == gTessellationBlockActors->end()) return nullptr;
+    if (gTessellationExpectedRegion) {
+        gTessellationSubstitutions.fetch_add(1, std::memory_order_relaxed);
+    }
+    return found->second.get();
+}
+
+std::uint64_t tessellationSubstitutionCount() noexcept {
+    return gTessellationSubstitutions.load(std::memory_order_relaxed);
 }
 
 } // namespace lholo::projection::detail

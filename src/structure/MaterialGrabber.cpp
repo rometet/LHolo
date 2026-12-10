@@ -112,7 +112,7 @@ void collectOne(ContainerScreenController& screen) {
         session.finished=true; return;
     }
     bool complete=true;
-    auto inventory=structure::countInventoryItems(player->getInventory(), &complete);
+    auto inventory=structure::countInventoryItems(*player, &complete);
     if (!complete) { session.finished=true; return; }
     if(session.pending) {
         auto const& receipt=*session.pending;

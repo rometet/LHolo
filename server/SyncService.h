@@ -12,6 +12,7 @@
 
 #include "mc/network/NetworkIdentifier.h"
 
+#include "sync/common/Compatibility.h"
 #include "sync/common/ControlMessages.h"
 #include "sync/common/Protocol.h"
 #include "sync/common/SharedTypes.h"
@@ -36,6 +37,10 @@ struct ServerSessionInfo {
     bool ready{false};
     bool authenticated{false};
     bool isOperator{false};
+    // What this peer negotiated at HELLO. Later handlers use these limits
+    // instead of the raw config, so a peer that agreed to a smaller window is
+    // never sent a larger one.
+    NegotiatedSession negotiated{};
 };
 
 class SyncService {
@@ -60,6 +65,10 @@ public:
     [[nodiscard]] Uuid serverId() const;
     [[nodiscard]] Uuid worldId() const;
     [[nodiscard]] std::size_t sessionCount() const;
+    // Live configuration snapshot. World-edit commands read the limits from
+    // here on every invocation so a /lholosync reload takes effect immediately
+    // instead of leaving a stale copy in a command handler.
+    [[nodiscard]] ServerConfig config() const;
 
     // Administrator operations backing /lholosync (server thread).
     [[nodiscard]] std::string adminStatusText();

@@ -7,13 +7,21 @@ namespace lholo::tests {
 template<class Check> void runDirectMenuChecks(Check check) {
     using namespace input;
     check(static_cast<std::size_t>(HotkeyId::OpenPlaced)==12);
-    check(kHotkeyCount==16 && kDirectMenuHotkeyCount==4);
+    check(kHotkeyCount==19 && kDirectMenuHotkeyCount==4);
+    check(static_cast<std::size_t>(HotkeyId::ToggleManualPlacement)==11);
+    check(static_cast<std::size_t>(HotkeyId::ToggleEasyPlace)==16);
+    check(static_cast<std::size_t>(HotkeyId::ToggleRangePlace)==17);
+    check(!isDirectMenuHotkey(11));
+    check(!isDirectMenuHotkey(16));
+    check(!isDirectMenuHotkey(17));
     check(menuRouteForHotkey(11)==MenuRoute::None);
     check(menuRouteForHotkey(12)==MenuRoute::Placed);
     check(menuRouteForHotkey(13)==MenuRoute::Files);
     check(menuRouteForHotkey(14)==MenuRoute::Verification);
     check(menuRouteForHotkey(15)==MenuRoute::Materials);
     check(menuRouteForHotkey(16)==MenuRoute::None);
+    check(menuRouteForHotkey(17)==MenuRoute::None);
+    check(menuRouteForHotkey(18)==MenuRoute::None);
     check(directMenuForegroundMatches(17,17));
     check(!directMenuForegroundMatches(17,18));
     check(!directMenuForegroundMatches(0,0));
@@ -44,23 +52,27 @@ template<class Check> void runDirectMenuChecks(Check check) {
     state.resetWorldSession();state.resetHotkeys();state.resetHotkeyState();
     check(state.nativeTextInputBlocked());state.setNativeTextInputHooksReady(true);
     check(!state.nativeTextInputBlocked());
-    for(std::size_t index=kDirectMenuHotkeyFirst;index<kHotkeyCount;++index) {
+    for(std::size_t index=kDirectMenuHotkeyFirst;
+        index<kDirectMenuHotkeyFirst+kDirectMenuHotkeyCount;++index) {
+        check(state.hotkey(index).key==0);check(state.hotkey(index).modifiers==0);
+    }
+    for(auto const index : {std::size_t{16},std::size_t{17}}) {
         check(state.hotkey(index).key==0);check(state.hotkey(index).modifiers==0);
     }
     auto const guiBefore=state.hotkey(0);
-    state.bindCapturedHotkey(13,guiBefore.key,guiBefore.modifiers);
-    check(state.hotkey(0).key==guiBefore.key);
-    check(state.firstHotkeyConflict(13)==0);
-    check(state.firstHotkeyConflict(0)==13);
     state.bindCapturedHotkey(12,guiBefore.key,guiBefore.modifiers);
-    check(state.hotkey(13).key==guiBefore.key);
+    check(state.hotkey(0).key==guiBefore.key);
+    check(state.firstHotkeyConflict(12)==0);
+    check(state.firstHotkeyConflict(0)==12);
+    state.bindCapturedHotkey(13,guiBefore.key,guiBefore.modifiers);
+    check(state.hotkey(12).key==guiBefore.key);
     state.clearHotkey(12);state.clearHotkey(13);check(!state.firstHotkeyConflict(0));
     constexpr unsigned testKey=0x2d; // Win32 Insert key; no native input is sent.
-    state.setHotkey(13,testKey,0);
-    check(state.tryPressHotkey(13));check(!state.tryPressHotkey(13));
+    state.setHotkey(12,testKey,0);
+    check(state.tryPressHotkey(12));check(!state.tryPressHotkey(12));
     check(state.releaseHotkeysForKey(testKey,100));
     check(state.releaseHotkeysForKey(testKey,150));check(!state.releaseHotkeysForKey(testKey,201));
-    state.resetHotkeyState();check(state.tryPressHotkey(13));state.releaseHotkey(13);
+    state.resetHotkeyState();check(state.tryPressHotkey(12));state.releaseHotkey(12);
 
     auto queue=[&](MenuRoute route){return state.queueMenuRoute({route,state.menuRouteGeneration(),7,1});};
     check(queue(MenuRoute::Verification));check(state.guiVisible());check(state.openingInputBlocked());

@@ -15,16 +15,25 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 #include "projection/Projection.h"
+#include "structure/ContainerPreview.h"
+#include "place/VoxelRayAxis.h"
+#include "projection/core/ProjectionCoordinateBounds.h"
 #include "projection/ProjectionController.h"
+#include "projection/ProjectionPickWorld.h"
 #include "projection/core/ProjectionRules.h"
 #include "projection/runtime/ProjectionProgress.h"
+#include "projection/runtime/ProjectionLiveAnchor.h"
 #include "projection/runtime/ProjectionSession.h"
 #include "projection/runtime/ProjectionWorldEvents.h"
 #include "projection/core/ProjectionState.h"
 #include "projection/world/ProjectionQueries.h"
+#include "projection/world/ProjectionVirtualWorld.h"
 #include "projection/world/ProjectionWorldLookup.h"
+#include "projection/hooks/ProjectionGameHooks.h"
 #include "structure/StructureSession.h"
 
+#include <functional>
+#include <memory>
 #include <tuple>
 #include <vector>
 
@@ -143,6 +152,10 @@ void cancelNextStructureAnchorRequest() {
     detail::ProjectionSession::getInstance().cancelAnchorRequest();
 }
 
+std::optional<LiveProjectionAnchor> currentStructureAnchor() {
+    return detail::liveAnchorPublication().current();
+}
+
 bool consumeWorldExitRequest() {
     return detail::consumeWorldExitRequest();
 }
@@ -160,6 +173,7 @@ std::optional<MaterialProgressKey> getMaterialProgressKey() {
         [](detail::ProjectionState& state, overlay::BoundsWireframe&)
             -> std::optional<MaterialProgressKey> {
             if (detail::projectionWorldEventsFailed() || !state.enabled || !state.structure || state.placementCoordinatesInvalid || state.placementBuildActive
+                || !state.progressMaterialBaselineValid
                 || !state.cachedLayerDisplayMode || !state.cachedLayerAxis
                 || !state.initialCorrectionScan.complete()) {
                 return std::nullopt;
@@ -172,18 +186,21 @@ std::optional<MaterialProgressKey> getMaterialProgressKey() {
                 state.cachedDisplayLayer,
                 *state.cachedLayerAxis,
                 state.cachedRotation, state.cachedMirror,
+                state.cachedOffsetX, state.cachedOffsetY, state.cachedOffsetZ,
             };
         }
     );
 }
 
 std::optional<MaterialProgressSnapshot> captureMaterialProgress(
-    MaterialProgressKey const& expected
+    MaterialProgressKey const& expected,
+    std::optional<MaterialProgressKey> const& previous
 ) {
     return detail::ProjectionSession::getInstance().withLockedState(
-        [&expected](detail::ProjectionState& state, overlay::BoundsWireframe&)
+        [&expected, &previous](detail::ProjectionState& state, overlay::BoundsWireframe&)
             -> std::optional<MaterialProgressSnapshot> {
             auto const matches = !detail::projectionWorldEventsFailed() && state.enabled && state.structure && !state.placementCoordinatesInvalid && !state.placementBuildActive
+                && state.progressMaterialBaselineValid
                 && state.initialCorrectionScan.complete()
                 && state.structureGeneration == expected.structureGeneration
                 && state.activationGeneration == expected.activationGeneration
@@ -191,14 +208,38 @@ std::optional<MaterialProgressSnapshot> captureMaterialProgress(
                 && state.cachedLayerDisplayMode == expected.layerDisplayMode
                 && state.cachedDisplayLayer == expected.displayLayer
                 && state.cachedLayerAxis == expected.layerAxis
-                && state.cachedRotation == expected.rotation && state.cachedMirror == expected.mirror;
+                && state.cachedRotation == expected.rotation && state.cachedMirror == expected.mirror
+                && state.cachedOffsetX == expected.offsetX
+                && state.cachedOffsetY == expected.offsetY
+                && state.cachedOffsetZ == expected.offsetZ;
             if (!matches) return std::nullopt;
             if (state.progressMaterialTypePresent.size()
                     != state.structure->renderBlocks.size())
                 return std::nullopt;
-            return MaterialProgressSnapshot{
-                expected, state.structure, state.progressMaterialTypePresent
-            };
+            if (previous
+                && previous->structureGeneration == expected.structureGeneration
+                && previous->activationGeneration == expected.activationGeneration
+                && previous->layerDisplayMode == expected.layerDisplayMode
+                && previous->displayLayer == expected.displayLayer
+                && previous->layerAxis == expected.layerAxis
+                && previous->rotation == expected.rotation
+                && previous->mirror == expected.mirror
+                && previous->offsetX == expected.offsetX
+                && previous->offsetY == expected.offsetY
+                && previous->offsetZ == expected.offsetZ) {
+                auto changes = materialChangesSince(
+                    state.progressMaterialChanges, state.progressMaterialHistoryBaseRevision,
+                    previous->progressRevision, expected.progressRevision);
+                if (changes) {
+                    MaterialProgressSnapshot snapshot{expected, state.structure};
+                    snapshot.incremental = true;
+                    snapshot.changes = std::move(*changes);
+                    return snapshot;
+                }
+            }
+            MaterialProgressSnapshot snapshot{expected, state.structure};
+            snapshot.materialTypePresent = state.progressMaterialTypePresent;
+            return snapshot;
         }
     );
 }
@@ -231,6 +272,59 @@ std::vector<BrokenProjectionCell> takeBrokenProjectionCells(LocalPlayer& player)
     return result;
 }
 
+std::optional<structure::container_preview::Target> containerPreviewTarget(LocalPlayer& player) {
+    std::shared_ptr<detail::ProjectionWorldLookup const> lookup;
+    std::shared_ptr<structure::LoadedStructure const> source;
+    detail::ProjectionSession::getInstance().withLockedState(
+        [&](detail::ProjectionState& state, overlay::BoundsWireframe&) {
+            std::lock_guard lifecycleLock(detail::projectionWorldLifecycleMutex());
+            if (!state.enabled || !state.structure || !state.worldLookup ||
+                state.placementCoordinatesInvalid || state.placementBuildActive ||
+                !structure::detail::StructureSession::getInstance().visible() ||
+                !projectionWorldViewMatches(state, player)) return;
+            lookup=state.worldLookup;
+            source=state.structure;
+        });
+    if(!lookup || !source)return {};
+    auto const eye=player.getEyePos();
+    auto const raw=player.getViewVector(1.f);
+    auto const len=std::sqrt(raw.x*raw.x+raw.y*raw.y+raw.z*raw.z);
+    if(!std::isfinite(len)||len<=0.f)return {};
+    Vec3 const dir{raw.x/len,raw.y/len,raw.z/len};
+    float const range=player.getPickRange();
+    auto cell=detail::checkedVoxelRayOrigin({eye.x,eye.y,eye.z},{dir.x,dir.y,dir.z},range);
+    if(!cell)return {};
+    std::array<lholo::place::detail::VoxelRayAxis,3> axes{
+        lholo::place::detail::voxelRayAxis(eye.x,(*cell)[0],dir.x),
+        lholo::place::detail::voxelRayAxis(eye.y,(*cell)[1],dir.y),
+        lholo::place::detail::voxelRayAxis(eye.z,(*cell)[2],dir.z)};
+    auto& region=player.getDimensionBlockSource();
+    for(int step=0;step<512;++step) {
+        int i=0;
+        if(axes[1].nextBoundary<axes[i].nextBoundary)i=1;
+        if(axes[2].nextBoundary<axes[i].nextBoundary)i=2;
+        auto& axis=axes[i];
+        if(axis.nextBoundary>range || !axis.step)return {};
+        (*cell)[i]+=axis.step;
+        axis.nextBoundary+=axis.delta;
+        auto [x,y,z]=*cell;
+        BlockPos const pos{x,y,z};
+        auto const key=std::tuple{x,y,z};
+        auto const* expected=lookup->blockAt(key);
+        auto const& actual=region.getBlock(pos);
+        if(expected && !expected->isAir()) {
+            // An actual block of a different type obstructs the blueprint.
+            if(!actual.isAir() && actual.getTypeName()!=expected->getTypeName())return {};
+            auto index=lookup->indexAt(key);
+            if(!index || *index>=source->renderBlocks.size())return {};
+            return structure::container_preview::Target{
+                pos,expected->getTypeName(),source->renderBlocks[*index].blockEntityNbt};
+        }
+        if(!actual.isAir())return {};
+    }
+    return {};
+}
+
 ProjectionQuery queryProjection(LocalPlayer& player, BlockPos const& worldPos) {
     ProjectionQuery result{nullptr, false};
     detail::ProjectionSession::getInstance().withLockedState(
@@ -243,6 +337,45 @@ ProjectionQuery queryProjection(LocalPlayer& player, BlockPos const& worldPos) {
         }
     );
     return result;
+}
+
+std::optional<ProjectionPickWorld> captureProjectionPickWorld(LocalPlayer& player) {
+    ProjectionPickWorld result;
+    detail::ProjectionSession::getInstance().withLockedState(
+        [&](detail::ProjectionState& state, overlay::BoundsWireframe&) {
+            std::lock_guard lifecycleLock(detail::projectionWorldLifecycleMutex());
+            if (!state.enabled || !state.structure || !state.worldLookup
+                || !state.expectedWorldBlockActors
+                || state.placementCoordinatesInvalid || state.placementBuildActive
+                || !structure::detail::StructureSession::getInstance().visible()) return;
+            if (!projectionWorldViewMatches(state, player)) return;
+            result.lookup = state.worldLookup;
+            result.actors = state.expectedWorldBlockActors;
+            result.region = &player.getDimensionBlockSource();
+        }
+    );
+    if (!result.lookup || !result.actors || !result.region) return std::nullopt;
+    return result;
+}
+
+bool withProjectionPickWorld(
+    ProjectionPickWorld const& world,
+    std::function<void()> const& action
+) {
+    if (!action || !world.lookup || !world.actors || !world.region) return false;
+    // The native pick substitutes ghost blocks through BlockSource reads.
+    // Without those hooks the ghost would resolve to air and the pick would
+    // silently do nothing, so refuse to run the action.
+    if (!detail::projectionBlockQueryHookActive()) return false;
+    // Keep the captured immutable view alive and expose it to BlockSource
+    // queries only for the synchronous native call, pinned to the local
+    // player's region. The projection lock is not held while Minecraft's pick
+    // block runs, so inventory/network callbacks cannot deadlock against
+    // projection state.
+    detail::ScopedTessellationBlocks projectedWorld{
+        *world.lookup, *world.actors, nullptr, world.region};
+    action();
+    return true;
 }
 
 ProjectionQuery queryPlacementProjection(LocalPlayer& player, BlockPos const& worldPos) {

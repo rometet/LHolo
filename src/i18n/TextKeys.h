@@ -44,6 +44,8 @@
     LHOLO_TEXT_KEY("label.structurePath", LabelStructurePath, "")                                        \
     LHOLO_TEXT_KEY("button.browse", ButtonBrowse, "")                                                    \
     LHOLO_TEXT_KEY("button.load", ButtonLoad, "")                                                        \
+    LHOLO_TEXT_KEY("button.loadAtSourceOrigin", ButtonLoadAtSourceOrigin, "")                            \
+    LHOLO_TEXT_KEY("hint.loadAtSourceOrigin", HintLoadAtSourceOrigin, "")                                \
     LHOLO_TEXT_KEY("button.closeProjection", ButtonCloseProjection, "")                                  \
     LHOLO_TEXT_KEY("material.listTitle", MaterialListTitle, "")                                          \
     LHOLO_TEXT_KEY("button.restoreLastProjection", ButtonRestoreLastProjection, "")                      \
@@ -137,10 +139,12 @@
     LHOLO_TEXT_KEY("button.resetHotkey", ButtonResetHotkey, "")                                          \
     LHOLO_TEXT_KEY("button.clearHotkey", ButtonClearHotkey, "")                                          \
     LHOLO_TEXT_KEY("button.resetAllHotkeys", ButtonResetAllHotkeys, "")                                  \
-    LHOLO_TEXT_KEY("hint.chatCommand", HintChatCommand, "")                                              \
-    /* Fixed-gesture input on the hotkeys page: the trigger key is fixed to                              \
-       Alt, so it is a switch instead of a rebindable slot. */                                           \
+    LHOLO_TEXT_KEY("hint.chatCommand", HintChatCommand, "")                                                \
+    /* Projection-offset wheel gesture: the wheel is fixed, the modifier chord                              \
+       is assignable. */                                                                                  \
     LHOLO_TEXT_KEY("checkbox.altWheelOffset", CheckboxAltWheelOffset, "")                                \
+    LHOLO_TEXT_KEY("label.projectionOffsetModifier", LabelProjectionOffsetModifier, "")                  \
+    LHOLO_TEXT_KEY("hint.projectionOffsetModifier", HintProjectionOffsetModifier, "")                    \
     LHOLO_TEXT_KEY("hotkey.openMenu", HotkeyOpenMenu, "")                                                \
     /* Move rows are ordered like HotkeyId's move slots: left, right, forward,                           \
        backward, up, down. */                                                                            \
@@ -154,7 +158,12 @@
     LHOLO_TEXT_KEY("hotkey.layerDecrease", HotkeyLayerDecrease, "")                                      \
     LHOLO_TEXT_KEY("hotkey.loadProjection", HotkeyLoadProjection, "")                                    \
     LHOLO_TEXT_KEY("hotkey.closeProjection", HotkeyCloseProjection, "")                                  \
+    LHOLO_TEXT_KEY("hotkey.toggleManualPlace", HotkeyToggleManualPlace, "")                              \
+    LHOLO_TEXT_KEY("hotkey.toggleEasyPlace", HotkeyToggleEasyPlace, "")                                  \
+    LHOLO_TEXT_KEY("hotkey.toggleRangePlace", HotkeyToggleRangePlace, "")                                \
+    LHOLO_TEXT_KEY("hotkey.toggleEasyPlaceMulti", HotkeyToggleEasyPlaceMulti, "")                        \
     LHOLO_TEXT_KEY("key.notSet", KeyNotSet, "")                                                          \
+    LHOLO_TEXT_KEY("key.unknown", KeyUnknown, "")                                                        \
     LHOLO_TEXT_KEY("key.mouseMiddle", KeyMouseMiddle, "")                                                \
     LHOLO_TEXT_KEY("key.mouseSide1", KeyMouseSide1, "")                                                  \
     LHOLO_TEXT_KEY("key.mouseSide2", KeyMouseSide2, "")                                                  \
@@ -175,20 +184,33 @@
     LHOLO_TEXT_KEY("button.close", ButtonClose, "")                                                      \
     LHOLO_TEXT_KEY("checkbox.manualPlace", CheckboxManualPlace, "")                                      \
     LHOLO_TEXT_KEY("checkbox.easyPlace", CheckboxEasyPlace, "")                                          \
+    LHOLO_TEXT_KEY("checkbox.easyPlaceMulti", CheckboxEasyPlaceMulti, "")                                \
     LHOLO_TEXT_KEY("checkbox.clientOnlyGrab", CheckboxClientOnlyGrab, "")                              \
     LHOLO_TEXT_KEY("hint.clientOnlyGrab", HintClientOnlyGrab, "")                                      \
+    LHOLO_TEXT_KEY("section.grabMaterials", SectionGrabMaterials, "")                                  \
+    LHOLO_TEXT_KEY("hint.grabModifierGesture", HintGrabModifierGesture, "")                            \
     LHOLO_TEXT_KEY("checkbox.rangePlace", CheckboxRangePlace, "")                                        \
     LHOLO_TEXT_KEY("mode.manual", ModeManual, "")                                                        \
     LHOLO_TEXT_KEY("mode.easy", ModeEasy, "")                                                            \
+    LHOLO_TEXT_KEY("mode.easyMulti", ModeEasyMulti, "")                                                  \
     LHOLO_TEXT_KEY("mode.range", ModeRange, "")                                                          \
     LHOLO_TEXT_KEY("hint.modeEnabled", HintModeEnabled, "")                                              \
-    LHOLO_TEXT_KEY("hint.assistedDisabledByConsent", HintAssistedDisabledByConsent, "")                  \
+    LHOLO_TEXT_KEY("hint.modeEnabledNoStructure", HintModeEnabledNoStructure, "")                        \
+    LHOLO_TEXT_KEY("hint.modeUnavailableNoStructure", HintModeUnavailableNoStructure, "")                \
+    LHOLO_TEXT_KEY("hint.modeUnavailableRuntime", HintModeUnavailableRuntime, "")                        \
     LHOLO_TEXT_KEY("hint.assistedDisabled", HintAssistedDisabled, "")                                    \
     LHOLO_TEXT_KEY("label.placementRadius", LabelPlacementRadius, "")                                    \
     LHOLO_TEXT_KEY("label.easyPlaceColumnDepth", LabelEasyPlaceColumnDepth, "")                        \
     LHOLO_TEXT_KEY("label.easyPlaceMaxPerTick", LabelEasyPlaceMaxPerTick, "")                          \
     LHOLO_TEXT_KEY("hint.easyPlaceMaxPerTick", HintEasyPlaceMaxPerTick, "")                            \
     LHOLO_TEXT_KEY("hint.easyPlaceColumnDepth", HintEasyPlaceColumnDepth, "")                          \
+    LHOLO_TEXT_KEY("hint.easyPlaceMulti", HintEasyPlaceMulti, "")                                      \
+    LHOLO_TEXT_KEY("hint.creativePickBlock", HintCreativePickBlock, "")                                \
+    LHOLO_TEXT_KEY("hint.easyPlaceMultiSettings", HintEasyPlaceMultiSettings, "")                      \
+    LHOLO_TEXT_KEY("section.easyPlaceStats", SectionEasyPlaceStats, "")                                  \
+    LHOLO_TEXT_KEY("hint.easyPlaceStats", HintEasyPlaceStats, "")                                        \
+    LHOLO_TEXT_KEY("label.easyPlaceStatsCounts", LabelEasyPlaceStatsCounts, "")                          \
+    LHOLO_TEXT_KEY("label.easyPlaceStatsTiming", LabelEasyPlaceStatsTiming, "")                          \
     LHOLO_TEXT_KEY("label.autoPlacementCooldown", LabelAutoPlacementCooldown, "")                        \
                                                                                                          \
     /* Interface settings page */                                                                        \
@@ -250,6 +272,7 @@
     LHOLO_TEXT_KEY("status.loaded", StatusLoaded, "")                                                    \
     LHOLO_TEXT_KEY("status.worldExited", StatusWorldExited, "")                                          \
     LHOLO_TEXT_KEY("status.projectionClosed", StatusProjectionClosed, "")                                \
+    LHOLO_TEXT_KEY("status.projectionEdited", StatusProjectionEdited, "")                                \
     LHOLO_TEXT_KEY("status.coordinatesInvalid", StatusCoordinatesInvalid, "")                            \
     LHOLO_TEXT_KEY("captureStatus.needTwoPoints", CaptureStatusNeedTwoPoints, "")                        \
     LHOLO_TEXT_KEY("captureStatus.selectionReady", CaptureStatusSelectionReady, "")                      \
@@ -363,6 +386,7 @@
     LHOLO_TEXT_KEY("hotkey.openVerification", HotkeyOpenVerification, "") \
     LHOLO_TEXT_KEY("hotkey.openMaterials", HotkeyOpenMaterials, "") \
     LHOLO_TEXT_KEY("hotkey.routeConflict", HotkeyRouteConflict, "") \
+    LHOLO_TEXT_KEY("hotkey.conflict", HotkeyConflict, "") \
     LHOLO_TEXT_KEY("hotkey.routeReserved", HotkeyRouteReserved, "") \
     LHOLO_TEXT_KEY("hotkey.routeUnavailable", HotkeyRouteUnavailable, "") \
     LHOLO_TEXT_KEY("page.files", PageFiles, "") \
@@ -386,6 +410,7 @@
     LHOLO_TEXT_KEY("hint.captureHowTo", HintCaptureHowTo, "") \
     LHOLO_TEXT_KEY("materials.all", MaterialsAll, "") \
     LHOLO_TEXT_KEY("materials.shortage", MaterialsShortage, "") \
+    LHOLO_TEXT_KEY("materials.shortageSummary", MaterialsShortageSummary, "") \
     LHOLO_TEXT_KEY("materials.ignored", MaterialsIgnored, "") \
     LHOLO_TEXT_KEY("materials.restore", MaterialsRestore, "") \
     LHOLO_TEXT_KEY("materials.export", MaterialsExport, "") \
@@ -394,6 +419,12 @@
     LHOLO_TEXT_KEY("materials.unknownKinds", MaterialsUnknownKinds, "") \
     LHOLO_TEXT_KEY("materials.scope", MaterialsScope, "") \
     LHOLO_TEXT_KEY("materials.inventoryHint", MaterialsInventoryHint, "") \
+    LHOLO_TEXT_KEY("materials.needColumn", MaterialsNeedColumn, "") \
+    LHOLO_TEXT_KEY("materials.ownedColumn", MaterialsOwnedColumn, "") \
+    LHOLO_TEXT_KEY("materials.shortColumn", MaterialsShortColumn, "") \
+    LHOLO_TEXT_KEY("materials.search", MaterialsSearch, "") \
+    LHOLO_TEXT_KEY("materials.sortShortage", MaterialsSortShortage, "") \
+    LHOLO_TEXT_KEY("materials.searchExportHint", MaterialsSearchExportHint, "") \
     LHOLO_TEXT_KEY("materials.counts", MaterialsCounts, "") \
     LHOLO_TEXT_KEY("materials.required", MaterialsRequired, "") \
     LHOLO_TEXT_KEY("materials.owned", MaterialsOwned, "") \
@@ -408,11 +439,40 @@
     LHOLO_TEXT_KEY("materials.failed", MaterialsFailed, "") \
     LHOLO_TEXT_KEY("materials.destination", MaterialsDestination, "") \
     LHOLO_TEXT_KEY("materials.exportHint", MaterialsExportHint, "") \
+    LHOLO_TEXT_KEY("materials.format.tsv", MaterialsFormatTsv, "") \
+    LHOLO_TEXT_KEY("materials.format.csv", MaterialsFormatCsv, "") \
+    LHOLO_TEXT_KEY("materials.format.json", MaterialsFormatJson, "") \
     LHOLO_TEXT_KEY("materials.exportStopping", MaterialsExportStopping, "") \
     LHOLO_TEXT_KEY("materials.shown", MaterialsShown, "") \
     LHOLO_TEXT_KEY("materials.ownedUnknown", MaterialsOwnedUnknown, "") \
     LHOLO_TEXT_KEY("materials.missingUnknown", MaterialsMissingUnknown, "") \
     LHOLO_TEXT_KEY("materials.source", MaterialsSource, "") \
+    LHOLO_TEXT_KEY("materials.multiplier", MaterialsMultiplier, "") \
+    LHOLO_TEXT_KEY("materials.multiplierHint", MaterialsMultiplierHint, "") \
+    LHOLO_TEXT_KEY("materials.multiplierInvalid", MaterialsMultiplierInvalid, "") \
+    LHOLO_TEXT_KEY("materials.multiplierApplied", MaterialsMultiplierApplied, "") \
+    LHOLO_TEXT_KEY("materials.multiplierScopeHud", MaterialsMultiplierScopeHud, "") \
+    LHOLO_TEXT_KEY("materials.multiplierScopePlacement", MaterialsMultiplierScopePlacement, "") \
+    LHOLO_TEXT_KEY("edit.title", EditTitle, "") \
+    LHOLO_TEXT_KEY("edit.hint", EditHint, "") \
+    LHOLO_TEXT_KEY("edit.pending", EditPending, "") \
+    LHOLO_TEXT_KEY("edit.block", EditBlock, "") \
+    LHOLO_TEXT_KEY("edit.set", EditSet, "") \
+    LHOLO_TEXT_KEY("edit.erase", EditErase, "") \
+    LHOLO_TEXT_KEY("edit.fill", EditFill, "") \
+    LHOLO_TEXT_KEY("edit.fillHint", EditFillHint, "") \
+    LHOLO_TEXT_KEY("edit.replace", EditReplace, "") \
+    LHOLO_TEXT_KEY("edit.undo", EditUndo, "") \
+    LHOLO_TEXT_KEY("edit.redo", EditRedo, "") \
+    LHOLO_TEXT_KEY("edit.commit", EditCommit, "") \
+    LHOLO_TEXT_KEY("edit.discard", EditDiscard, "") \
+    LHOLO_TEXT_KEY("edit.save", EditSave, "") \
+    LHOLO_TEXT_KEY("edit.saveHint", EditSaveHint, "") \
+    LHOLO_TEXT_KEY("edit.savePending", EditSavePending, "") \
+    LHOLO_TEXT_KEY("edit.saveNoStructure", EditSaveNoStructure, "") \
+    LHOLO_TEXT_KEY("edit.saveUnsupported", EditSaveUnsupported, "") \
+    LHOLO_TEXT_KEY("edit.saveFailed", EditSaveFailed, "") \
+    LHOLO_TEXT_KEY("edit.saved", EditSaved, "") \
     LHOLO_TEXT_KEY("menu.target", MenuTarget, "") \
     LHOLO_TEXT_KEY("menu.noTarget", MenuNoTarget, "") \
     LHOLO_TEXT_KEY("verifier.help", VerifierHelp, "") \

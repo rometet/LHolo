@@ -5,9 +5,11 @@
 
 #include "ServerConfig.h"
 #include "AdminCommands.h"
+#include "WorldEditCommands.h"
 #include "ServerPacketAdapter.h"
 #include "SyncService.h"
 #include "PlayerIdentity.h"
+#include "worldedit/WorldEditRuntime.h"
 
 // LHoloSyncServer — dedicated-server companion plugin for LHolo Integrated Sync.
 // Installed only on the BDS server; ordinary clients only update LHolo.dll.
@@ -83,12 +85,31 @@ bool LHoloSyncServer::enable() {
     if (!registerAdminCommands()) {
         serverLogWarn("LHoloSyncServer: /lholosync command registration failed");
     }
+    // World editing is registered unconditionally but refuses every operation
+    // unless `world_edit.enabled` is true, so an administrator can see the
+    // command exists and why it is refusing. The executor must be installed
+    // before the tick listener can drain a batch: install() records the
+    // BlockSource owner thread, which is the guard that refuses a batch from
+    // any other thread.
+    if (!worldedit::install()) {
+        serverLogError("LHoloSyncServer: world-edit executor failed to install");
+        uninstallServerPacketAdapter();
+        SyncService::instance().stop();
+        return false;
+    }
+    if (!registerWorldEditCommands()) {
+        serverLogWarn("LHoloSyncServer: /lholoedit command registration failed");
+    }
     serverLogInfo("LHoloSyncServer enabled (version " + std::string(kServerModVersion) + ")");
     return true;
 }
 
 bool LHoloSyncServer::disable() {
     PlayerIdentityResolver::instance().uninstall();
+    // Drop the world-edit plan, journal and owner thread before the packet
+    // adapter stops draining, so no queued batch can run against a released
+    // BlockSource.
+    worldedit::uninstall();
     uninstallServerPacketAdapter();
     SyncService::instance().stop();
     serverLogInfo("LHoloSyncServer disabled");

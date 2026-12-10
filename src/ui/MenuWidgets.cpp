@@ -117,15 +117,16 @@ void renderSteppedInt(
     // stepped editor is one control group, so use a tighter local rhythm to
     // keep '-' value '+' visually connected.
     auto const spacing = ImGui::GetStyle().ItemSpacing.x * 0.55f;
-    if (metrics.compact) {
-        ImGui::TextUnformatted(label);
+    bool const compact=metrics.compact || ImGui::GetContentRegionAvail().x < ImGui::CalcTextSize(label).x+spacing+buttonWidth*4.f;
+    if (compact) {
+        ImGui::TextWrapped("%s",label);
     } else {
         ImGui::AlignTextToFramePadding();
         ImGui::TextUnformatted(label);
         ImGui::SameLine(0.0f, spacing);
     }
-    auto const available = ImGui::GetContentRegionAvail().x;
-    auto const controlWidth = metrics.compact ? available : fieldWidth(metrics);
+    auto const available = std::max(1.f,ImGui::GetContentRegionAvail().x);
+    auto const controlWidth = compact ? available : std::min(available,std::max(buttonWidth*4.f,fieldWidth(metrics)));
     auto const inputMaximum = std::max(0.0f, controlWidth - buttonWidth * 2.0f - spacing * 2.0f);
     char valueText[16]{};
     std::snprintf(valueText, sizeof(valueText), "%d", value);
@@ -134,30 +135,22 @@ void renderSteppedInt(
     auto const desiredInputWidth = ImGui::CalcTextSize(valueText).x + framePadding;
     auto const inputWidth = std::min(inputMaximum, std::max(minimumInputWidth, desiredInputWidth));
     auto const groupWidth = buttonWidth * 2.0f + inputWidth + spacing * 2.0f;
-    if (metrics.compact && controlWidth > groupWidth) {
+    if (compact && controlWidth > groupWidth) {
         ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (controlWidth - groupWidth) * 0.5f);
     }
     if (ImGui::Button("-", ImVec2(buttonWidth, 0.0f))) {
         if (value > minimum) --value;
     }
     ImGui::SameLine(0.0f, spacing);
-    // Dear ImGui's numeric input is left-aligned.  Keep the widget for
-    // keyboard editing but paint its resting value in the centre of the
-    // compact, auto-sized number field.
-    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
+    // Use native input rendering so active text, selection and caret stay visible.
     ImGui::SetNextItemWidth(inputWidth);
     if (ImGui::InputInt("##Value", &value, 0, 0)) {
         value = std::clamp(value, minimum, maximum);
     }
-    ImGui::PopStyleColor();
-    auto const inputRectMinimum = ImGui::GetItemRectMin();
-    auto const inputRectMaximum = ImGui::GetItemRectMax();
     ImGui::SameLine(0.0f, spacing);
     if (ImGui::Button("+", ImVec2(buttonWidth, 0.0f))) {
         if (value < maximum) ++value;
     }
-    std::snprintf(valueText, sizeof(valueText), "%d", value);
-    drawCenteredInputValue(valueText, inputRectMinimum, inputRectMaximum);
     ImGui::PopID();
 }
 
@@ -173,15 +166,16 @@ void renderSteppedFloat(
     ImGui::PushID(id);
     auto const buttonWidth = ImGui::GetFrameHeight();
     auto const spacing = ImGui::GetStyle().ItemSpacing.x * 0.55f;
-    if (metrics.compact) {
-        ImGui::TextUnformatted(label);
+    bool const compact=metrics.compact || ImGui::GetContentRegionAvail().x < ImGui::CalcTextSize(label).x+spacing+buttonWidth*4.f;
+    if (compact) {
+        ImGui::TextWrapped("%s",label);
     } else {
         ImGui::AlignTextToFramePadding();
         ImGui::TextUnformatted(label);
         ImGui::SameLine(0.0f, spacing);
     }
-    auto const available = ImGui::GetContentRegionAvail().x;
-    auto const controlWidth = metrics.compact ? available : fieldWidth(metrics);
+    auto const available = std::max(1.f,ImGui::GetContentRegionAvail().x);
+    auto const controlWidth = compact ? available : std::min(available,std::max(buttonWidth*4.f,fieldWidth(metrics)));
     auto const inputMaximum = std::max(0.0f, controlWidth - buttonWidth * 2.0f - spacing * 2.0f);
     char valueText[16]{};
     std::snprintf(valueText, sizeof(valueText), "%.1f", value);
@@ -190,26 +184,20 @@ void renderSteppedFloat(
     auto const desiredInputWidth = ImGui::CalcTextSize(valueText).x + framePadding;
     auto const inputWidth = std::min(inputMaximum, std::max(minimumInputWidth, desiredInputWidth));
     auto const groupWidth = buttonWidth * 2.0f + inputWidth + spacing * 2.0f;
-    if (metrics.compact && controlWidth > groupWidth) {
+    if (compact && controlWidth > groupWidth) {
         ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (controlWidth - groupWidth) * 0.5f);
     }
     if (ImGui::Button("-", ImVec2(buttonWidth, 0.0f))) {
         value = std::max(minimum, value - step);
     }
     ImGui::SameLine(0.0f, spacing);
-    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
     ImGui::SetNextItemWidth(inputWidth);
     ImGui::InputFloat("##Value", &value, 0.0f, 0.0f, "%.1f");
-    ImGui::PopStyleColor();
-    auto const inputRectMinimum = ImGui::GetItemRectMin();
-    auto const inputRectMaximum = ImGui::GetItemRectMax();
     ImGui::SameLine(0.0f, spacing);
     if (ImGui::Button("+", ImVec2(buttonWidth, 0.0f))) {
         value = std::min(maximum, value + step);
     }
     value = std::clamp(std::round(value * 10.0f) / 10.0f, minimum, maximum);
-    std::snprintf(valueText, sizeof(valueText), "%.1f", value);
-    drawCenteredInputValue(valueText, inputRectMinimum, inputRectMaximum);
     ImGui::PopID();
 }
 

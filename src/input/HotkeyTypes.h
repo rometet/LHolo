@@ -30,6 +30,16 @@ enum class HotkeyId : std::uint8_t {
     OpenFiles,
     OpenVerification,
     OpenMaterials,
+    // Independent toggle bindings for the other two exclusive assisted
+    // placement routes. Appended after the published slots so every existing
+    // HotkeyId value (and the HUD-control ABI that exposes it) stays stable.
+    // Pressing one enables that route, or turns it off when already active.
+    ToggleEasyPlace,
+    ToggleRangePlace,
+    // Explicit high-speed multi-placement Easy Place. Appended after the
+    // published slots so every prior HotkeyId value and HUD-control slot keeps
+    // its meaning. Pressing it selects EasyMulti, or returns to ordinary Easy.
+    ToggleEasyPlaceMulti,
     Count
 };
 
@@ -44,7 +54,10 @@ inline constexpr std::size_t kMoveHotkeyCount
 inline constexpr std::size_t kDirectMenuHotkeyFirst = hotkeyIndex(HotkeyId::OpenPlaced);
 inline constexpr std::size_t kDirectMenuHotkeyCount = 4;
 [[nodiscard]] constexpr bool isDirectMenuHotkey(std::size_t index) noexcept {
-    return index >= kDirectMenuHotkeyFirst && index < kHotkeyCount;
+    // The four direct routes are contiguous at their published IDs. Later
+    // appended slots (Easy/Range toggles) are not navigation routes.
+    return index >= kDirectMenuHotkeyFirst
+        && index < kDirectMenuHotkeyFirst + kDirectMenuHotkeyCount;
 }
 
 } // namespace lholo::input

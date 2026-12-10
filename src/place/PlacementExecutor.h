@@ -28,6 +28,14 @@ struct PlacementContext {
 
 void tickEasyPlace(LocalPlayer& player);
 
+// Post-origin InventorySlot/InventoryContent observation. Called only after the
+// native handler returned and the slot image was applied. It never treats the
+// packet as proof: the live inventory, the outstanding receipt, owner, mode,
+// world and aim must still match before a coalesced continuation is requested.
+// Value-only notification: foreign/reentrant callbacks coalesce without looking
+// up a client or borrowing a Player. Live reads require the observed game thread.
+void notifyInventorySlotApplied(int containerId, int slot) noexcept;
+
 enum class ManualTargetStatus {
     None,
     MissingMaterial,

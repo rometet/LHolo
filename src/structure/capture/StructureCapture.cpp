@@ -211,6 +211,8 @@ void tick(LocalPlayer& player) {
     auto const client=ll::service::getClientInstance();
     bool const gameplayInputEnabled=client && client->getLocalPlayer()==&player
         && client->isInGameInputEnabled();
+    bool const gameplayHudScreen=client && client->getLocalPlayer()==&player
+        && ::lholo::structure::detail::isGameplayHudScreen(client->getTopScreenName());
     auto const sampledAtMillis=GetTickCount64();
     {
         std::lock_guard lock(gMutex);
@@ -223,7 +225,7 @@ void tick(LocalPlayer& player) {
         if(anchorCell)anchor=std::array<int,3>{
             (*anchorCell)[0],(*anchorCell)[1]-1,(*anchorCell)[2]};
         gClientView.publish(context.level, context.dimension, player.getRotation().y,
-            {forward.x, forward.y, forward.z},gameplayInputEnabled,sampledAtMillis,anchor);
+            {forward.x, forward.y, forward.z},gameplayInputEnabled,sampledAtMillis,anchor,gameplayHudScreen);
         auto const points = gRequests.takePoints();
         if (points) {
             auto const position = player.getFeetPos();

@@ -37,6 +37,14 @@ std::shared_ptr<LoadedStructure> loadStructureFile(std::filesystem::path const& 
 // Call on a fully finalized, unpublished structure on the main thread, before
 // session.replaceLoaded(). The same effective cells are used by all systems.
 void filterLoadedRegions(LoadedStructure& loaded,std::vector<RegionSetting> const& settings);
+// Recomputes the per-cell material indices after the cell set changed (for
+// example after a projection edit). Must run on the game thread because it
+// reads native block names.
+void assignMaterialIndices(LoadedStructure& loaded);
+// Allocates the next structure generation. Every generation-keyed consumer
+// (projection state, materials, verifier) retires its cached data when it
+// changes, so an edited structure must take a fresh value.
+std::uint64_t nextStructureGeneration();
 // Cheap world-independent metadata view. Only effective cells are copied by
 // filterLoadedRegions; unfiltered native region arrays stay shared/immutable.
 std::shared_ptr<LoadedStructure> makeCachedRegionView(

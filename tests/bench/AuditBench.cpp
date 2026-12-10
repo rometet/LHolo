@@ -9,6 +9,8 @@
 #include "projection/core/LiquidBoundaryMaskCache.h"
 #include "block/MaterialKeyCache.h"
 #include "block/BlockPlacementRules.h"
+#include "structure/ProjectionEditApply.h"
+#include "structure/ProjectionEditModel.h"
 
 #include <algorithm>
 #include <chrono>
@@ -345,14 +347,66 @@ void materialKeyBench(std::size_t blocks) {
     std::printf("material_key blocks=%zu palette=64 lookups=%zu us=%.3f factories=%zu checksum=%llu\n",
         blocks, blocks * 4, elapsed, factories, static_cast<unsigned long long>(checksum));
 }
+// Projection edit merge cost. The overlay is sparse by design, so the merge
+// must be O(edits + cells), not O(volume) per edit. This measures the pure
+// merge only: native block resolution and material-index recomputation are
+// excluded because they require a game process.
+void projectionEditMergeBench(int side, std::size_t edits) {
+    using namespace lholo::structure;
+    auto const blockA = reinterpret_cast<Block const*>(static_cast<std::uintptr_t>(0x1000));
+    auto const blockB = reinterpret_cast<Block const*>(static_cast<std::uintptr_t>(0x2000));
+    auto base = std::make_shared<LoadedStructure>();
+    base->sizeX = side;
+    base->sizeY = side;
+    base->sizeZ = side;
+    base->volume = static_cast<std::uint64_t>(side) * side * side;
+    base->generation = 1;
+    base->renderBlocks.reserve(static_cast<std::size_t>(base->volume));
+    for (int x = 0; x < side; ++x)
+        for (int y = 0; y < side; ++y)
+            for (int z = 0; z < side; ++z)
+                base->renderBlocks.push_back({x, y, z, blockA, nullptr, {}, 0, -1, 0});
+    base->primaryBlocks = base->renderBlocks.size();
+
+    ProjectionEditModel model;
+    model.bind(base->generation, Cell{side, side, side});
+    // Spread the edits across the volume so the merge cannot rely on locality.
+    for (std::size_t i = 0; i < edits; ++i) {
+        auto const x = static_cast<int>((i * 7919) % static_cast<std::size_t>(side));
+        auto const y = static_cast<int>((i * 104729) % static_cast<std::size_t>(side));
+        auto const z = static_cast<int>((i * 1299709) % static_cast<std::size_t>(side));
+        model.setCell(Cell{x, y, z}, blockB);
+    }
+    auto const resolve = [blockB](Cell local) -> std::optional<StructureBlock> {
+        return StructureBlock{static_cast<int>(local.x), static_cast<int>(local.y),
+            static_cast<int>(local.z), blockB, nullptr, {}, 0, -1, 0};
+    };
+    std::uint64_t generation = 2;
+    std::size_t applied{};
+    auto const elapsed = medianMicros([&] {
+        auto result = applyProjectionEdits(base, model, resolve, generation++);
+        applied = result.applied;
+        checksum += result.structure ? result.structure->renderBlocks.size() : 0;
+    }, 15);
+    std::printf("projection_edit_merge side=%d cells=%llu edits=%zu applied=%zu us=%.3f\n",
+        side, static_cast<unsigned long long>(base->volume), edits, applied, elapsed);
+}
 } // namespace
-int main(int argc, char** argv) {
-    if (argc == 2 && std::string_view{argv[1]} == "--snapshot-profile") {
+int main(int argc, char** argv) {    if (argc == 2 && std::string_view{argv[1]} == "--snapshot-profile") {
         snapshotProfile();
         return checksum == 0;
     }
     if (argc == 2 && std::string_view{argv[1]} == "--material-keys") {
         for (auto const million : {1, 4}) materialKeyBench(static_cast<std::size_t>(million) * 1024 * 1024);
+        return checksum == 0;
+    }
+    if (argc == 2 && std::string_view{argv[1]} == "--projection-edit") {
+        // Sparse overlays on a large blueprint: the merge must scale with the
+        // edit count, not with the volume.
+        for (auto const side : {32, 64, 96}) {
+            for (auto const edits : {std::size_t{1}, std::size_t{64}, std::size_t{1024}})
+                projectionEditMergeBench(side, edits);
+        }
         return checksum == 0;
     }
     if (argc != 1) return 2;

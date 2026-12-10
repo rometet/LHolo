@@ -15,6 +15,7 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 #include "overlay/ImGuiOverlay.h"
+#include "structure/ContainerPreview.h"
 #include "overlay/PresentFrameStats.h"
 #include "overlay/GpuUtilizationProbe.h"
 #include "projection/runtime/ProjectionFrameTiming.h"
@@ -62,6 +63,7 @@
 #include <thread>
 
 #include "input/MenuInputGuard.h"
+#include "place/ProjectionPickBlock.h"
 #include "plugin/LHolo.h"
 #include "structure/StructureLoader.h"
 #include "structure/StructureUiState.h"
@@ -648,6 +650,8 @@ std::optional<LRESULT> handleWindowMessage(HWND window, UINT message, WPARAM wPa
         gGameMouseHandoffRequest.resetWindow(0, 0);
     }
     if (message == WM_KILLFOCUS || (message == WM_ACTIVATEAPP && wParam == FALSE)) {
+        place::cancelPendingProjectionPickBlock();
+        structure::container_preview::clear();
         structure::resetHotkeyState();
         companion::close();
         if (structure::isGuiVisible()) structure::requestOpenGui();
@@ -751,6 +755,20 @@ std::optional<LRESULT> handleWindowMessage(HWND window, UINT message, WPARAM wPa
                 return 1;
             }
         }
+    }
+
+    // Creative-only contextual pick: one ordinary middle click on a visible
+    // projected ghost. An explicit middle-button hotkey or an active rebind
+    // capture was handled above and therefore wins. This only records one
+    // request for the next LocalPlayer simulation tick; it never resolves a
+    // world/player pointer or calls native engine code from the window
+    // procedure, and it never consumes the real message. Vanilla therefore
+    // still receives every middle click, including ineligible ones.
+    if (!gShuttingDown.load(std::memory_order_acquire)
+        && (message == WM_MBUTTONDOWN || message == WM_MBUTTONDBLCLK)) {
+        (void)place::requestCreativeProjectionPickBlock(
+            reinterpret_cast<std::uintptr_t>(window),
+            isForegroundGameWindow(window) && !companion::isVisible());
     }
 
     if (!gShuttingDown.load(std::memory_order_acquire)
@@ -960,7 +978,7 @@ void render(IDXGISwapChain* swapChain) {
     auto const showCompanionGui = companion::isVisible();
     auto const showGui = showLholoGui || showCompanionGui;
     auto const showHud = !showGui
-        && (structure::hasHudInfo() || companion::hudNeeded());
+        && (structure::hasHudInfo() || companion::hudNeeded() || structure::container_preview::visible());
     if (gGuiVisibleLastFrame != showGui) {
         if (!showGui) {
             prepareMouseHandoff(gWindow);
@@ -1071,6 +1089,7 @@ void render(IDXGISwapChain* swapChain) {
             } else {
                 structure::renderHud();
                 structure::renderMaterialHud();
+                structure::container_preview::draw();
                 if (!independentCompanion)
                     companion::drawHud(ImGui::GetCurrentContext());
             }

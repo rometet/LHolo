@@ -74,7 +74,7 @@ LL_TYPE_INSTANCE_HOOK(
     app::hook_lifecycle::DetourGuard guard;
     if (!guard) return origin(position);
     try {
-        if (auto const* block = findTessellationBlock(position)) return *block;
+        if (auto const* block = findTessellationBlock(position, this)) return *block;
     } catch (std::exception const& exception) {
         app::reportNativeCallbackFailure("projection world hook", exception.what());
     } catch (...) {
@@ -96,9 +96,9 @@ LL_TYPE_INSTANCE_HOOK(
     if (!guard) return origin(position, layer);
     try {
         if (layer == 0) {
-            if (auto const* block = findTessellationBlock(position)) return *block;
+            if (auto const* block = findTessellationBlock(position, this)) return *block;
         } else if (layer == 1) {
-            if (auto const* liquid = findTessellationLiquid(position)) return *liquid;
+            if (auto const* liquid = findTessellationLiquid(position, this)) return *liquid;
         }
     } catch (std::exception const& exception) {
         app::reportNativeCallbackFailure("projection world hook", exception.what());
@@ -119,7 +119,7 @@ LL_TYPE_INSTANCE_HOOK(
     app::hook_lifecycle::DetourGuard guard;
     if (!guard) return origin(position);
     try {
-        if (auto const* liquid = findTessellationLiquid(position)) return *liquid;
+        if (auto const* liquid = findTessellationLiquid(position, this)) return *liquid;
     } catch (std::exception const& exception) {
         app::reportNativeCallbackFailure("projection world hook", exception.what());
     } catch (...) {
@@ -139,7 +139,7 @@ LL_TYPE_INSTANCE_HOOK(
     app::hook_lifecycle::DetourGuard guard;
     if (!guard) return origin(position);
     try {
-        if (auto const* actor = findTessellationBlockActor(position)) return actor;
+        if (auto const* actor = findTessellationBlockActor(position, this)) return actor;
     } catch (std::exception const& exception) {
         app::reportNativeCallbackFailure("projection world hook", exception.what());
     } catch (...) {
@@ -360,6 +360,12 @@ bool uninstallProjectionGameHooks() {
         ok
     );
     return ok;
+}
+
+bool projectionBlockQueryHookActive() {
+    return gProjectionGameHookStatus.getBlock
+        && gProjectionGameHookStatus.getBlockLayer
+        && gProjectionGameHookStatus.getBlockEntity;
 }
 
 } // namespace lholo::projection::detail

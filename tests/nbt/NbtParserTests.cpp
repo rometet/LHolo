@@ -16,6 +16,7 @@
 #include "place/VoxelRayAxis.h"
 #include "place/PlacementQuantization.h"
 #include "NbtTypeChecks.h"
+#include "McstructureWriterChecks.h"
 #include "LiquidBoundaryCacheChecks.h"
 #include "ui/FileDialog.h"
 #include "block/MaterialKeyCache.h"
@@ -402,6 +403,21 @@ void testClientViewState() {
     lholo::structure::detail::ClientViewState state;
     int level{}, dimension{}, otherDimension{};
     check(!state.snapshot(), "native view unavailable before player tick");
+    using lholo::structure::detail::isGameplayHudScreen;
+    using lholo::structure::detail::hudScreenAvailable;
+    check(isGameplayHudScreen("hud_screen") && isGameplayHudScreen("in_game_play_screen"), "HUD gameplay screen allowlist");
+    for (auto screen : {"inventory_screen","crafting_screen","chest_screen","trade_screen","pause_screen","chat_screen","start_screen",""})
+        check(!isGameplayHudScreen(screen), "HUD rejects non-gameplay screens");
+    check(!hudScreenAvailable(state.snapshot(),1000), "HUD rejects missing sample");
+    state.publish(&level,&dimension,0,{1,0,0},true,1000,std::nullopt,true);
+    check(hudScreenAvailable(state.snapshot(),1000) && hudScreenAvailable(state.snapshot(),1250), "HUD accepts fresh gameplay snapshot");
+    check(!hudScreenAvailable(state.snapshot(),1251) && !hudScreenAvailable(state.snapshot(),999), "HUD rejects stale and future sample");
+    state.publish(&level,&dimension,0,{1,0,0},false,1100,std::nullopt,false);
+    check(!hudScreenAvailable(state.snapshot(),1100), "HUD hides on inventory transition");
+    state.publish(&level,&dimension,0,{1,0,0},true,1200,std::nullopt,true);
+    check(hudScreenAvailable(state.snapshot(),1200), "HUD resumes on gameplay transition");
+    state.invalidate();
+    check(!hudScreenAvailable(state.snapshot(),1200), "HUD hides after world leave");
     state.publish(&level, &dimension, 90, {1, 0, 0});
     auto const first = state.snapshot();
     check(first && first->yaw == 90 && first->forward == (std::array<float, 3>{1, 0, 0}), "view is a copied tick value");
@@ -756,6 +772,7 @@ int main() {
     try { (void)JavaNbtReader{valid, 16}.readRoot(); }
     catch (std::runtime_error const&) { budgetRejected = true; }
     check(budgetRejected, "decoded memory budget applies to compound nodes");
+    lholo::tests::runMcstructureWriterChecks([](bool ok) { check(ok, "mcstructure writer"); });
     std::printf("LHoloNbtTests: %d checks, %d failures\n", gChecks, gFailures);
     return gFailures ? 1 : 0;
 }

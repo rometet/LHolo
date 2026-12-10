@@ -88,6 +88,21 @@ class ProjectionDrawCache {
     // every section and recreating all CPU draw lists at each upload.
     void noteMeshUpload(std::size_t section) { mChangedSections.push_back(section); }
 
+    // A pose change retires ALL resident meshes, not just the next uploaded
+    // section. Force a full record scan even if progressive uploads arrive
+    // before the next prepare(), and discard all old draw IDs immediately.
+    void invalidateAllMeshes() {
+        mResourcesValid = mOrderValid = mListsValid = mGhostOrderValid = false;
+        mChangedSections.clear();
+        mResidents.clear();
+        mActiveSections.clear();
+        mSortedCandidates.clear();
+        mDistanceOrder.clear();
+        mGhostOrder.clear();
+        for (auto& list : lists) list.clear();
+        transparentTerrain.clear();
+    }
+
     // ReadRecord inspects active storage only during resource/layout changes.
     // IsVisible reads this frame's classification. Neither callback is retained.
     template <class ReadRecord, class IsVisible>

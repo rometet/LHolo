@@ -130,17 +130,22 @@ void renderCase(std::filesystem::path const& output,int width,int height,float s
         model.captureWorldAvailable=true;model.capture.first={true,10,64,10};model.capture.second={true,20,70,20};
         model.pathBuffer=nullptr;model.pathBufferSize=0;
     }
+    // Every production frame publishes all persistent bindings, so every page
+    // fixture does the same. This lets the previews prove that page-local
+    // bind/reset/clear controls render and stay inside their cards.
+    std::array<lholo::i18n::TextKey,18> labels{
+        lholo::i18n::TextKey::HotkeyOpenMenu,lholo::i18n::TextKey::HotkeyMoveLeft,lholo::i18n::TextKey::HotkeyMoveRight,
+        lholo::i18n::TextKey::HotkeyMoveForward,lholo::i18n::TextKey::HotkeyMoveBackward,lholo::i18n::TextKey::HotkeyMoveUp,
+        lholo::i18n::TextKey::HotkeyMoveDown,lholo::i18n::TextKey::HotkeyLayerIncrease,lholo::i18n::TextKey::HotkeyLayerDecrease,
+        lholo::i18n::TextKey::HotkeyLoadProjection,lholo::i18n::TextKey::HotkeyCloseProjection,
+        lholo::i18n::TextKey::HotkeyToggleManualPlace,
+        lholo::i18n::TextKey::HotkeyOpenPlaced,lholo::i18n::TextKey::HotkeyOpenFiles,
+        lholo::i18n::TextKey::HotkeyOpenVerification,lholo::i18n::TextKey::HotkeyOpenMaterials,
+        lholo::i18n::TextKey::HotkeyToggleEasyPlace,lholo::i18n::TextKey::HotkeyToggleRangePlace};
+    for(std::size_t i=0;i<model.hotkeys.size();++i)
+        model.hotkeys[i]={static_cast<HotkeyId>(i),lholo::i18n::tr(labels[i]),i>=12?"---":"F10",false};
     if(directCase==1 || directCase==2 || model.page==MenuPage::Hotkeys) {
         model.page=MenuPage::Hotkeys;
-        std::array<lholo::i18n::TextKey,16> labels{
-            lholo::i18n::TextKey::HotkeyOpenMenu,lholo::i18n::TextKey::HotkeyMoveLeft,lholo::i18n::TextKey::HotkeyMoveRight,
-            lholo::i18n::TextKey::HotkeyMoveForward,lholo::i18n::TextKey::HotkeyMoveBackward,lholo::i18n::TextKey::HotkeyMoveUp,
-            lholo::i18n::TextKey::HotkeyMoveDown,lholo::i18n::TextKey::HotkeyLayerIncrease,lholo::i18n::TextKey::HotkeyLayerDecrease,
-            lholo::i18n::TextKey::HotkeyLoadProjection,lholo::i18n::TextKey::HotkeyCloseProjection,lholo::i18n::TextKey::CheckboxManualPlace,
-            lholo::i18n::TextKey::HotkeyOpenPlaced,lholo::i18n::TextKey::HotkeyOpenFiles,
-            lholo::i18n::TextKey::HotkeyOpenVerification,lholo::i18n::TextKey::HotkeyOpenMaterials};
-        for(std::size_t i=0;i<model.hotkeys.size();++i)
-            model.hotkeys[i]={static_cast<HotkeyId>(i),lholo::i18n::tr(labels[i]),i>=12?"---":"F10",false};
         model.hotkeys[13].conflict=lholo::i18n::tr(labels[0]);model.hotkeys[15].reserved=true;
         model.directMenuRoutesReady=directCase==1;
     }
@@ -322,6 +327,10 @@ int main(int argc,char** argv) {
         for(std::size_t page=0;page<lholo::ui::kMenuPageCount;++page) {
             renderCase(dir/("japanese-page-"+std::to_string(page)+"-1280.ppm"),1280,720,1,false,false,100+int(page));
         }
+        // Narrow-width proof for the two pages with the densest page-local
+        // binding controls (projection actions + wheel, three modes + grab).
+        renderCase(dir/"japanese-page-0-640.ppm",640,480,1,false,false,100);
+        renderCase(dir/"japanese-page-7-640.ppm",640,480,1,false,false,107);
         renderCase(dir/"materials-all-1920.ppm",1920,1080,1,false,false,30);
         renderCase(dir/"materials-shortage.ppm",1920,1080,1,false,false,31);
         renderCase(dir/"materials-ignored.ppm",1920,1080,1,false,false,32);

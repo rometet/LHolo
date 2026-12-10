@@ -3,6 +3,7 @@
 // It accepts the server's real ContainerOpen/InventoryContent then dispatches
 // one normal ItemStackRequest. No server behavior pack or custom command.
 #include "structure/ClientOnlyGrab.h"
+#include "place/PlacementExecutor.h"
 #include "structure/MaterialTracker.h"
 #include "structure/MaterialGrabRules.h"
 #include "structure/InventoryContents.h"
@@ -149,7 +150,7 @@ bool armFromPacketBlock(BlockPos const& pos,char const* trigger) {
         .getBlockSourceFromMainChunkSource().getBlock(pos);
     if(!validContainerBlock(&block))return false;
     bool complete=true;
-    auto const carried=structure::countInventoryItems(player->getInventory(),&complete);
+    auto const carried=structure::countInventoryItems(*player,&complete);
     if(computeGrabBudget(hud->requirements,carried,complete).empty())return false;
     std::lock_guard lock(mutex);
     if(sess.phase!=SilentSession::Phase::Idle)return false;
@@ -331,6 +332,11 @@ LL_TYPE_INSTANCE_HOOK(SilentInventoryContentHook,ll::memory::HookPriority::Norma
         }
     }
     if(!consumed)origin(source,packet);
+    if(guard && !consumed && installed.load(std::memory_order_acquire)
+        && packet.mInventoryId==ContainerID::Inventory) {
+        lholo::place::detail::notifyInventorySlotApplied(
+            static_cast<int>(packet.mInventoryId),-1);
+    }
 }
 LL_TYPE_INSTANCE_HOOK(SilentInventorySlotHook,ll::memory::HookPriority::Normal,
     LegacyClientNetworkHandler,&LegacyClientNetworkHandler::$handle,void,
@@ -344,6 +350,11 @@ LL_TYPE_INSTANCE_HOOK(SilentInventorySlotHook,ll::memory::HookPriority::Normal,
             && sess.containerId==packet.mInventoryId;
     }
     if(!ignore)origin(source,packet);
+    if(guard && !ignore && installed.load(std::memory_order_acquire)
+        && packet.mInventoryId==ContainerID::Inventory) {
+        lholo::place::detail::notifyInventorySlotApplied(
+            static_cast<int>(packet.mInventoryId),static_cast<int>(packet.mSlot));
+    }
 }
 LL_TYPE_INSTANCE_HOOK(SilentResponseHook,ll::memory::HookPriority::Normal,
     ClientNetworkHandler,&ClientNetworkHandler::$handle,void,
@@ -467,7 +478,7 @@ bool submitBatch(LocalPlayer& player) {
             return false;
         }
         bool complete=true;
-        auto counts=structure::countInventoryItems(player.getInventory(),&complete);
+        auto counts=structure::countInventoryItems(player,&complete);
         auto hud=StructureUiState::getInstance().materialHudView();
         if(!complete || !hud || !hud->ready){
             sess.phase=SilentSession::Phase::Closing;
