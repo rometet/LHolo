@@ -873,6 +873,44 @@ int main() {
         check(lastPredictionSource==&itemSource&&target.itemSpecificPrediction,
             "planner uses the real item block type and records item-specific prediction");
     }
+    check(detail::suppressRepeatedTrapdoorUse(true,false,false,true,"minecraft:oak_trapdoor"),
+        "continued use on freshly assisted trapdoor is consumed");
+    check(!detail::suppressRepeatedTrapdoorUse(true,true,false,true,"minecraft:oak_trapdoor")
+        && !detail::suppressRepeatedTrapdoorUse(true,false,true,true,"minecraft:oak_trapdoor")
+        && !detail::suppressRepeatedTrapdoorUse(true,false,false,false,"minecraft:oak_trapdoor")
+        && !detail::suppressRepeatedTrapdoorUse(false,false,false,true,"minecraft:oak_trapdoor")
+        && !detail::suppressRepeatedTrapdoorUse(true,false,false,true,"minecraft:chest"),
+        "fresh presses, native dispatch, old blocks and unrelated interactions pass");
+    // Ladder is wall-mounted, with facing pointing away from its support.
+    for(int face=2;face<6;++face) {
+        reset(player);
+        Block ladder{.name="minecraft:ladder",.states={{"facing_direction",std::to_string(face)}},.mNetworkId=2};
+        auto sf=oppositeFace(static_cast<uchar>(face));
+        player.region.cells[neighborOf({},sf)]=stone;
+        ProjectionTarget target;
+        check(resolveOrientedPlacementActual(player,player.region,makePlacementContext({}, {}, 4),{},ladder,0,&ladder,target)
+            && target.face==face && target.at==neighborOf({},sf) && !target.requireNativeRotationSync,
+            "ladder requires the correct real wall face without yaw synchronization");
+        player.region.cells.clear();player.region.cells[neighborOf({},static_cast<uchar>(face))]=stone;
+        check(!resolveOrientedPlacementActual(player,player.region,makePlacementContext({}, {}, 4),{},ladder,0,&ladder,target),
+            "ladder refuses wrong wall or air fallback");
+    }
+    reset(player);
+    {
+        Block trapdoor{.name="minecraft:oak_trapdoor",.states={{"direction","0"},{"upside_down_bit","0"},{"open_bit","0"}},.mNetworkId=2};
+        suppliedPrediction=&trapdoor;ProjectionTarget target;
+        check(!resolveOrientedPlacementActual(player,player.region,makePlacementContext({}, {}, 4),{},trapdoor,0,&trapdoor,target),
+            "trapdoor refuses synthetic air support");
+        Block interactive=trapdoor;interactive.interactive=true;
+        player.region.cells[{-1,0,0}]=interactive;
+        check(!resolveOrientedPlacementActual(player,player.region,makePlacementContext({}, {}, 4),{},trapdoor,0,&trapdoor,target),
+            "trapdoor does not toggle interactive support as a placement");
+        player.region.cells[{1,0,0}]=stone;
+        check(resolveOrientedPlacementActual(player,player.region,makePlacementContext({}, {}, 4),{},trapdoor,0,&trapdoor,target)
+            && target.at==BlockPos{1,0,0} && target.clickPos.y==0.25f,
+            "trapdoor uses noninteractive support and exact lower hit");
+    }
+    reset(player);
     // Existing deterministic hopper/torch route intentionally bypasses the
     // predictor. Record that boundary rather than treating it as native success.
     for(auto facing:{"0","2","3","4","5"}) {

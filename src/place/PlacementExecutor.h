@@ -12,6 +12,7 @@
 
 class LocalPlayer;
 class Player;
+class BlockPos;
 
 namespace lholo::place::detail {
 
@@ -27,6 +28,7 @@ struct PlacementContext {
 };
 
 void tickEasyPlace(LocalPlayer& player);
+bool shouldSuppressRepeatedTrapdoorUse(Player& player, BlockPos const& pos, bool freshPress);
 
 // Post-origin InventorySlot/InventoryContent observation. Called only after the
 // native handler returned and the slot image was applied. It never treats the

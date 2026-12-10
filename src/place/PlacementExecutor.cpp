@@ -182,13 +182,20 @@ void markPlaced(BlockPos const& cell, std::uint64_t now) {
 void consumeBrokenProjectionCells(LocalPlayer& player, std::uint64_t now) {
     auto const brokenCells = projection::takeBrokenProjectionCells(player);
     auto const cooldownSeconds = placementState().autoPlacementBreakCooldownSeconds();
-    if (cooldownSeconds <= 0) return;
+
     auto const cooldownMs = static_cast<std::uint64_t>(cooldownSeconds) * 1'000;
     for (auto const& broken : brokenCells) {
         // Use the event timestamp, not the consumption timestamp. Events held
         // while placement is inactive therefore still expire after the
         // configured real-time duration and never restart when placement resumes.
-        if (now - broken.destroyedAt >= cooldownMs) continue;
+        auto const key=packBlockPos(BlockPos{broken.x, broken.y, broken.z});
+        // Do not mistake the user's active mining input for a rejected prediction.
+        if ((GetAsyncKeyState(VK_LBUTTON)&0x8000)==0
+            && placementState().consumeLocalPlacementRollback(key,broken.destroyedAt,now)) {
+            LHolo::getInstance().getSelf().getLogger().debug("EASYPLACE_LOCAL_ROLLBACK cell=({},{},{})",broken.x,broken.y,broken.z);
+            continue;
+        }
+        if (cooldownSeconds<=0 || now<broken.destroyedAt || now - broken.destroyedAt >= cooldownMs) continue;
         placementState().suppressAutoPlacement(
             packBlockPos(BlockPos{broken.x, broken.y, broken.z}),
             broken.destroyedAt + cooldownMs
@@ -2026,6 +2033,8 @@ bool resolveOrientedPlacement(
 ) {
     telemetry::ScopedTimer planTimer(telemetry::Stage::Plan);
     bool const strictStairs = ghost.getTypeName().ends_with("_stairs");
+    bool const ladder=ghost.getTypeName()=="minecraft:ladder";
+    bool const trapdoor=detail::placementDirectionRule(ghost.getTypeName())==detail::PlacementDirectionRule::Trapdoor;
     // Until a successful candidate is found, a directional plan has no proven
     // legal native target. This is a classification, not a server result.
     out.orientationClass = detail::NativeOrientationClass::NoLegalCandidate;
@@ -2096,7 +2105,15 @@ bool resolveOrientedPlacement(
     auto const tryPlacement = [&](BlockPos const& at, uchar face, Vec3 const& clickPos, ProjectionTarget& result) {
         // Stairs must click a REAL support block, not the synthetic air-mPos
         // fallback: unsupported air interactions can resolve a different half.
-        if (strictStairs && at == cell) return false;
+        if ((strictStairs || ladder || trapdoor) && at == cell) return false;
+        // Do not click an interactive support for trapdoors: that may toggle
+        // the existing trapdoor/door instead of placing the requested one.
+        if(trapdoor && detail::isTrapdoor(region.getBlock(at).getTypeName())) return false;
+        if(trapdoor && face>=2) {
+            auto const half=serializedState(ghost,"upside_down_bit");
+            float const y=clickPos.y-static_cast<float>(at.y);
+            if((half=="1" && y<=0.5f)||(half=="0" && y>=0.5f))return false;
+        }
         if (!nativeCandidateEligible(at, clickPos)) return false;
         if (!hitsRealSupportHalf(at, face, clickPos)) return false;
         if (!isWithinPlacementReach(context, clickPos)) return false;
@@ -2135,6 +2152,23 @@ bool resolveOrientedPlacement(
         // face, not by arbitrary player rotation. The projection already gives
         // us that support direction, so use it directly instead of depending on
         // getPlacementBlock's version-sensitive prediction for these families.
+        if(ladder) {
+            auto const sf=deterministicSupportDirection(ghost);
+            if(!sf)return false;
+            auto const at=neighborOf(cell,*sf);
+            if(region.getBlock(at).isAir())return false;
+            bool matched=false;
+            forEachClickCandidate(cell,*sf,[&](Vec3 const& clickPos){
+                if(matched || !nativeCandidateEligible(at,clickPos)
+                    || !hitsRealSupportHalf(at,oppositeFace(*sf),clickPos)
+                    || !isWithinPlacementReach(context,clickPos)
+                    || (placementState().easyMultiMode() && !placementPathVisible(region,context.eye,clickPos,cell,at)))return;
+                // Wall-attached ladder orientation is determined by the clicked face.
+                result=ProjectionTarget{cell,at,oppositeFace(*sf),&ghost,clickPos};
+                matched=true;
+            });
+            return matched;
+        }
         if (auto const supportDirection = deterministicSupportDirection(ghost)) {
             BlockPos const at = neighborOf(cell, *supportDirection);
             if (!region.getBlock(at).isAir()) {
@@ -2232,7 +2266,7 @@ bool resolveOrientedPlacement(
         // RuntimeId matching still prevents an incorrect placement.
         // DoorItem only accepts a floor-supported lower cell and creates its
         // upper half itself; never use the floating/air-mPos fallback for doors.
-        if (isDoor) return false;
+        if (isDoor || ladder || trapdoor) return false;
         // A slab's half follows the click height, but this air-mPos fallback
         // predicts from the clicked face 窶・the two diverge (a low click for a top
         // slab passes the predictor yet the server places the bottom half). Slabs
@@ -2253,9 +2287,9 @@ bool resolveOrientedPlacement(
     if (searchCurrentRotation(out)) {
         out.orientationClass = detail::NativeOrientationClass::Stable;
         bool const syncOriented = strictStairs
-            || ghost.getTypeName().ends_with("_trapdoor")
-            || detail::placementDirectionRule(ghost.getTypeName())
-                != detail::PlacementDirectionRule::None;
+            || trapdoor
+            || (!ladder && detail::placementDirectionRule(ghost.getTypeName())
+                != detail::PlacementDirectionRule::None);
         if (syncOriented) {
             // A correct local predictor is not proof that the remote player
             // rotation has reached the server. Force the SAME native AuthInput
@@ -2372,6 +2406,10 @@ void tickRangePlaceImpl(LocalPlayer& player, PlacementContext const& placementCo
                         );
                         if (detail::isPlacementSent(dispatched)) {
                             markPlaced(focused.cell,now);
+                            if(dispatched==detail::PlacementDispatchResult::NativeApplied
+                                && region.getBlock(focused.cell).mNetworkId==focused.block->mNetworkId)
+                                placementState().recordLocalPlacement(packBlockPos(focused.cell),now,
+                                    static_cast<std::uint64_t>(player.getLevel().getCurrentTick().tickID));
                             placementState().noteHotbarSlotUsed(found.slot,now);
                             return;
                         }
@@ -2505,6 +2543,10 @@ void tickRangePlaceImpl(LocalPlayer& player, PlacementContext const& placementCo
         auto const result = placeBlock(player, target, found.slot, *found.item);
         if (detail::isPlacementSent(result)) {
             markPlaced(cell, now);
+            if(result==detail::PlacementDispatchResult::NativeApplied
+                && region.getBlock(cell).mNetworkId==target.block->mNetworkId)
+                placementState().recordLocalPlacement(packBlockPos(cell),now,
+                    static_cast<std::uint64_t>(player.getLevel().getCurrentTick().tickID));
             placementState().noteHotbarSlotUsed(found.slot,now);
             return;
         }
@@ -2731,6 +2773,7 @@ void tickEasyPlaceImpl(
     auto const tickNow = GetTickCount64();
     // Finish prior vanilla action lifecycles even after the user closes the
     // placement UI or changes mode, provided the same local world is active.
+    placementState().observePlacementTick(static_cast<std::uint64_t>(player->getLevel().getCurrentTick().tickID));
     flushPendingBdsUseStops(*player, client->getPacketSender());
     consumeBrokenProjectionCells(*player, tickNow);
     // Only act during gameplay: menus, pause screens and the LHolo GUI itself
@@ -3631,6 +3674,7 @@ void tickEasyPlaceImpl(
         && player->getDimensionId() == burstDimension
         && static_cast<std::uint64_t>(player->getRuntimeID()) == burstRuntime
         && region.getBlock(placement.cell).mNetworkId == plannedGhostId;
+    if(chainProof) placementState().recordLocalPlacement(packBlockPos(placement.cell),now,burstTickId);
     submittedCells.push_back({placement.cell, plannedGhostId, chainProof});
     placementState().noteHotbarSlotUsed(found.slot,now);
     if (sentInTick==0) nativeBurst=nativeCandidate;
@@ -3812,6 +3856,10 @@ void tickEasyPlaceImpl(
         return result;
     }
     markPlaced(cell, now);
+    if(result.submitted && result.localApplied && result.sendObserved
+        && ghost.block && region.getBlock(cell).mNetworkId==ghost.block->mNetworkId)
+        state.recordLocalPlacement(packBlockPos(cell),now,
+            static_cast<std::uint64_t>(player.getLevel().getCurrentTick().tickID));
     state.noteHotbarSlotUsed(request.slot, now);
     if (state.manualMode() && request.inputEpoch == state.manualInputEpoch()) {
         state.setLastManualPlaceAt(now);
@@ -3851,6 +3899,14 @@ ManualTargetStatus manualTargetStatusUnderCrosshair(Player& localPlayer) {
     return findItemSlot(*player, *target->block).slot >= 0
         ? ManualTargetStatus::Ready
         : ManualTargetStatus::MissingMaterial;
+}
+
+bool shouldSuppressRepeatedTrapdoorUse(Player& player, BlockPos const& pos, bool freshPress) {
+    auto const& state=placementState();
+    if(freshPress || !state.enabled() || detail::nativeDispatchInProgress())return false;
+    auto const& name=player.getDimensionBlockSource().getBlock(pos).getTypeName();
+    return detail::suppressRepeatedTrapdoorUse(true,freshPress,false,
+        state.recentPlacementActive(packBlockPos(pos),GetTickCount64()),name);
 }
 
 void tickEasyPlace(LocalPlayer& player) {
