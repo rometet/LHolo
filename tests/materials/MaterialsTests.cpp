@@ -246,7 +246,7 @@ void testExport(std::filesystem::path const& dir) {
     auto replacement=captured;replacement.names[0]="different snapshot";
     try{writeMaterialTsv(path,replacement);}catch(...){failed=true;}
     CloseHandle(locked);check(failed && read(path)==original,"failed atomic replacement preserves original bytes");
-    for(auto const& entry:std::filesystem::directory_iterator(dir))check(!entry.path().filename().string().starts_with(".lholo-output-"),"failure cleans staged output");
+    for(auto const& entry:std::filesystem::directory_iterator(dir))check(!entry.path().filename().native().starts_with(L".lholo-output-"),"failure cleans staged output");
     captured.filter=MaterialFilter::Shortage;writeMaterialTsv(dir/"shortage.tsv",captured);
     check(read(dir/"shortage.tsv").find("liquid:water")==std::string::npos,"export respects current filter");
 }
