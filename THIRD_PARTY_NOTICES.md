@@ -7,6 +7,11 @@ bedrockdata **v26.60.5-client.16**. The public LeviLamina tag `v26.60.8`
 resolves to `db7ea1f1a964baa9c9612845ea60575d76a012ec` (verified by Git remote tag lookup).
 Source: https://github.com/LiteLDev/LeviLamina/tree/db7ea1f1a964baa9c9612845ea60575d76a012ec
 
+LevelDB 1.23 and Snappy 1.2.2 are declared SDK dependencies; their upstream
+BSD license texts are retained in `licenses/LevelDB/LICENSE` and
+`licenses/Snappy/COPYING`. Sources: https://github.com/google/leveldb/tree/1.23
+and https://github.com/google/snappy/tree/1.2.2.
+
 The tag lookup is not by itself proof of correspondence between the local SDK
 package binaries and upstream source. Verify the exact SDK build provenance,
 linked dependency source/notice inventory and any required source archives before

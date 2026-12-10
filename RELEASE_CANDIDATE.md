@@ -18,7 +18,7 @@ xmake f -p windows -a x64 -m release --target_type=client --native_placement_qa=
 xmake b -j 4 LHolo LHoloUiTests LHoloMaterialsTests LHoloLogicTests LHoloVerifierRenderTests
 ```
 
-The installed development DLL was built with the explicit native-placement QA option. The public candidate uses the default off setting; it must be verified separately before distributing a binary.
+The installed development DLL was built with the explicit native-placement QA option. The public candidate uses the default off setting. In particular, the zero-tick inventory exchange route used in the tested development build is compiled out: PlacementExecutor.cpp falls back to the ordinary inventory receipt/reconciliation path. Do not advertise identical placement latency or full behavioral parity. Preserve the QA boundary until a separate production-policy review and real-device verification are complete.
 
 ## Publication gates
 
@@ -27,3 +27,10 @@ The installed development DLL was built with the explicit native-placement QA op
 - Publish reviewed corresponding source before distributing binaries; assign a new version/tag and record source SHA, binary SHA-256, dependency versions and build options.
 - Do not include private PDBs, raw development logs, local configuration, world data or private development history.
 - Native hot reload is unsupported; fully exit Minecraft before replacing the mod.
+
+## Final local audit (2026-12-10)
+
+- Local candidate client build and selected regression tests passed. Public GitHub main was unchanged from the candidate parent at audit time.
+- PE x64 debug directory contains a filename-only PDB reference; targeted source and binary scans found no matching private workspace paths, account name, tunnel addresses or common credential patterns. This is a scoped scan, not a guarantee of secret absence.
+- LeviLamina GPL/LGPL texts match the exact upstream v26.60.8 tag. LevelDB and Snappy texts were checked against upstream versions 1.23 and 1.2.2.
+- **Do not release the current DLL under the existing historical version/tag.** Assign a new version, rebuild from the final tagged source, and include full notices and corresponding-source metadata. Hosted CI, binary/source correspondence for all linked dependencies, and real-game verification of the exact release build remain required.
