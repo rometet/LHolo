@@ -18,7 +18,9 @@ xmake f -p windows -a x64 -m release --target_type=client --native_placement_qa=
 xmake b -j 4 LHolo LHoloUiTests LHoloMaterialsTests LHoloLogicTests LHoloVerifierRenderTests
 ```
 
-The installed development DLL was built with the explicit native-placement QA option. The public candidate uses the default off setting. In particular, the zero-tick inventory exchange route used in the tested development build is compiled out: PlacementExecutor.cpp falls back to the ordinary inventory receipt/reconciliation path. Do not advertise identical placement latency or full behavioral parity. Preserve the QA boundary until a separate production-policy review and real-device verification are complete.
+The native Legacy inventory exchange is now a production route in ordinary Easy and EasyMulti, with no QA flag or environment requirement. It is admitted only for the local Survival/Creative player on the game thread with the sender observation hook available. The existing two-slot after-image and exactly-one-normal-send checks, busy/ownership guards and placement cap are retained. Ambiguous exchanges stop automatic placement until restart; contexts without native admission keep the existing conventional exchange path. The separate native-placement QA and waterlogged probe options remain disabled.
+
+Local verification: a release-configured DLL built successfully; the production-extracted executor fixture passed 3,996 checks, including 67 native exchange/eligibility cases. The fixture uses engine boundary doubles and does not prove real BDS acceptance or actual zero-tick latency. Real-game validation with the old test flag absent remains a binary release gate.
 
 ## Publication gates
 

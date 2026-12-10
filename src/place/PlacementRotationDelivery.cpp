@@ -7,7 +7,7 @@
 #include "place/PlacementState.h"
 #include "place/EasyPlaceTelemetry.h"
 #include "place/InventorySwapPhases.h"
-#include "place/NativeSwapExperiment.h"
+#include "place/NativeInventorySwap.h"
 #include "app/HookLifecycle.h"
 #include "app/NativeCallbackBoundary.h"
 #include "projection/Projection.h"
@@ -265,15 +265,15 @@ LL_TYPE_INSTANCE_HOOK(RotationAuthInputHook,ll::memory::HookPriority::Normal,
     // distinguish "GameMode returned but no use packet was emitted".
     if (packet.getId()==MinecraftPacketIds::InventoryTransaction) {
         auto& transactionPacket=static_cast<InventoryTransactionPacket&>(packet);
-        if (zero_swap_qa::capturing && std::holds_alternative<NormalTransactionData>(transactionPacket.mVariantTransaction.get())) {
-            ++zero_swap_qa::normalSends;
+        if (native_inventory_swap::capturing && std::holds_alternative<NormalTransactionData>(transactionPacket.mVariantTransaction.get())) {
+            ++native_inventory_swap::normalSends;
         }
         auto const* transaction=std::get_if<ItemUseInventoryTransaction>(
             &transactionPacket.mVariantTransaction.get());
         if (transaction
             && transaction->mActionType
                 == ItemUseInventoryTransaction::ActionType::Place) {
-            if (zero_swap_qa::awaitingPlace) zero_swap_qa::placedSameTick = true;
+            if (native_inventory_swap::awaitingPlace) native_inventory_swap::placedSameTick = true;
             recordNativePlacePacket();
         }
     }
@@ -961,6 +961,7 @@ void cancelAllExternalRotationPlacements() noexcept {
     nativeBuildOwner.cancelScheduled();
 }
 
+bool nativeSwapSenderReady() noexcept { return available.load(std::memory_order_acquire); }
 bool installRotationDeliveryHook() {
     if (!installLocalPlacementRotationHook()) return false;
     auto const ok=RotationAuthInputHook::hook()==0;

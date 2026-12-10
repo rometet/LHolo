@@ -1,11 +1,11 @@
 #pragma once
 class Player;
-namespace lholo::place::detail::zero_swap_qa {
-#ifdef LHOLO_NATIVE_PLACEMENT_QA
-// Opt-in QA boundary: true only for a real local player in Survival/Creative
-// in a disposable world where the zero-tick-swap QA flag exists.
-bool zeroSwapExperimentEnabled(Player& player);
-#endif
+namespace lholo::place::detail::native_inventory_swap {
+// Pure admission contract, shared by production and offline policy checks.
+[[nodiscard]] constexpr bool eligible(bool localPlayer,bool supportedMode,bool senderReady,bool gameThread) noexcept {
+    return localPlayer && supportedMode && senderReady && gameThread;
+}
+[[nodiscard]] bool nativeSwapEnabled(Player& player);
 inline thread_local bool capturing{};
 inline thread_local unsigned normalSends{};
 inline thread_local bool placedSameTick{};
@@ -18,4 +18,4 @@ inline bool failed{};
 inline thread_local int tNativeArrivalSlot{-1};
 inline thread_local int tNativeArrivalCount{};
 inline thread_local int tNativePlaceCount{};
-} // namespace lholo::place::detail::zero_swap_qa
+} // namespace lholo::place::detail::native_inventory_swap

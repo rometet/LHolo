@@ -9,8 +9,8 @@ inline void runEasyMultiZeroSwapChecks(Player& player) {
     int const before=checks, previousFailures=failures;
     auto setup=[&](int cap) {
         reset(player);
-        detail::zero_swap_qa::failed=false;
-        detail::zero_swap_qa::normalSends=0;
+        detail::native_inventory_swap::failed=false;
+        detail::native_inventory_swap::normalSends=0;
         fixtureNativeSwapAttempts=0;
         fixtureNativeSwapSlots.clear();
         fixtureDuringNativeSwap=nullptr;
@@ -31,6 +31,20 @@ inline void runEasyMultiZeroSwapChecks(Player& player) {
                 x%2==0?&a:&b,{static_cast<float>(x)+.5f,.25f,.5f}});
         }
     };
+    for(unsigned mask=0;mask<16;++mask) {
+        check(detail::native_inventory_swap::eligible((mask&1)!=0,(mask&2)!=0,(mask&4)!=0,(mask&8)!=0)==(mask==15),
+            "production native inventory admission requires all four conditions");
+    }
+    // Ordinary Easy uses the same synchronous exchange before its one-placement dispatch.
+    setup(1);state.setPlacementMode(PlacementMode::Easy);player.inventory.items[0]={};
+    tickEasyPlaceImpl(player);
+    check(fixtureNativeSwapAttempts==1&&swaps==0&&!detail::native_inventory_swap::failed,
+        "ordinary Easy invokes the native exchange without a conventional swap");
+    setup(1);state.setPlacementMode(PlacementMode::Easy);player.inventory.items[0]={};
+    fixtureDuringNativeSwap=[&]{state.resetWorldSession();};
+    tickEasyPlaceImpl(player);
+    check(nativeSent.empty()&&sent.empty()&&detail::native_inventory_swap::failed,
+        "ordinary Easy rejects native exchange continuation after world reset");
     auto repeatFirstRay=[&] { aimedSequence.insert(aimedSequence.begin(),aimedSequence.front()); };
     for(int cap:{1,2,4}) {
         setup(cap);
@@ -40,7 +54,7 @@ inline void runEasyMultiZeroSwapChecks(Player& player) {
         tickEasyPlaceImpl(player);
         check(nativeSent.size()==static_cast<std::size_t>(cap)
             && sent.empty() && fixtureNativeSwapAttempts==1
-            && swaps==0 && detail::zero_swap_qa::normalSends==1,
+            && swaps==0 && detail::native_inventory_swap::normalSends==1,
             "native first-backpack request and 1/2/4 cap stay within one tick");
         check(!nativeSent.empty() && nativeSent.front().time==1000
             && player.inventory.items[12].isNull(),
@@ -78,19 +92,19 @@ inline void runEasyMultiZeroSwapChecks(Player& player) {
             && detail::nativeBurstArrivalCount()==4,
             "engine-assigned net ID of the arriving stack is adopted, not required unchanged");
     }
-    // Without explicit runtime opt-in, the same EasyMulti input retains the
+    // When native sender/owner admission is unavailable, EasyMulti retains the
     // conventional receipt and must not spend a backpack item this tick.
     setup(2);player.inventory.items[0]={};fixtureNativeSwapEnabled=false;
     tickEasyPlaceImpl(player);
     check(nativeSent.empty() && fixtureNativeSwapAttempts==0
         && swaps==1 && state.pendingInventorySwap().has_value(),
-        "EasyMulti without native opt-in uses existing deferred receipt");
+        "EasyMulti without native admission uses existing deferred receipt");
     setup(2);player.inventory.items[0]={};
     state.setPlacementMode(PlacementMode::Easy);
     tickEasyPlaceImpl(player);
-    check(nativeSent.empty() && fixtureNativeSwapAttempts==0
-        && swaps==1 && state.pendingInventorySwap().has_value(),
-        "ordinary Easy never calls opt-in multi native swap");
+    check(nativeSent.size()+sent.size()==1 && fixtureNativeSwapAttempts==1
+        && swaps==0 && !state.pendingInventorySwap().has_value(),
+        "ordinary Easy uses native exchange but retains exactly one placement");
     // B already in the hotbar; C is backpack-only after B. Slot 0 is used by A,
     // so a later exchange must choose an unused destination, or stop safely.
     setup(4);
@@ -145,7 +159,7 @@ inline void runEasyMultiZeroSwapChecks(Player& player) {
     tickEasyPlaceImpl(player);
     check(nativeSent.empty() && swaps==0 && swapSent.empty()
         && !state.pendingInventorySwap().has_value()
-        && !detail::zero_swap_qa::failed,
+        && !detail::native_inventory_swap::failed,
         "pre-mutation native refusal never falls back and never latches");
     // The refusal never wrote a slot, so the next eligible tick (after the
     // established swap back-off) retries from real inventory and places: a
@@ -156,7 +170,7 @@ inline void runEasyMultiZeroSwapChecks(Player& player) {
     aimedSequence.push_back(ProjectionTarget{{0,0,0},{0,0,0},1,&a,{.5f,.25f,.5f}});
     aimedSequence.push_back(aimedSequence.front());
     tickEasyPlaceImpl(player);
-    check(!detail::zero_swap_qa::failed && fixtureNativeSwapAttempts==2
+    check(!detail::native_inventory_swap::failed && fixtureNativeSwapAttempts==2
         && !nativeSent.empty() && swaps==0,
         "pre-mutation refusal recovery retries and places on the next eligible tick");
     // A written exchange whose result is not verified IS ambiguous.
@@ -164,7 +178,7 @@ inline void runEasyMultiZeroSwapChecks(Player& player) {
     tickEasyPlaceImpl(player);
     check(nativeSent.empty() && swaps==0 && swapSent.empty()
         && !state.pendingInventorySwap().has_value()
-        && detail::zero_swap_qa::failed,
+        && detail::native_inventory_swap::failed,
         "written but unverified exchange latches and never falls back");
     fixtureNativeSwapAmbiguous=false;
     fixtureTime=1050;
@@ -189,7 +203,7 @@ inline void runEasyMultiZeroSwapChecks(Player& player) {
         fixtureNativeSwapFault=fault;
         tickEasyPlaceImpl(player);
         check(nativeSent.empty() && swaps==0 && swapSent.empty()
-            && detail::zero_swap_qa::failed
+            && detail::native_inventory_swap::failed
             && fixtureNativeSwapAttempts==1,
             "missing/extra send or item/count/user-data mismatch stops placement");
     }
@@ -236,7 +250,7 @@ inline void runEasyMultiZeroSwapChecks(Player& player) {
             if(interruption==2) state.resetWorldSession();
         };
         tickEasyPlaceImpl(player);
-        check(nativeSent.empty() && swaps==0 && detail::zero_swap_qa::failed,
+        check(nativeSent.empty() && swaps==0 && detail::native_inventory_swap::failed,
             "native-swap callback mode input or session reentry fails closed");
     }
     for(int interruption=0;interruption<3;++interruption) {

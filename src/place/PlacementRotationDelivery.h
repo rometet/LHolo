@@ -18,6 +18,7 @@ namespace lholo::place::detail {
     float maxPickRange);
 bool cancelExternalRotationPlacement(std::uint64_t ownerToken,std::uint64_t ownerEpoch) noexcept;
 void cancelAllExternalRotationPlacements() noexcept;
+[[nodiscard]] bool nativeSwapSenderReady() noexcept;
 bool installRotationDeliveryHook();
 bool uninstallRotationDeliveryHook();
 }

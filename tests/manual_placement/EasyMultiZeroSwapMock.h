@@ -29,12 +29,12 @@ bool tryNativePredictedSwap(LocalPlayer& player,int sourceSlot,int destinationSl
         fixtureDuringNativeSwap=nullptr;
         callback();
     }
-    if (detail::zero_swap_qa::failed || fixtureNativeSwapReject) return false;
+    if (detail::native_inventory_swap::failed || fixtureNativeSwapReject) return false;
     if (sourceSlot<9 || sourceSlot>=36 || destinationSlot<0 || destinationSlot>=9
         || player.inventory.items[sourceSlot].isNull()) return false;
     if (fixtureNativeSwapAmbiguous) {
         std::swap(player.inventory.items[sourceSlot],player.inventory.items[destinationSlot]);
-        detail::zero_swap_qa::failed=true;
+        detail::native_inventory_swap::failed=true;
         return false;
     }
     ItemStack const incoming=player.inventory.items[sourceSlot];
@@ -55,14 +55,14 @@ bool tryNativePredictedSwap(LocalPlayer& player,int sourceSlot,int destinationSl
         if (a.isNull()||b.isNull()) return a.isNull()&&b.isNull();
         return a.key==b.key && a.count==b.count && a.userData==b.userData;
     };
-    detail::zero_swap_qa::normalSends=fixtureNativeSwapFault==1 ? 0U
+    detail::native_inventory_swap::normalSends=fixtureNativeSwapFault==1 ? 0U
         : fixtureNativeSwapFault==2 ? 2U : 1U;
     bool const image=same(player.inventory.items[sourceSlot],outgoing)
         && same(player.inventory.items[destinationSlot],incoming);
-    if (!image || detail::zero_swap_qa::normalSends!=1) {
-        detail::zero_swap_qa::failed=true;
+    if (!image || detail::native_inventory_swap::normalSends!=1) {
+        detail::native_inventory_swap::failed=true;
         return false;
     }
-    detail::zero_swap_qa::awaitingPlace=true;
+    detail::native_inventory_swap::awaitingPlace=true;
     return true;
 }

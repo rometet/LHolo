@@ -32,7 +32,7 @@
 #include "plugin/LHolo.h"
 #include "place/EasyPlaceTelemetry.h"
 #include "place/InventorySwapPhases.h"
-#include "place/NativeSwapExperiment.h"
+#include "place/NativeInventorySwap.h"
 #include "mc/world/inventory/network/ItemStackNetManagerClient.h"
 #include "mc/world/inventory/network/ItemStackRequestData.h"
 #include "mc/world/inventory/transaction/InventoryTransactionManager.h"
@@ -631,12 +631,12 @@ std::pair<int, int> swapNetIdentity(Stack const& stack) {
             std::visit([](auto const& id) { return static_cast<int>(id.mRawId); }, variant)};
     } else return {0, stack.netId}; // Never creates/rewrites a net ID.
 }
-// Opt-in disposable local world / authorized BDS QA only. Never alter a server-authoritative response.
+// Normal client-owned Legacy transaction. Never alter a server-authoritative response.
 // A real client legacy scope owns the exchange; no synthetic packet or net ID.
-#ifdef LHOLO_NATIVE_PLACEMENT_QA
+#ifndef LHOLO_FIXTURE_NATIVE_SWAP
 bool tryNativePredictedSwap(LocalPlayer& player, int sourceSlot, int targetSlot) {
-    namespace qa = detail::zero_swap_qa;
-    if (qa::failed || qa::capturing || tEventResumeActive || sourceSlot < 9 || sourceSlot >= 36
+    namespace qa = detail::native_inventory_swap;
+    if (!qa::nativeSwapEnabled(player) || qa::failed || qa::capturing || tEventResumeActive || sourceSlot < 9 || sourceSlot >= 36
         || targetSlot < 0 || targetSlot >= 9) return false;
     auto* base = player.mItemStackNetManager.get();
     auto& tx = player.mTransactionManager.get();
@@ -673,14 +673,14 @@ bool tryNativePredictedSwap(LocalPlayer& player, int sourceSlot, int targetSlot)
         };
         bool const image = equal(inventory.getItem(sourceSlot),outgoing) && equal(inventory.getItem(targetSlot),incoming);
         bool const ready = image && qa::normalSends==1 && !tx.mCurrentTransaction.get();
-        log.info("ZERO_SWAP source={} target={} normalSends={} localImage={} ready={} us={}", sourceSlot,targetSlot,qa::normalSends,image,ready,
+        log.debug("ZERO_SWAP source={} target={} normalSends={} localImage={} ready={} us={}", sourceSlot,targetSlot,qa::normalSends,image,ready,
             std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-started).count());
-        if (!ready) { qa::failed = true; return false; }
+        if (!ready) { qa::failed = true; log.warn("Native inventory exchange uncertain; placement paused until restart"); return false; }
         qa::awaitingPlace = true;
         return true;
     } catch (...) {
         qa::failed = true;
-        log.warn("ZERO_SWAP exception; test stopped touched={}",touched);
+        log.warn("Native inventory exchange exception; placement paused until restart; touched={}",touched);
         return false;
     }
 }
@@ -2588,32 +2588,42 @@ AimPrepare prepareOrdinaryAimSelection(LocalPlayer& player, ProjectionTarget con
         }
         auto& inventory = player.getInventory();
         int const hotbarSlot = chooseHotbarSwapTarget(player, /*preferRecentFreeSlot=*/true);
-#ifdef LHOLO_NATIVE_PLACEMENT_QA
-        bool const qaEnabled = detail::zero_swap_qa::zeroSwapExperimentEnabled(player);
-        bool const qaFullBlock = isFastOpaquePlacementCandidate(*target.block);
-        static unsigned qaGateLogs = 0;
-        if (qaGateLogs++ < 80) LHolo::getInstance().getSelf().getLogger().info(
-            "ZERO_SWAP gate enabled={} fullBlock={} gameMode={} block={}", qaEnabled, qaFullBlock,
-            static_cast<int>(player.getPlayerGameType()), target.block->getTypeName());
-        if (qaEnabled) {
+        bool const nativeEnabled = detail::native_inventory_swap::nativeSwapEnabled(player);
+        if (nativeEnabled) {
             // Native Legacy swap runs on the first eligible aim tick; its
             // inventory order and actual after-image validation stay unchanged.
+            auto const session=state.placementSessionEpoch();
+            auto const input=state.manualInputEpoch();
+            auto const selected=player.getSelectedItemSlot();
+            auto* const level=&player.getLevel();
+            auto const dimension=player.getDimensionId();
+            auto const runtime=static_cast<std::uint64_t>(player.getRuntimeID());
             if (!tryNativePredictedSwap(player, found.slot, hotbarSlot)) return finish(AimPrepare::TickConsumed);
+            auto client=ll::service::getClientInstance();
+            if(!client || client->getLocalPlayer()!=&player || !client->isInGameInputEnabled()
+                || structure::isGuiVisible() || !state.enabled() || state.manualMode()
+                || state.rangeEnabled() || state.easyMultiMode()
+                || state.placementSessionEpoch()!=session || state.manualInputEpoch()!=input
+                || player.getSelectedItemSlot()!=selected || &player.getLevel()!=level
+                || player.getDimensionId()!=dimension || static_cast<std::uint64_t>(player.getRuntimeID())!=runtime
+                || detail::rotationPlacementBusy(player) || detail::nativeBuildBusy(player)) {
+                detail::native_inventory_swap::failed=true;
+                return AimPrepare::TickConsumed;
+            }
             state.noteHotbarSlotUsed(hotbarSlot, now);
             auto const arrived = findItemSlot(player, *target.block);
             if (arrived.slot != hotbarSlot) {
-                detail::zero_swap_qa::failed = true;
+                detail::native_inventory_swap::failed = true;
                 return finish(AimPrepare::TickConsumed);
             }
             auto const result = selectFoundHotbar(arrived);
-            if (result != AimPrepare::Ready) { detail::zero_swap_qa::failed = true; return finish(AimPrepare::TickConsumed); }
+            if (result != AimPrepare::Ready) { detail::native_inventory_swap::failed = true; return finish(AimPrepare::TickConsumed); }
             // The held stack changed even if the selected slot number did not.
             aim.selectedSlot = hotbarSlot;
             aim.selectedAux = arrived.item->getAuxValue();
             aim.equipmentPending = true;
             return finish(AimPrepare::Ready);
         }
-#endif
         auto const& toItem = inventory.getItem(hotbarSlot);
         auto const receipt = makeSwapReceipt(found.slot, hotbarSlot, *found.item, toItem, now);
         if (!sendInventorySwap(found.slot, hotbarSlot, *found.item, toItem))
@@ -2669,17 +2679,15 @@ void tickEasyPlaceImpl(
         ~TickActiveGuard() { gTickActive.store(previous, std::memory_order_release); }
     } tickActiveGuard;
     if (tickActiveGuard.previous) return;
-#ifdef LHOLO_NATIVE_PLACEMENT_QA
     struct ZeroSwapTickScope {
-        ZeroSwapTickScope(){detail::zero_swap_qa::awaitingPlace=false;detail::zero_swap_qa::placedSameTick=false;}
+        ZeroSwapTickScope(){detail::native_inventory_swap::awaitingPlace=false;detail::native_inventory_swap::placedSameTick=false;}
         ~ZeroSwapTickScope(){
-            if(detail::zero_swap_qa::awaitingPlace) {
-                LHolo::getInstance().getSelf().getLogger().info("ZERO_SWAP sameTickPlaceSend={}",detail::zero_swap_qa::placedSameTick);
-                detail::zero_swap_qa::awaitingPlace=false;
+            if(detail::native_inventory_swap::awaitingPlace) {
+                LHolo::getInstance().getSelf().getLogger().debug("ZERO_SWAP sameTickPlaceSend={}",detail::native_inventory_swap::placedSameTick);
+                detail::native_inventory_swap::awaitingPlace=false;
             }
         }
     } zeroSwapTickScope;
-#endif
     struct TraceScope {
         std::uint64_t previous{tSwapTraceSerial};
         TraceScope() { tSwapTraceSerial = 0; }
@@ -2730,9 +2738,7 @@ void tickEasyPlaceImpl(
         && !placementState().manualMode()
         && !placementState().rangeEnabled()
         && !placementState().easyMultiMode();
-#if defined(LHOLO_NATIVE_PLACEMENT_QA) || defined(LHOLO_FIXTURE_NATIVE_SWAP)
-    if (detail::zero_swap_qa::failed && placementActive) return;
-#endif
+    if (detail::native_inventory_swap::failed && placementActive) return;
     // A packet event that was coalesced from a non-simulation thread is
     // consumed at the first safe tick. A direct event calls this body with the
     // ticket already supplied. Both paths revalidate the live after-image.
@@ -2967,32 +2973,30 @@ void tickEasyPlaceImpl(
     int burstAux = -1;
     bool nativeBurst = false;
     bool trackNativeIdentity = false;
-#if defined(LHOLO_NATIVE_PLACEMENT_QA) || defined(LHOLO_FIXTURE_NATIVE_SWAP)
     auto const burstTickId = static_cast<std::uint64_t>(player->getLevel().getCurrentTick().tickID);
     trackNativeIdentity = multiPlacement
-        && detail::zero_swap_qa::zeroSwapExperimentEnabled(*player);
+        && detail::native_inventory_swap::nativeSwapEnabled(*player);
     // A second invocation of the tick hook may occur within the same genuine
     // simulation tick; no second invocation can reset the user's 1..4 cap.
-    struct QaTickBudget {
+    struct NativeTickBudget {
         std::uint64_t tick{}, session{}, runtime{};
         int dimension{};
         bool claimed{};
     };
-    static thread_local QaTickBudget qaTickBudget;
+    static thread_local NativeTickBudget nativeTickBudget;
     if (trackNativeIdentity) {
-        if (qaTickBudget.tick != burstTickId
-            || qaTickBudget.session != burstSession
-            || qaTickBudget.runtime != burstRuntime
-            || qaTickBudget.dimension != static_cast<int>(burstDimension)) {
-            qaTickBudget = {burstTickId,burstSession,burstRuntime,
+        if (nativeTickBudget.tick != burstTickId
+            || nativeTickBudget.session != burstSession
+            || nativeTickBudget.runtime != burstRuntime
+            || nativeTickBudget.dimension != static_cast<int>(burstDimension)) {
+            nativeTickBudget = {burstTickId,burstSession,burstRuntime,
                 static_cast<int>(burstDimension),false};
         }
         // One owning invocation per genuine tick: a second invocation would
         // lose per-slot count generations or replay an ambiguous sender result.
-        if (qaTickBudget.claimed) return;
-        qaTickBudget.claimed = true;
+        if (nativeTickBudget.claimed) return;
+        nativeTickBudget.claimed = true;
     }
-#endif
     // A slot that has submitted an action cannot be evicted during this burst:
     // its outgoing stack has an unresolved use/count budget. Each untouched
     // destination receives its own actual post-exchange generation.
@@ -3012,11 +3016,9 @@ void tickEasyPlaceImpl(
     idAtStart.fill(-1);
     for (int attempt = 0; attempt < maxPerTick; ++attempt) {
         if (attempt != 0) {
-#if defined(LHOLO_NATIVE_PLACEMENT_QA) || defined(LHOLO_FIXTURE_NATIVE_SWAP)
             if (trackNativeIdentity
                 && static_cast<std::uint64_t>(player->getLevel().getCurrentTick().tickID)
                     != burstTickId) return;
-#endif
             // Packet sending can dispatch callbacks/reentrant state changes.
             // Never continue after the session/mode/input has been retired.
             if (!placementState().enabled() || placementState().manualMode()
@@ -3118,7 +3120,6 @@ void tickEasyPlaceImpl(
     // Set when this call performed a completed native exchange; the checks
     // outside the 1..4 burst then belong to the arriving stack instead.
     bool nativeExchangeThisCall = false;
-#if defined(LHOLO_NATIVE_PLACEMENT_QA) || defined(LHOLO_FIXTURE_NATIVE_SWAP)
     if (trackNativeIdentity && found.slot >= kHotbarSlots) {
         // Only a locally verifiable native candidate can spend a zero-tick
         // exchange. A failed/ambiguous native attempt must never fall through
@@ -3179,7 +3180,7 @@ void tickEasyPlaceImpl(
             || static_cast<std::uint64_t>(player->getRuntimeID()) != burstRuntime
             || detail::rotationPlacementBusy(*player)
             || detail::nativeBuildBusy(*player)) {
-            detail::zero_swap_qa::failed = true;
+            detail::native_inventory_swap::failed = true;
             return;
         }
         // The completed native Legacy exchange reassigns the real slot
@@ -3193,7 +3194,7 @@ void tickEasyPlaceImpl(
             || swapCount(*arrival.item) <= 0
             || swapCount(*arrival.item) > sourceCount
             || swapUserData(*arrival.item) != sourceData) {
-            detail::zero_swap_qa::failed = true;
+            detail::native_inventory_swap::failed = true;
             return;
         }
         // The burst may continue to spend the arriving stack under its own
@@ -3227,13 +3228,12 @@ void tickEasyPlaceImpl(
         // post-exchange inventory, exactly as the ordinary path derives it.
         found = findItemSlot(*player, *target->block);
         if (found.slot != destination || !found.item) {
-            detail::zero_swap_qa::failed = true;
+            detail::native_inventory_swap::failed = true;
             return;
         }
         nativeExchangeThisAction = true;
         nativeExchangeThisCall = true;
     }
-#endif
     // R19: start the server-synchronized inventory exchange at the FIRST
     // eligible aimed game tick. The old path spent time on full native-facing
     // planning first, then swapped, discarded the plan and waited another
@@ -3565,11 +3565,9 @@ void tickEasyPlaceImpl(
             sentPerSlot[found.slot] = 0;
         }
     }
-#if defined(LHOLO_NATIVE_PLACEMENT_QA) || defined(LHOLO_FIXTURE_NATIVE_SWAP)
     if (trackNativeIdentity
         && static_cast<std::uint64_t>(player->getLevel().getCurrentTick().tickID)
             != burstTickId) return;
-#endif
     ItemStack packetItem=*found.item;
     if (!nativeCandidate && sentPerSlot[found.slot]>0)
         setBurstPacketItemCount(packetItem,predictedCount);
@@ -3618,7 +3616,7 @@ void tickEasyPlaceImpl(
     // it spent from; the burst never mixes budgets across a foreign stack.
     ++sentPerSlot[found.slot];
     if (nativeExchangeThisCall) {
-        using namespace ::lholo::place::detail::zero_swap_qa;
+        using namespace ::lholo::place::detail::native_inventory_swap;
         tNativeArrivalSlot = found.slot;
         tNativeArrivalCount = predictedCount;
         ++tNativePlaceCount;
@@ -3801,18 +3799,18 @@ void tickEasyPlaceImpl(
 } // namespace
 
 namespace detail {
-namespace zero_swap_qa {
-#ifdef LHOLO_NATIVE_PLACEMENT_QA
-// Opt-in QA boundary: the native Legacy exchange only runs for a real local
-// player in Survival/Creative when the disposable-world QA flag exists.
-bool zeroSwapExperimentEnabled(Player& player) {
+namespace native_inventory_swap {
+// Production native Legacy exchange is restricted to the local player,
+// supported game modes and an installed send-observation hook. No QA file
+// or environment setting is required. Unsupported contexts keep the normal path.
+bool nativeSwapEnabled(Player& player) {
     auto client = ll::service::getClientInstance();
-    return client && client->getLocalPlayer() == &player
-        && (player.getPlayerGameType() == GameType::Survival || player.getPlayerGameType() == GameType::Creative)
-        && GetFileAttributesW(L"mods\\LHolo\\zero-tick-swap-test.flag") != INVALID_FILE_ATTRIBUTES;
+    return eligible(client && client->getLocalPlayer() == &player,
+        player.getPlayerGameType() == GameType::Survival || player.getPlayerGameType() == GameType::Creative,
+        nativeSwapSenderReady(),
+        gGameTickThread.load(std::memory_order_acquire) == GetCurrentThreadId());
 }
-#endif
-} // namespace zero_swap_qa
+} // namespace native_inventory_swap
 
 ManualTargetStatus manualTargetStatusUnderCrosshair(Player& localPlayer) {
     // Called only after isLocalManualBuild verifies the GameMode's receiver.
@@ -3892,11 +3890,11 @@ void notifyInventorySlotApplied(int containerId, int slot) noexcept {
 // acceptance; it only lets an offline fixture confirm which stack an
 // accepted native write was authorized with.
 int nativeBurstArrivalSlot() noexcept
-{ return zero_swap_qa::tNativeArrivalSlot; }
+{ return native_inventory_swap::tNativeArrivalSlot; }
 int nativeBurstArrivalCount() noexcept
-{ return zero_swap_qa::tNativeArrivalCount; }
+{ return native_inventory_swap::tNativeArrivalCount; }
 int nativeBurstPlaceCount() noexcept
-{ return zero_swap_qa::tNativePlaceCount; }
+{ return native_inventory_swap::tNativePlaceCount; }
 
 NativeBuildResult executeNativeBuildRequest(
     Player& player,

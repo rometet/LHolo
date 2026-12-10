@@ -6,7 +6,7 @@
 #include "place/NativeBuildPolicy.h"
 #include "place/NativeBuildRouting.h"
 #include "place/NativePlacementQa.h"
-#include "place/NativeSwapExperiment.h"
+#include "place/NativeInventorySwap.h"
 #include "place/EasyPlaceTelemetry.h"
 #include "place/InventorySwapPhases.h"
 #include "place/PlacementDirectionRules.h"
@@ -193,9 +193,9 @@ public:
 };
 using LocalPlayer=Player;
 
-namespace lholo::place::detail::zero_swap_qa {
-// Boundary double for the real disposable-world QA flag; grants nothing.
-bool zeroSwapExperimentEnabled(Player&) { return fixtureNativeSwapEnabled; }
+namespace lholo::place::detail::native_inventory_swap {
+// Boundary double for production local-player / mode / sender readiness; grants nothing.
+bool nativeSwapEnabled(Player&) { return fixtureNativeSwapEnabled; }
 }
 struct PredictionInput { BlockPos cell;uchar face;Vec3 relative;int aux; };
 std::vector<PredictionInput> predictionInputs;
@@ -775,7 +775,7 @@ void reset(Player& p) {
     fixtureNativeSwapEnabled=false;fixtureNativeSwapReject=false;fixtureNativeSwapAmbiguous=false;
     fixtureNativeSwapAttempts=0;fixtureNativeSwapSlots.clear();fixtureDuringNativeSwap=nullptr;
     fixtureNativeSwapFault=0;fixtureNativeSwapReassignsNetId=true;
-    detail::zero_swap_qa::failed=false;detail::zero_swap_qa::normalSends=0;
+    detail::native_inventory_swap::failed=false;detail::native_inventory_swap::normalSends=0;
     fixtureClient.player=&p;fixtureClient.inputEnabled=true;
     fixtureHeldSlot=0;fixtureLegacySlotSetterNoop=false;
     fixtureSuppliesSelectCalls=0;fixtureWireOrder.clear();fixtureAfterEquipment=nullptr;

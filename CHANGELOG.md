@@ -2,6 +2,8 @@
 
 ## Unreleased — 26.60 candidate (2026-12-10)
 
+- Promote native Legacy inventory exchange to the normal Easy/EasyMulti path, preserving local verification, ownership guards and the configured placement cap. No QA flag is required.
+
 - Consolidated key assignments in a dedicated page and redesigned the two-pane menu.
 - Projection-file controls precede schematic-file browsing; placement and building controls share a page.
 - Material list: separate required/owned/missing columns, search and shortage ordering; search does not change export scope. Verification and HUD/creation/render pages have clearer controls.
