@@ -1,4 +1,4 @@
-"""Build only the private candidate; record exact inputs, output hashes and exits."""
+"""Build only the selected candidate; record exact inputs, output hashes and exits."""
 from pathlib import Path
 from datetime import datetime, timezone
 import argparse, hashlib, json, os, shutil, subprocess, time
