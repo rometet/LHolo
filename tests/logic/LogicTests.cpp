@@ -2102,6 +2102,20 @@ void testPlacementState() {
     state.recordRecentPlacement(recentCell, 100, 150);
     LHOLO_CHECK(state.recentPlacementActive(recentCell, 149));
     LHOLO_CHECK(!state.recentPlacementActive(recentCell, 150));
+    state.recordRecentPlacement(recentCell, 1000, 1500);
+    state.recordLocalPlacement(recentCell,1000,20);
+    LHOLO_CHECK(state.recentPlacementActive(recentCell,1001));
+    state.observePlacementTick(21);
+    LHOLO_CHECK(!state.recentPlacementActive(recentCell,1050));
+    LHOLO_CHECK(state.consumeLocalPlacementRollback(recentCell,1040,1050));
+    LHOLO_CHECK(!state.recentPlacementActive(recentCell,1050));
+    state.recordRecentPlacement(recentCell,1050,1550);
+    state.recordLocalPlacement(recentCell,1050,21);
+    state.observePlacementTick(22);
+    LHOLO_CHECK(state.consumeLocalPlacementRollback(recentCell,1090,1100));
+    LHOLO_CHECK(state.recentPlacementActive(recentCell,1249));
+    LHOLO_CHECK(!state.recentPlacementActive(recentCell,1250));
+    LHOLO_CHECK(!state.consumeLocalPlacementRollback(recentCell,1090,1250));
 
     constexpr std::int64_t suppressedCell = 0x23456789ALL;
     LHOLO_CHECK(!state.autoPlacementSuppressionsActive(100));

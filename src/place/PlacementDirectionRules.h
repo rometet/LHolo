@@ -28,6 +28,7 @@ enum class PlacementDirectionRule {
 inline constexpr PlacementDirectionRule placementDirectionRule(std::string_view name) {
     if (isGlazedTerracotta(name)
         || name == "minecraft:hopper"
+        || name == "minecraft:ladder"
         || name == "minecraft:observer"
         || name == "minecraft:dispenser"
         || name == "minecraft:dropper"
@@ -60,6 +61,12 @@ inline constexpr PlacementDirectionRule placementDirectionRule(std::string_view 
     return PlacementDirectionRule::None;
 }
 
+inline constexpr bool isTrapdoor(std::string_view name) noexcept {
+    return name.starts_with("minecraft:") && (name=="minecraft:trapdoor" || name.ends_with("_trapdoor"));
+}
+inline constexpr bool suppressRepeatedTrapdoorUse(bool assisted,bool freshPress,bool owned,bool recent,std::string_view name) noexcept {
+    return assisted && !freshPress && !owned && recent && isTrapdoor(name);
+}
 inline constexpr bool isEnvironmentOnlyPlacementBlock(std::string_view name) {
     return name == "minecraft:redstone_wire"
         || name == "minecraft:trip_wire"
@@ -88,7 +95,7 @@ bool placementDirectionStatesMatch(PlacementDirectionRule rule, Predicted predic
     case PlacementDirectionRule::Orientation: return same("orientation");
     case PlacementDirectionRule::Lever: return same("lever_direction");
     case PlacementDirectionRule::Bell: return same("direction") && same("attachment");
-    case PlacementDirectionRule::Trapdoor: return same("direction") && same("upside_down_bit");
+    case PlacementDirectionRule::Trapdoor: return first("minecraft:cardinal_direction", "direction") && same("upside_down_bit");
     case PlacementDirectionRule::None: return false;
     }
     return false;
@@ -97,6 +104,14 @@ bool placementDirectionStatesMatch(PlacementDirectionRule rule, Predicted predic
 inline constexpr std::optional<std::uint8_t> deterministicSupportFace(
     std::string_view name, std::string_view facing, std::string_view torchFacing
 ) {
+    // Ladder facing is outward from its supporting wall.
+    if (name == "minecraft:ladder") {
+        if (facing == "2" || facing == "north") return 3;
+        if (facing == "3" || facing == "south") return 2;
+        if (facing == "4" || facing == "west") return 5;
+        if (facing == "5" || facing == "east") return 4;
+        return std::nullopt;
+    }
     if (name == "minecraft:hopper") {
         if (facing == "0" || facing == "down") return 0;
         if (facing == "2" || facing == "north") return 2;

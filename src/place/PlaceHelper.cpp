@@ -45,6 +45,7 @@
 #include "mc/client/game/IClientInstance.h"
 #include "mc/client/player/LocalPlayer.h"
 #include "mc/world/gamemode/GameMode.h"
+#include "mc/world/gamemode/InteractionResult.h"
 #include "mc/world/actor/player/Player.h"
 #include "mc/world/actor/player/Inventory.h"
 #include "mc/world/item/HandSlot.h"
@@ -79,6 +80,7 @@ struct PlaceHookStatus {
     bool manualUseItem{};
     bool manualStop{};
     bool manualBuild{};
+    bool trapdoorUse{};
     bool rotation{};
     bool materialGrab{};
 };
@@ -472,6 +474,31 @@ LL_TYPE_INSTANCE_HOOK(
     return origin(pos, face, handSlot, isSimTick);
 }
 
+// Suppress only a continued right-click on a freshly assisted trapdoor.
+ // Explicit new presses, unrelated blocks and LHolo's own dispatch pass through.
+LL_TYPE_INSTANCE_HOOK(
+    GameModeTrapdoorRepeatHook,ll::memory::HookPriority::Normal,GameMode,
+    &GameMode::$useItemOn,InteractionResult,
+    ItemStack& item,BlockPos const& at,uchar face,Vec3 const& hit,
+    HandSlot handSlot,Block const* targetBlock,bool isFirstEvent
+) {
+    app::hook_lifecycle::DetourGuard guard;
+    bool suppress=false;
+    if(guard && gPlacementHooksReady.load(std::memory_order_acquire)
+        && !isFirstEvent && !detail::nativeDispatchInProgress()) {
+        app::invokeNativeCallback([&]{
+            auto client=ll::service::getClientInstance();
+            if(client && client->getLocalPlayer()
+                && &mPlayer==static_cast<Player*>(client->getLocalPlayer()))
+                suppress=detail::shouldSuppressRepeatedTrapdoorUse(mPlayer,at,isFirstEvent);
+        },[](char const* reason) noexcept {
+            app::reportNativeCallbackFailure("assisted trapdoor repeat",reason);
+        });
+    }
+    if(suppress)return InteractionResult{true,false};
+    return origin(item,at,face,hit,handSlot,targetBlock,isFirstEvent);
+}
+
 } // namespace
 
 bool isEnabled() {
@@ -698,6 +725,8 @@ bool installHook() {
         logger().error("Failed to install required manual-place build hook");
         return false;
     }
+    gHookStatus.trapdoorUse=GameModeTrapdoorRepeatHook::hook()==0;
+    if(!gHookStatus.trapdoorUse)logger().warn("Assisted trapdoor repeat guard unavailable");
     gHookStatus.pickBlock = LocalPlayerProjectionPickHook::hook() == 0;
     if (!gHookStatus.pickBlock)
         logger().warn("Projection PickBlock arbitration hook unavailable; vanilla picking unchanged");
@@ -719,6 +748,7 @@ bool uninstallHook() {
     };
     remove(gHookStatus.materialGrab, [] { return structure::detail::uninstallMaterialGrabberHook(); });
     remove(gHookStatus.rotation, [] { return detail::uninstallRotationDeliveryHook(); });
+    remove(gHookStatus.trapdoorUse, [] { return GameModeTrapdoorRepeatHook::unhook(); });
     remove(gHookStatus.manualBuild, [] { return GameModeBuildBlockHook::unhook(); });
     remove(gHookStatus.manualStop, [] { return GameModeStopBuildHook::unhook(); });
     remove(gHookStatus.manualUseItem, [] { return GameModeUseItemHook::unhook(); });

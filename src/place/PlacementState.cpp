@@ -380,6 +380,12 @@ void PlacementState::noteHotbarSlotUsed(int slot, std::uint64_t time) {
 
 bool PlacementState::recentPlacementActive(std::int64_t cell, std::uint64_t now) const {
     std::lock_guard lock(mSessionCacheMutex);
+    auto const proof=mLocalPlacementProofs.find(cell);
+    if(proof!=mLocalPlacementProofs.end()) {
+        if(proof->second.applied)return proof->second.tick==mObservedPlacementTick;
+        if(proof->second.lastRollback>=proof->second.at && proof->second.lastRollback
+            && proof->second.tick==mObservedPlacementTick)return true;
+    }
     auto const found = mRecentPlacements.find(cell);
     return found != mRecentPlacements.end() && now < found->second;
 }
@@ -396,6 +402,44 @@ void PlacementState::recordRecentPlacement(
         }
     }
     mRecentPlacements[cell] = expiresAt;
+    if(auto it=mLocalPlacementProofs.find(cell);it!=mLocalPlacementProofs.end())it->second.applied=false;
+}
+
+void PlacementState::observePlacementTick(std::uint64_t tick) {
+    std::lock_guard lock(mSessionCacheMutex);
+    mObservedPlacementTick=tick;
+}
+
+void PlacementState::recordLocalPlacement(std::int64_t cell,std::uint64_t now,std::uint64_t tick) {
+    std::lock_guard lock(mSessionCacheMutex);
+    if(mLocalPlacementProofs.size()>256) {
+        for(auto it=mLocalPlacementProofs.begin();it!=mLocalPlacementProofs.end();) {
+            if(now>=it->second.at && now-it->second.at>2000)it=mLocalPlacementProofs.erase(it);
+            else ++it;
+        }
+    }
+    auto& proof=mLocalPlacementProofs[cell];
+    if(now<proof.lastRollback || now-proof.lastRollback>2000)proof.failures=0;
+    proof.at=now;proof.tick=tick;proof.applied=true;
+    mObservedPlacementTick=tick;
+}
+
+bool PlacementState::consumeLocalPlacementRollback(std::int64_t cell,std::uint64_t destroyedAt,std::uint64_t now) {
+    std::lock_guard lock(mSessionCacheMutex);
+    auto it=mLocalPlacementProofs.find(cell);
+    if(it==mLocalPlacementProofs.end())return false;
+    auto& proof=it->second;
+    // A recent proven local image followed by air is a rollback candidate,
+    // not a server ACK. Older breaks keep the normal user break cooldown.
+    if(!proof.applied || destroyedAt<proof.at || destroyedAt-proof.at>1000)return false;
+    if(proof.lastRollback==0 || destroyedAt<proof.lastRollback || destroyedAt-proof.lastRollback>2000)
+        proof.failures=0;
+    proof.lastRollback=destroyedAt;
+    if(proof.failures<3)++proof.failures;
+    proof.applied=false;
+    auto const delay=proof.failures==1?0u:proof.failures==2?150u:500u;
+    mRecentPlacements[cell]=now+delay;
+    return true;
 }
 
 bool PlacementState::autoPlacementSuppressionsActive(std::uint64_t now) {
@@ -487,6 +531,8 @@ void PlacementState::resetDimensionSession() {
     {
         std::lock_guard lock(mSessionCacheMutex);
         mRecentPlacements.clear();
+        mLocalPlacementProofs.clear();
+        mObservedPlacementTick=0;
         mOrdinaryPlacementTickClaimed = false;
         mOrdinaryPlacementTick = 0;
         mPendingInventorySwap.reset();

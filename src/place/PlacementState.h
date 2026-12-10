@@ -243,6 +243,9 @@ public:
 
     [[nodiscard]] bool recentPlacementActive(std::int64_t cell, std::uint64_t now) const;
     void recordRecentPlacement(std::int64_t cell, std::uint64_t now, std::uint64_t expiresAt);
+    void observePlacementTick(std::uint64_t tick);
+    void recordLocalPlacement(std::int64_t cell, std::uint64_t now, std::uint64_t tick);
+    [[nodiscard]] bool consumeLocalPlacementRollback(std::int64_t cell, std::uint64_t destroyedAt, std::uint64_t now);
     [[nodiscard]] bool autoPlacementSuppressionsActive(std::uint64_t now);
     [[nodiscard]] bool autoPlacementSuppressed(std::int64_t cell, std::uint64_t now) const;
     void suppressAutoPlacement(std::int64_t cell, std::uint64_t expiresAt);
@@ -297,6 +300,9 @@ private:
 
     mutable std::mutex                               mSessionCacheMutex;
     std::unordered_map<std::int64_t, std::uint64_t> mRecentPlacements;
+    struct LocalPlacementProof {std::uint64_t at{},tick{},lastRollback{}; unsigned failures{}; bool applied{};};
+    std::unordered_map<std::int64_t, LocalPlacementProof> mLocalPlacementProofs;
+    std::uint64_t mObservedPlacementTick{};
     bool mOrdinaryPlacementTickClaimed{};
     std::uint64_t mOrdinaryPlacementTick{};
     std::optional<InventorySwapReceipt> mPendingInventorySwap;
