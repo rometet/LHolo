@@ -141,11 +141,27 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & .\build\windows\x64\release\LHoloTranslucencyTests.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Build and run material and verifier UI tests
+      - name: Build and run material tests
         run: |
-          xmake -v -y LHoloMaterialsTests LHoloVerifierRenderTests
+          xmake -v -y LHoloMaterialsTests
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & .\build\windows\x64\release\LHoloMaterialsTests.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Ensure Windows CJK fonts for verifier rendering
+        run: |
+          $fonts = Join-Path $env:WINDIR 'Fonts'
+          foreach ($entry in @(@{file='msyh.ttc';capability='Language.Fonts.Hans~~~und-HANS~0.0.1.0'}, @{file='meiryo.ttc';capability='Language.Fonts.Jpan~~~und-JPAN~0.0.1.0'})) {
+            if (!(Test-Path (Join-Path $fonts $entry.file))) {
+              Add-WindowsCapability -Online -Name $entry.capability -ErrorAction Stop
+            }
+            if (!(Test-Path (Join-Path $fonts $entry.file))) { throw "Required test font missing: $($entry.file)" }
+          }
+          if (!(Test-Path (Join-Path $fonts 'seguisym.ttf'))) { throw 'Required test symbol font missing' }
+
+      - name: Build and run verifier UI tests
+        run: |
+          xmake -v -y LHoloVerifierRenderTests
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & .\build\windows\x64\release\LHoloVerifierRenderTests.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
