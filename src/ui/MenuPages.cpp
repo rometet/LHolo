@@ -181,7 +181,8 @@ void renderProjectionOffsetGesture(MenuModel& model, UiMetrics const& metrics) {
         std::array<char const*, kWheelGestureMasks.size()> labels{};
         for (std::size_t index = 0; index < kWheelGestureMasks.size(); ++index) {
             // The trigger is always the wheel, so only the chord is listed.
-            names[index] = modifierChordName(kWheelGestureMasks[index]);
+            names[index] = kWheelGestureMasks[index] == 0
+                ? i18n::tr(i18n::TextKey::KeyNotSet) : modifierChordName(kWheelGestureMasks[index]);
             labels[index] = names[index].c_str();
         }
         int selected = 0; // Alt, also the default
@@ -213,6 +214,7 @@ int grabGestureIndex(int modifiers) {
 }
 
 std::string grabGestureDisplay(int modifiers) {
+    if (modifiers == 0) return i18n::tr(i18n::TextKey::KeyNotSet);
     if (grabGestureIndex(modifiers) != 0
         && std::find(kGrabGestureMasks.begin(), kGrabGestureMasks.end(), modifiers)
             == kGrabGestureMasks.end()) {
@@ -222,6 +224,7 @@ std::string grabGestureDisplay(int modifiers) {
 }
 
 std::string wheelGestureDisplay(MenuModel const& model) {
+    if (model.projectionOffsetModifiers == 0) return i18n::tr(i18n::TextKey::KeyNotSet);
     return modifierChordName(static_cast<unsigned int>(model.projectionOffsetModifiers))
         + " + Wheel";
 }
@@ -234,8 +237,10 @@ void renderMaterialGrabGesture(MenuModel& model) {
     int selected = grabGestureIndex(model.clientOnlyGrabModifiers);
     ImGui::SetNextItemWidth(std::min(ImGui::GetContentRegionAvail().x,
                                      ImGui::GetFontSize() * 21.0f));
+    auto labels = kGrabGestureLabels;
+    labels.back() = i18n::tr(i18n::TextKey::KeyNotSet);
     if (ImGui::Combo("##GrabMaterialsMouseGesture", &selected,
-            kGrabGestureLabels.data(), static_cast<int>(kGrabGestureLabels.size()))) {
+            labels.data(), static_cast<int>(labels.size()))) {
         model.clientOnlyGrabModifiers = kGrabGestureMasks[static_cast<std::size_t>(selected)];
     }
     ImGui::TextDisabled("%s", i18n::tr(i18n::TextKey::HintGrabModifierGesture));

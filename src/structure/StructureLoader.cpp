@@ -91,26 +91,6 @@ constexpr std::size_t kToggleRangePlaceHotkeyIndex
 constexpr std::size_t kToggleEasyPlaceMultiHotkeyIndex
     = input::hotkeyIndex(input::HotkeyId::ToggleEasyPlaceMulti);
 
-// Modifier mask used by the projection-offset wheel gesture. Returns 0 for a
-// non-modifier key so the caller keeps its normal path.
-constexpr unsigned int modifierMaskForVirtualKey(unsigned int key) noexcept {
-    switch (key) {
-    case VK_CONTROL:
-    case VK_LCONTROL:
-    case VK_RCONTROL:
-        return 1u;
-    case VK_MENU:
-    case VK_LMENU:
-    case VK_RMENU:
-        return 2u;
-    case VK_SHIFT:
-    case VK_LSHIFT:
-    case VK_RSHIFT:
-        return 4u;
-    default:
-        return 0u;
-    }
-}
 constexpr float kActionHintVerticalScreenRatio = 0.80f;
 // Background alpha shared by the projection HUD, the material HUD and the
 // transient action hint. The three on-screen bars deliberately share one
@@ -646,19 +626,8 @@ bool handleGuiHotkeyKeyDown(unsigned int virtualKey, bool allowDirectRoutes,std:
         return true;
     }
 
-    // The projection-offset trigger is the configured modifier mask. Only Alt
-    // is claimed at key-down: it has no movement meaning in Bedrock, while
-    // claiming Ctrl or Shift would break sprint/sneak whenever a projection is
-    // loaded. The wheel handler still sees those modifiers through event
-    // tracking and claims only the wheel itself.
-    auto const offsetModifier = modifierMaskForVirtualKey(virtualKey);
-    if (offsetModifier == 2u
-        && uiState().projectionOffsetWheelEnabled()
-        && (uiState().projectionOffsetModifiers() & offsetModifier) != 0
-        && detail::StructureSession::getInstance().hasLoaded()) {
-        return true;
-    }
-
+    // Observe modifier state but never consume a bare modifier outside capture.
+    // The matching wheel or bound hotkey, not Alt itself, owns its action.
     if (modifierKey) return false;
 
     auto const modifiers = currentHotkeyModifiers();
@@ -1454,7 +1423,7 @@ void loadSettings() {
         );
         uiState().setProjectionOffsetWheelEnabled(settings.projectionOffsetWheelEnabled);
         uiState().setProjectionOffsetModifiers(
-            static_cast<unsigned int>(std::clamp(settings.projectionOffsetModifiers, 1, 7)));
+            static_cast<unsigned int>(std::clamp(settings.projectionOffsetModifiers, 0, 7)));
         for(unsigned i=0;i<2;++i)uiState().setHudLayout(i,settings.hudLayouts[i]);
         uiState().setHotkey(
             kLayerIncreaseHotkeyIndex,

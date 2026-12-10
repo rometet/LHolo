@@ -22,17 +22,17 @@ void renderHotkeySummary(MenuModel const& model, HotkeyId id);
 
 // Modifier chords offered for the wheel gesture. Alt is mandatory, so only
 // chords containing Alt appear; the masks match projectionOffsetModifiers.
-inline constexpr std::array<unsigned int, 4> kWheelGestureMasks{2, 3, 6, 7};
+inline constexpr std::array<unsigned int, 5> kWheelGestureMasks{2, 3, 6, 7, 0};
 
 // Right-click gesture modifier chords. The right mouse button is fixed, so only
 // the modifier mask is selectable; the values match clientOnlyGrabModifiers.
-inline constexpr std::array<int, 7> kGrabGestureMasks{1, 2, 3, 4, 5, 6, 7};
+inline constexpr std::array<int, 8> kGrabGestureMasks{1, 2, 3, 4, 5, 6, 7, 0};
 
 // Combo list labels for the same chords, parallel to kGrabGestureMasks.
-inline constexpr std::array<char const*, 7> kGrabGestureLabels{
+inline constexpr std::array<char const*, 8> kGrabGestureLabels{
     "Ctrl + Right Click", "Alt + Right Click", "Ctrl + Alt + Right Click",
     "Shift + Right Click", "Ctrl + Shift + Right Click",
-    "Alt + Shift + Right Click", "Ctrl + Alt + Shift + Right Click"};
+    "Alt + Shift + Right Click", "Ctrl + Alt + Shift + Right Click", ""};
 
 // Index of `modifiers` in kGrabGestureMasks, or Alt (the persisted default) when
 // the stored value is outside the supported range.

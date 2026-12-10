@@ -1833,7 +1833,6 @@ void testSettingsStore() {
     for (auto const* invalidMode : {
              R"({"placementMode":9,"projectionOffsetModifiers":1})",
              R"({"placementMode":-1,"projectionOffsetModifiers":4})",
-             R"({"placementMode":9,"projectionOffsetModifiers":0})",
              R"({"placementMode":9,"projectionOffsetModifiers":8})"}) {
         {
             std::ofstream bad(path, std::ios::trunc);
@@ -1846,6 +1845,17 @@ void testSettingsStore() {
         LHOLO_CHECK(rejectedMode.placementMode
             == static_cast<int>(lholo::place::PlacementMode::Easy));
         LHOLO_CHECK(rejectedMode.projectionOffsetModifiers == 6);
+    }
+
+    {
+        auto disabled = lholo::settings::Settings{};
+        disabled.projectionOffsetModifiers = 0;
+        disabled.clientOnlyGrabModifiers = 0;
+        lholo::settings::saveSettingsFile(path, disabled);
+        auto restored = lholo::settings::Settings{};
+        LHOLO_CHECK(lholo::settings::loadSettingsFile(path, restored));
+        LHOLO_CHECK(restored.projectionOffsetModifiers == 0);
+        LHOLO_CHECK(restored.clientOnlyGrabModifiers == 0);
     }
 
     // An invalid exception list never grants a partial exemption and does not
@@ -2336,8 +2346,12 @@ void testStructureUiState() {
     // they normalize to the mandatory Alt default instead of being armed.
     LHOLO_CHECK(!state.setProjectionOffsetModifiers(lholo::ui::kHotkeyModifierControl));
     LHOLO_CHECK(!state.setProjectionOffsetModifiers(lholo::ui::kHotkeyModifierShift));
-    LHOLO_CHECK(!state.setProjectionOffsetModifiers(0));
-    LHOLO_CHECK(state.projectionOffsetModifiers() == lholo::ui::kHotkeyModifierAlt);
+    LHOLO_CHECK(state.setProjectionOffsetModifiers(0));
+    LHOLO_CHECK(state.projectionOffsetModifiers() == 0);
+    LHOLO_CHECK(!state.projectionOffsetModifiersHeld());
+    state.setAltHeld(true);
+    LHOLO_CHECK(!state.projectionOffsetModifiersHeld());
+    state.setAltHeld(false);
     LHOLO_CHECK(state.setProjectionOffsetModifiers(
         lholo::ui::kHotkeyModifierAlt | lholo::ui::kHotkeyModifierShift));
     LHOLO_CHECK(state.projectionOffsetModifiers()
