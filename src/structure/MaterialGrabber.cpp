@@ -96,7 +96,7 @@ void collectOne(ContainerScreenController& screen) {
             session.armed=false;
             stopSuppression(session.screen);
         }
-        session.nextAction=now+120;
+        session.nextAction=now;
         return;
     }
     if(!supportedContainer(*controller)) {
@@ -132,12 +132,12 @@ void collectOne(ContainerScreenController& screen) {
         bool const inventoryIncreased=static_cast<std::int64_t>(current)>=static_cast<std::int64_t>(receipt.inventoryCount)+receipt.attempted;
         if(sourceReduced && inventoryIncreased) {
             session.pending.reset();
-            session.nextAction=now+100;
+            session.nextAction=now;
         } else if(now-receipt.since>1200) {
             // No verified receipt: do not repeat an ambiguous move.
             session.finished=true;
         }
-        return;
+        if(session.pending || session.finished)return;
     }
     auto budget=computeGrabBudget(hud->requirements,inventory,complete);
     if (budget.empty()) {session.finished=true;return;}
@@ -165,7 +165,7 @@ void collectOne(ContainerScreenController& screen) {
                 std::move(id),collection,slot,before,previous,
                 amount,now
             };
-            session.nextAction=now+100;
+            session.nextAction=now;
             return;
         }
     }
@@ -199,7 +199,7 @@ LL_TYPE_INSTANCE_HOOK(MaterialGrabOpenHook,ll::memory::HookPriority::Low,
     // It remains completely unrendered during the short collection session.
     bool const armed=(early || grabChordPressed()) && hasPendingMaterialNeed();
     session=GrabSession{this,armed,false,false,false,GetTickCount64(),
-        GetTickCount64()+150,0,{}};
+        GetTickCount64(),0,{}};
     LHolo::getInstance().getSelf().getLogger().info(
         "MATERIAL_GRAB_OPEN alt={} early={} armed={}",grabChordPressed(),early,armed);
     if(armed) {

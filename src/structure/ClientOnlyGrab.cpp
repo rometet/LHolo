@@ -84,6 +84,8 @@ struct BatchReceipt {
     int sourceSlot{-1},destinationSlot{-1},amount{};
     std::string itemId;
     std::shared_ptr<NetworkItemStackDescriptor> descriptor;
+    int beforeCount{},sourceCount{};
+    ItemStackNetIdVariant beforeNetId;
     int approvedAmount{};
     std::optional<ItemStackNetId> approvedNetId;
 };
@@ -99,10 +101,25 @@ struct SilentSession {
     std::optional<ItemStackRequestId> requestId;
     std::vector<BatchReceipt> batch;
     int successfulRequests{};
-    std::uint64_t readyAfter{};
 };
 std::mutex mutex;
 SilentSession sess;
+
+// A name is not stack identity: distinguish aux, block variants, custom data,
+// enchantments and container contents using Bedrock's own descriptor encoding.
+bool sameGrabIdentity(NetworkItemStackDescriptor const& a, NetworkItemStackDescriptor const& b) {
+    if(!a.mImpl || !b.mImpl || !a.mImpl->isValid() || !b.mImpl->isValid()
+        || a.mImpl->getType()!=ItemDescriptor::InternalType::Default
+        || b.mImpl->getType()!=ItemDescriptor::InternalType::Default) return false;
+    auto const ai=a.mImpl->getItem(), bi=b.mImpl->getItem();
+    return ai.mItem && ai.mItem==bi.mItem && ai.mAuxValue==bi.mAuxValue
+        && a.mBlockRuntimeId==b.mBlockRuntimeId
+        && a.mUserDataBuffer.get()==b.mUserDataBuffer.get();
+}
+bool positiveGrabNetId(ItemStackNetIdVariant const& id) {
+    auto const* server=std::get_if<ItemStackNetId>(&id.mVariant.get());
+    return server && server->mRawId>0;
+}
 
 // MCAPI 26.60 does not export toString() for either diagnostic type.
 // Preserve the same numeric identity in logs without linking engine code.
@@ -382,7 +399,8 @@ LL_TYPE_INSTANCE_HOOK(SilentResponseHook,ll::memory::HookPriority::Normal,
                             for(auto& move:sess.batch) {
                                 if(requested!=move.destinationSlot
                                     && actual!=move.destinationSlot)continue;
-                                if(quantity<1 || quantity>move.amount || netId.mRawId<=0)
+                                if(!grabReceiptCountMatches(move.beforeCount,move.amount,quantity) || netId.mRawId<=0
+                                    || (move.beforeCount>0 && (requested!=move.destinationSlot || actual!=move.destinationSlot)))
                                     continue;
                                 move.approvedAmount=quantity;
                                 move.approvedNetId=netId;
@@ -393,11 +411,32 @@ LL_TYPE_INSTANCE_HOOK(SilentResponseHook,ll::memory::HookPriority::Normal,
                             }
                         }
                     }
-                    // Never reuse an old source NetId, including partial takes.
-                    for(auto const& move:sess.batch)
-                        std::erase_if(sess.slots,[&](Slot const& slot) {
-                            return slot.index==move.sourceSlot;
-                        });
+                    // A split source can be used again only with an exact
+                    // server-returned remainder and fresh authoritative NetId.
+                    for(auto const& move:sess.batch) {
+                        auto it=std::find_if(sess.slots.begin(),sess.slots.end(),
+                            [&](Slot const& slot){return slot.index==move.sourceSlot;});
+                        if(it==sess.slots.end())continue;
+                        int const left=move.sourceCount-move.amount;
+                        bool proven=false;
+                        if(left>0) for(auto const& updated:*resp.mContainers) {
+                            if(updated.mFullContainerName->mName!=sess.sourceName.mName
+                                || updated.mFullContainerName->mDynamicId.get()!=sess.sourceName.mDynamicId.get())continue;
+                            for(auto const& slot:*updated.mSlots) {
+                                if(static_cast<int>(slot.mRequestedSlot)!=move.sourceSlot
+                                    || static_cast<int>(slot.mSlot)!=move.sourceSlot
+                                    || static_cast<int>(slot.mAmount)!=left
+                                    || slot.mItemStackNetId->mRawId<=0)continue;
+                                it->amount=left;
+                                it->netId.mVariant=*slot.mItemStackNetId;
+                                proven=true;
+                            }
+                        }
+                        if(!proven) {
+                            if(left>0)log("SOURCE_REMAINDER_UNCONFIRMED",move.sourceSlot,left);
+                            sess.slots.erase(it);
+                        }
+                    }
                     sess.successfulRequests+=static_cast<int>(sess.batch.size());
                 }
                 sess.phase=accepted
@@ -467,11 +506,11 @@ bool submitBatch(LocalPlayer& player) {
     std::vector<Slot> selectedSources;
     std::vector<GrabBatchMove> plan;
     FullContainerName sourceName;
+    std::vector<ItemStackNetIdVariant> destinationIds;
     {
         std::lock_guard lock(mutex);
         if(sess.phase!=SilentSession::Phase::Ready)return false;
         auto const now=GetTickCount64();
-        if(now<sess.readyAfter)return false;
         if(now-sess.begun>kMaxSessionMs
             || sess.successfulRequests>=kMaxRequestsPerActivation) {
             sess.phase=SilentSession::Phase::Closing;
@@ -486,14 +525,26 @@ bool submitBatch(LocalPlayer& player) {
         }
         auto budget=computeGrabBudget(hud->requirements,counts,complete);
         auto& inventory=player.getInventory();
-        std::vector<int> empty;
-        for(int i=0;i<inventory.getContainerSize() && i<36;++i)
-            if(inventory.getItem(i).isNull())empty.push_back(i);
+        std::vector<GrabBatchDestination> destinations;
+        for(int i=0;i<inventory.getContainerSize() && i<36;++i) {
+            auto const& held=inventory.getItem(i);
+            if(held.isNull()) {destinations.push_back({i,0,64,{}});continue;}
+            int const count=static_cast<int>(held.mCount);
+            int const capacity=static_cast<int>(held.getMaxStackSize());
+            if(count<=0 || count>=capacity || !positiveGrabNetId(held.mNetIdVariant.get()))continue;
+            NetworkItemStackDescriptor live(held);
+            GrabBatchDestination destination{i,count,capacity,{}};
+            for(auto const& source:sess.slots)
+                if(source.descriptor && source.id==held.getTypeName()
+                    && sameGrabIdentity(*source.descriptor,live))
+                    destination.compatibleSources.push_back(source.index);
+            if(!destination.compatibleSources.empty())destinations.push_back(std::move(destination));
+        }
         std::vector<GrabBatchSource> sources;
         sources.reserve(sess.slots.size());
         for(auto const& source:sess.slots)
             sources.push_back({source.index,source.id,source.amount});
-        plan=planGrabBatch(std::move(budget),sources,empty,
+        plan=planGrabBatchWithMerges(std::move(budget),sources,destinations,
             std::min(kBatchActions,
                 static_cast<std::size_t>(kMaxRequestsPerActivation-sess.successfulRequests)));
         if(plan.empty()) {
@@ -514,8 +565,12 @@ bool submitBatch(LocalPlayer& player) {
         for(std::size_t i=0;i<plan.size();++i)
             sess.batch.push_back({
                 plan[i].sourceSlot,plan[i].destinationSlot,plan[i].amount,
-                plan[i].itemId,selectedSources[i].descriptor
+                plan[i].itemId,selectedSources[i].descriptor,
+                plan[i].beforeCount,selectedSources[i].amount,
+                inventory.getItem(plan[i].destinationSlot).isNull()
+                    ? ItemStackNetIdVariant{} : inventory.getItem(plan[i].destinationSlot).mNetIdVariant.get()
             });
+        for(auto const& move:sess.batch)destinationIds.push_back(move.beforeNetId);
         sess.phase=SilentSession::Phase::Waiting;
         sess.lastSent=GetTickCount64();
     }
@@ -545,7 +600,7 @@ bool submitBatch(LocalPlayer& player) {
             ContainerEnumName::CombinedHotbarAndInventoryContainer;
         place.mDestination->mFullContainerName->mDynamicId=std::nullopt;
         place.mDestination->mSlot=static_cast<uchar>(plan[i].destinationSlot);
-        place.mDestination->mNetIdVariant=ItemStackNetIdVariant{};
+        place.mDestination->mNetIdVariant=destinationIds[i];
     }
     entry.mActions->swap(preparedActions);    req.mRequests->swap(requests);
     {
@@ -597,6 +652,29 @@ LL_TYPE_INSTANCE_HOOK(SilentTickHook,ll::memory::HookPriority::Low,
                     conflicted=true;break;
                 }
                 auto const& existing=inventory.getItem(move.destinationSlot);
+                if(move.beforeCount>0) {
+                    if(existing.isNull() || !move.descriptor) {conflicted=true;break;}
+                    NetworkItemStackDescriptor live(existing);
+                    if(!sameGrabIdentity(*move.descriptor,live)) {conflicted=true;break;}
+                    int const count=static_cast<int>(existing.mCount);
+                    if(!move.approvedNetId || !grabReceiptCountMatches(move.beforeCount,move.amount,move.approvedAmount)) {
+                        complete=false;continue;
+                    }
+                    if(count==move.approvedAmount
+                        && positiveGrabNetId(existing.mNetIdVariant.get())
+                        && std::get<ItemStackNetId>(existing.mNetIdVariant->mVariant.get()).mRawId==move.approvedNetId->mRawId) {
+                        ++present;continue;
+                    }
+                    if(count!=move.beforeCount
+                        || !(existing.mNetIdVariant.get()==move.beforeNetId)) {conflicted=true;break;}
+                    // Server has authorized the final total; preserve all
+                    // original metadata when reconciling a merge locally.
+                    ItemStack received=existing;
+                    received.mCount=static_cast<uchar>(move.approvedAmount);
+                    received.mNetIdVariant->mVariant=*move.approvedNetId;
+                    inventory.setItem(move.destinationSlot,received);
+                    ++present;continue;
+                }
                 if(!existing.isNull()) {
                     int const count=static_cast<int>(existing.mCount);
                     if(existing.getTypeName()!=move.itemId
@@ -609,7 +687,7 @@ LL_TYPE_INSTANCE_HOOK(SilentTickHook,ll::memory::HookPriority::Low,
                 }
                 // Apply only server-returned slot quantities and positive NetId,
                 // never speculate based on a request or a success flag alone.
-                if(now-last>=20 && move.descriptor && move.approvedNetId
+                if(move.descriptor && move.approvedNetId
                     && move.approvedAmount>0
                     && move.approvedAmount<=move.amount) {
                     // 26.60 no longer exports ItemStack::fromDescriptor.
@@ -642,12 +720,18 @@ LL_TYPE_INSTANCE_HOOK(SilentTickHook,ll::memory::HookPriority::Low,
                     std::lock_guard lock(mutex);
                     if(sess.phase!=SilentSession::Phase::AwaitingInventory)return;
                     sess.phase=SilentSession::Phase::Ready;
-                    sess.readyAfter=now+50;
                     sess.requestId.reset();
                     sess.batch.clear();
                 }
                 log("BATCH_INVENTORY_CONFIRMED",present);
                 requestMaterialHudAvailabilityRefresh();
+                // The acknowledged inventory is now the next batch's baseline.
+                // No artificial 50ms delay; remain on the game tick thread.
+                if(!submitBatch(*this)) {
+                    bool closing=false;
+                    {std::lock_guard lock(mutex);closing=sess.phase==SilentSession::Phase::Closing;}
+                    if(closing)closeSession();
+                }
             } else if(now-last>2500) {
                 // Stop on missing authoritative data; no duplicate request.
                 log("BATCH_RECONCILIATION_TIMEOUT",present,

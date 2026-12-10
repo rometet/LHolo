@@ -8,6 +8,7 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#include <utility>
 namespace lholo::structure::detail {
 using MaterialGrabBudget = std::map<std::string, std::uint64_t>;
 inline MaterialGrabBudget computeGrabBudget(
@@ -45,39 +46,65 @@ inline int grabAmountForSlot(MaterialGrabBudget const& budget,
     return static_cast<int>(std::min(cap,it->second));
 }
 
-// One bounded, server-authoritative batch: unique source and empty destination
-// slots; reduce the shared missing-material budget as each action is selected.
+// Every action owns a distinct source and destination until server confirmation.
 struct GrabBatchSource {int slot{}; std::string itemId; int amount{};};
-struct GrabBatchMove {int sourceSlot{},destinationSlot{},amount{}; std::string itemId;};
-inline std::vector<GrabBatchMove> planGrabBatch(
+struct GrabBatchDestination {
+    int slot{}, count{}, capacity{};
+    // Runtime verifies full descriptor identity and a positive server NetId.
+    std::vector<int> compatibleSources;
+};
+struct GrabBatchMove {
+    int sourceSlot{},destinationSlot{},amount{}; std::string itemId;
+    int beforeCount{};
+};
+inline bool grabReceiptCountMatches(int before,int amount,int approved) noexcept {
+    return before>=0 && before<=255 && amount>0 && amount<=255-before
+        && approved==before+amount;
+}
+inline std::vector<GrabBatchMove> planGrabBatchWithMerges(
     MaterialGrabBudget remaining,
     std::vector<GrabBatchSource> const& sources,
-    std::vector<int> const& emptyDestinations,
+    std::vector<GrabBatchDestination> const& destinations,
     std::size_t maxActions=36
 ) {
     std::vector<GrabBatchMove> result;
     maxActions=std::min<std::size_t>(maxActions,36);
     bool usedSource[108]{};
     bool usedDestination[36]{};
-    std::size_t cursor{};
-    for(auto const& source:sources) {
-        if(result.size()>=maxActions)break;
-        if(source.slot<0 || source.slot>=108 || usedSource[source.slot]
-            || source.amount<=0 || source.itemId.empty())continue;
-        const int amount=grabAmountForSlot(remaining,source.itemId,source.amount);
-        if(amount<=0)continue;
-        while(cursor<emptyDestinations.size()) {
-            const int dest=emptyDestinations[cursor++];
-            if(dest<0 || dest>=36 || usedDestination[dest])continue;
-            usedSource[source.slot]=true;
-            usedDestination[dest]=true;
-            result.push_back({source.slot,dest,amount,source.itemId});
-            auto budget=remaining.find(source.itemId);
-            if(budget!=remaining.end())budget->second-=static_cast<std::uint64_t>(amount);
-            break;
+    // Fill compatible occupied slots before allocating any empty slot.
+    // A split remainder may be used only in a later acknowledged batch.
+    for(bool merge : {true,false}) {
+        for(auto const& dest:destinations) {
+            if(result.size()>=maxActions) return result;
+            if(dest.slot<0 || dest.slot>=36 || usedDestination[dest.slot]
+                || dest.count<0 || dest.capacity<=dest.count || dest.capacity>255
+                || (dest.count>0)!=merge)continue;
+            for(auto const& source:sources) {
+                if(source.slot<0 || source.slot>=108 || usedSource[source.slot]
+                    || source.amount<=0 || source.itemId.empty())continue;
+                if(merge && std::find(dest.compatibleSources.begin(),
+                    dest.compatibleSources.end(),source.slot)==dest.compatibleSources.end())continue;
+                const int amount=grabAmountForSlot(remaining,source.itemId,source.amount,
+                    dest.capacity-dest.count);
+                if(amount<=0)continue;
+                usedSource[source.slot]=true;
+                usedDestination[dest.slot]=true;
+                result.push_back({source.slot,dest.slot,amount,source.itemId,dest.count});
+                remaining.at(source.itemId)-=static_cast<std::uint64_t>(amount);
+                break;
+            }
         }
-        if(cursor>=emptyDestinations.size())break;
     }
     return result;
+}
+inline std::vector<GrabBatchMove> planGrabBatch(
+    MaterialGrabBudget remaining,
+    std::vector<GrabBatchSource> const& sources,
+    std::vector<int> const& emptyDestinations,
+    std::size_t maxActions=36
+) {
+    std::vector<GrabBatchDestination> destinations;
+    for(int slot:emptyDestinations) destinations.push_back({slot,0,64,{}});
+    return planGrabBatchWithMerges(std::move(remaining),sources,destinations,maxActions);
 }
 } // namespace lholo::structure::detail
