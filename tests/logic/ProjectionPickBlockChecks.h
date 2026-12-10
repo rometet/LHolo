@@ -293,6 +293,17 @@ inline void runProjectionPickBlockChecks(std::function<void(bool)> const& check)
     check(decideProjectionPickInventoryAction(inventory)
         == ProjectionPickInventoryAction::Unsupported);
 
+    // Registry resolution: wall world-state aux 17/257 vs collectible aux 0;
+    // exact listed variants win and ambiguous variants must never be guessed.
+    using lholo::place::chooseCreativePickRegistryIndex;
+    check(chooseCreativePickRegistryIndex(-1,7,7,1,true)==7);
+    check(chooseCreativePickRegistryIndex(4,7,7,2,false)==4);
+    check(chooseCreativePickRegistryIndex(-1,7,7,2,false)==7);
+    check(chooseCreativePickRegistryIndex(-1,-1,7,1,true)==7);
+    check(chooseCreativePickRegistryIndex(-1,-1,7,2,true)==-1);
+    check(chooseCreativePickRegistryIndex(-1,-1,7,1,false)==-1);
+    check(chooseCreativePickRegistryIndex(-1,-1,-1,0,true)==-1);
+
     // --- Round 6: creative acquisition verification -------------------------
     ProjectionPickAcquireContext acquire{};
     acquire.addReportedSuccess = true;

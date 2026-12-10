@@ -262,36 +262,36 @@ bool sendPickInventorySwap(int fromSlot, int toSlot, ItemStack const& fromItem,
     return true;
 }
 
-// Resolve a canonical stack from the creative inventory. For pistons the
-// registry contains one collectible variant; facing values belong to the
-// world block, not to the player's inventory.
-ItemStack resolveCreativePickItem(LocalPlayer& player, ItemStack const& wanted,
-                                  bool canonicalPiston) {
-    if (!block::hasUsableItem(wanted)) return {};
-    auto const* registry = player.getLevel().getItemRegistry().getCreativeItemRegistry().get();
-    if (!registry) return {};
-    ItemInstance const* match = nullptr;
-    ItemInstance const* unique = nullptr;
-    int count = 0;
-    for (auto const& entry : registry->mCreativeItems.get()) {
-        auto const& candidate = entry.mItemInstance.get();
-        if (candidate.isNull() || candidate.getTypeName() != wanted.getTypeName()) continue;
-        ++count;
-        unique = &candidate;
-        if (candidate.getAuxValue() == wanted.getAuxValue()) match = &candidate;
+// Resolve a collectible stack from the actual creative registry. A projected
+// wall's connection bits (e.g. aux 17/257) and piston facing are world state,
+// not creative inventory variants. Never guess between multiple listed variants.
+ItemStack resolveCreativePickItem(LocalPlayer& player, ItemStack const& exact,
+                                  ItemStack const& neutral, bool canonicalPiston) {
+    bool const exactValid=block::hasUsableItem(exact),neutralValid=block::hasUsableItem(neutral);
+    if(!exactValid&&!neutralValid)return {};
+    auto const* registry=player.getLevel().getItemRegistry().getCreativeItemRegistry().get();
+    if(!registry)return {};
+    auto const& entries=registry->mCreativeItems.get();
+    int exactIndex=-1,neutralIndex=-1,uniqueIndex=-1,namedCount=0;
+    auto const& name=exactValid?exact.getTypeName():neutral.getTypeName();
+    bool const sameName=exactValid&&neutralValid&&exact.getTypeName()==neutral.getTypeName();
+    for(std::size_t i=0;i<entries.size();++i){
+        auto const& candidate=entries[i].mItemInstance.get();
+        if(candidate.isNull())continue;
+        auto const candidateName=candidate.getTypeName();
+        if(candidateName==name){++namedCount;uniqueIndex=static_cast<int>(i);}
+        if(exactValid&&candidateName==exact.getTypeName()&&candidate.getAuxValue()==exact.getAuxValue()&&exactIndex<0)exactIndex=static_cast<int>(i);
+        if(neutralValid&&candidateName==neutral.getTypeName()&&candidate.getAuxValue()==neutral.getAuxValue()&&neutralIndex<0)neutralIndex=static_cast<int>(i);
     }
-    if (canonicalPiston && count == 1) match = unique;
-    if (!match) return {};
+    auto const index=chooseCreativePickRegistryIndex(exactIndex,neutralIndex,uniqueIndex,namedCount,canonicalPiston||sameName);
+    if(index<0)return {};
+    auto const& match=entries[static_cast<std::size_t>(index)].mItemInstance.get();
     ItemStack result{};
-    result.reinit(match->getTypeName(), 1, match->getAuxValue());
-    if (!block::hasUsableItem(result) || result.getTypeName() != match->getTypeName()
-        || result.getAuxValue() != match->getAuxValue()) {
-        logger().warn("PICKBLOCK_REGISTRY_RESOLVE_FAILED name={} registryAux={} actualAux={}",
-            match->getTypeName(), match->getAuxValue(), result.getAuxValue());
-        return {};
+    result.reinit(match.getTypeName(),1,match.getAuxValue());
+    if(!block::hasUsableItem(result)||result.getTypeName()!=match.getTypeName()||result.getAuxValue()!=match.getAuxValue()){
+        logger().warn("PICKBLOCK_REGISTRY_RESOLVE_FAILED name={} registryAux={} actualAux={}",match.getTypeName(),match.getAuxValue(),result.getAuxValue());return {};
     }
-    logger().info("PICKBLOCK_REGISTRY_RESOLVED name={} requestedAux={} registryAux={}",
-        wanted.getTypeName(), wanted.getAuxValue(), result.getAuxValue());
+    logger().info("PICKBLOCK_REGISTRY_RESOLVED name={} requestedAux={} registryAux={}",name,exactValid?exact.getAuxValue():neutral.getAuxValue(),result.getAuxValue());
     return result;
 }
 
@@ -641,10 +641,12 @@ void tickDeferredProjectionPickBlock(LocalPlayer& player) {
                   : block::makeManualPlacementItem(*target->block)) : ItemStack{};
     ItemStack pickNeutral = target->block
         ? block::makePlacementItem(*target->block) : ItemStack{};
-    if (auto canonical = resolveCreativePickItem(player, pickExact, piston);
-        block::hasUsableItem(canonical)) {
-        pickExact = canonical;
-        if (piston) pickNeutral = canonical;
+    // Keep the resolved collectible separate from world-state matching.
+    // A successful registry lookup is the only admissible creative give item.
+    auto const collectible=resolveCreativePickItem(player,pickExact,pickNeutral,piston);
+    if(block::hasUsableItem(collectible)) {
+        pickExact=collectible;
+        if(piston)pickNeutral=collectible;
     }
     auto const beforeSnapshot = snapshotPickInventory(player);
     int const selectedBefore = player.getSelectedItemSlot();
@@ -855,8 +857,7 @@ void tickDeferredProjectionPickBlock(LocalPlayer& player) {
             );
             return;
         }
-        ItemStack acquireItem = block::hasUsableItem(pickExact)
-            ? pickExact : pickNeutral;
+        ItemStack acquireItem = collectible;
         if (!block::hasUsableItem(acquireItem)) {
             logger().warn(
                 "PICKBLOCK_ACQUIRE_FAILED reason=no-resolved-item serial={} item={}",

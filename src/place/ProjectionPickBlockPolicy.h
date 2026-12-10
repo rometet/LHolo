@@ -22,6 +22,15 @@
 
 namespace lholo::place {
 
+// Choose an actual creative registry entry, not a world-state aux value.
+// Prefer exact item, then the block's neutral placement item. Only a single
+// named collectible variant can serve as the final canonical fallback.
+[[nodiscard]] constexpr int chooseCreativePickRegistryIndex(int exact,int neutral,int unique,int namedCount,bool allowUnique) noexcept {
+    if(exact>=0)return exact;
+    if(neutral>=0)return neutral;
+    return allowUnique&&namedCount==1?unique:-1;
+}
+
 // ---------------------------------------------------------------------------
 // Phase 1: request admission (window procedure, cheap/read-only)
 // ---------------------------------------------------------------------------
