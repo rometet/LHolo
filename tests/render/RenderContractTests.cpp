@@ -6,11 +6,13 @@
 #include <iostream>
 #include <limits>
 #include <stdexcept>
+#include <string_view>
 #include <thread>
 #include <utility>
 
 using namespace lholo::projection::detail;
 using uint = unsigned;
+inline constexpr std::uint32_t LiquidWaterTintAbgrRgb=0x00e4763fU, LiquidLavaTintAbgrRgb=0x001080ffU;
 namespace {
 unsigned checks{};
 #define CHECK(x) do { ++checks; if (!(x)) { std::cerr << "FAIL " << __LINE__ << ": " << #x << '\n'; std::exit(1); } } while (0)
@@ -25,9 +27,18 @@ std::uint32_t baselineDerived(std::uint32_t raw, bool isWater) {
 #include "BaselineDerivedAlpha.inc"
     return derived;
 }
+// The current proxy no longer computes a standalone alpha: the tint statement
+// itself derives base alpha (water 160 / lava 176) and then applies the
+// projection opacity. Extract that verbatim statement so the test exercises the
+// real production expression instead of a retyped copy.
+std::uint32_t currentProxyTint(bool isLava, float structureOpacity) {
+    auto const baseTint = (isLava ? LiquidLavaTintAbgrRgb : LiquidWaterTintAbgrRgb)
+        | 0xFF000000U;
+#include "CurrentProxyTint.inc"
+    return tint;
+}
 std::uint32_t currentProxy(float structureOpacity) {
-#include "CurrentProxyAlpha.inc"
-    return alpha;
+    return currentProxyTint(false, structureOpacity) >> 24U;
 }
 std::uint32_t baselineProxy(float structureOpacity) {
 #include "BaselineProxyAlpha.inc"
@@ -38,7 +49,7 @@ void opacityChecks() {
     // contract. At 100% every accepted derived RGB/alpha remains identical.
     CHECK(unpackAbgr(baselineDerived(0xffffffffU, true)).alpha == 160);
     CHECK(currentDerived(0xffffffffU, true, .5F) != baselineDerived(0xffffffffU, true));
-    CHECK(baselineProxy(.01F) == 13 && currentProxy(.01F) == 3);
+    CHECK(baselineProxy(.01F) == 13 && currentProxy(.01F) == 2);
     for (bool water : {false, true}) {
         for (auto raw : std::array{0xffffffffU, 0xff808080U, 0xff303030U, 0xff102040U, 0x00000000U}) {
             auto const accepted = baselineDerived(raw, water);
@@ -58,9 +69,23 @@ void opacityChecks() {
     CHECK(currentProxy(0.F) == 0);
     for (float invalid : {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity()}) {
         CHECK(currentDerived(0xffffffffU, true, invalid) == baselineDerived(0xffffffffU, true));
-        CHECK(currentProxy(invalid) == 255);
+        CHECK(currentProxy(invalid) == 160);
     }
-    CHECK(currentProxy(-1.F) == 0 && currentProxy(2.F) == 255);
+    CHECK(currentProxy(-1.F) == 0 && currentProxy(2.F) == 160);
+    // The proxy tint must keep the accepted water/lava base alpha and the
+    // native tint RGB; only alpha may scale with projection opacity.
+    for (bool lava : {false, true}) {
+        auto const full = currentProxyTint(lava, 1.F);
+        CHECK((full & 0x00ffffffU) == (lava ? LiquidLavaTintAbgrRgb : LiquidWaterTintAbgrRgb));
+        CHECK((full >> 24U) == (lava ? 176U : 160U));
+        for (unsigned percent = 0; percent <= 100; ++percent) {
+            auto const opacity = static_cast<float>(percent) / 100.F;
+            auto const scaled = currentProxyTint(lava, opacity);
+            CHECK((scaled & 0x00ffffffU) == (full & 0x00ffffffU));
+            CHECK((scaled >> 24U) == static_cast<unsigned>(std::lround(
+                static_cast<float>(full >> 24U) * opacity)));
+        }
+    }
 }
 #include "LightingSubmissionOrder.inc"
 void lightingOrderChecks() {

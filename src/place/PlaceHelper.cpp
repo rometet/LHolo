@@ -15,6 +15,7 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 #include "place/PlaceHelper.h"
+#include "structure/ContainerPreview.h"
 #include "ui/BlockIconRuntime.h"
 #include "resourcepacks/WorldPackReloadState.h"
 
@@ -22,10 +23,13 @@
 #include "app/NativeCallbackBoundary.h"
 #include "i18n/Message.h"
 #include "place/PlacementExecutor.h"
+#include "place/NativeBuildPolicy.h"
 #include "place/PlacementState.h"
+#include "place/ProjectionPickBlock.h"
 #include "place/PlacementRotationDelivery.h"
 #include "structure/MaterialGrabber.h"
 #include "place/EasyPlaceTelemetry.h"
+#include "place/InventorySwapPhases.h"
 
 #include "plugin/LHolo.h"
 #include "structure/MaterialTracker.h"
@@ -50,6 +54,7 @@
 #include "mc/world/level/Tick.h"
 #include "mc/world/level/block/Block.h"
 #include "mc/world/level/block/BlockType.h"
+#include "mc/world/phys/HitResult.h"
 
 #include <Windows.h>
 
@@ -69,6 +74,7 @@ auto& logger() {
 
 struct PlaceHookStatus {
     bool tick{};
+    bool pickBlock{};
     bool manualStart{};
     bool manualUseItem{};
     bool manualStop{};
@@ -93,10 +99,22 @@ LL_TYPE_INSTANCE_HOOK(
         origin(currentTick);
         return;
     }
+    // Creative projection Pick Block is deferred to this proven simulation
+    // callback. It runs even when no placement mode is active and before the
+    // resource-pack lease, because picking must not depend on placement state.
+    app::invokeNativeCallback([&] { tickDeferredProjectionPickBlock(*this); },
+        [](char const* reason) noexcept {
+            app::reportNativeCallbackFailure("deferred projection pick block", reason);
+        });
     app::invokeNativeCallback([] { ui::icons::tick(); },
         [](char const* reason) noexcept { app::reportNativeCallbackFailure("block icon tick", reason); });
     auto resourceLease=resourcepacks::state().enter(resourcepacks::Role::Projection);
-    if(!resourceLease){origin(currentTick);return;}
+    if(!resourceLease){structure::container_preview::clear();origin(currentTick);return;}
+    app::invokeNativeCallback([&] { structure::container_preview::tick(*this); },
+        [](char const* reason) noexcept {
+            structure::container_preview::clear();
+            app::reportNativeCallbackFailure("container preview tick", reason);
+        });
     app::invokeNativeCallback([&] { structure::capture::tick(*this); },
         [](char const* reason) noexcept { app::reportNativeCallbackFailure("capture game tick", reason); });
     app::invokeNativeCallback([&] {
@@ -126,10 +144,15 @@ LL_TYPE_INSTANCE_HOOK(
                 "usAvgMax[tick]={}/{} usAvgMax[ray]={}/{} usAvgMax[plan]={}/{} "
                 "over4ms[tick,ray,plan]={}/{}/{} "
                 "nativeAttempt={} nativeTrue={} nativeFalse={} nativeMissing={} "
+                "nativeLocalConfirm={} nativeSendObserved={} nativeRejected={} "
                 "burstSecond={} burstThird={} burstFourth={} "
                 "planOK={} legacy={} noSupport={} nonOpaque={} noStates={} "
                 "budgetZero={} auxChanged={} selectedChanged={} equipmentSent={} "
-                "equipmentFailed={} selectMismatch={} legacyDeferred={} beforeDispatch={}",
+                "equipmentFailed={} selectMismatch={} legacyDeferred={} beforeDispatch={} "
+                "aimSel={} aimSwap={} aimUser={} aimEquip={} aimStale={} "
+                "aimSelMs[<50,<100,<250,<500,>=500]={}/{}/{}/{}/{} "
+                "resume[attempt,ready,cancel,fallback,sync]={}/{}/{}/{}/{} "
+                "resumeMs[<10,<25,<50,<100,>=100]={}/{}/{}/{}/{} tickBudget={}",
                 stats->count(E::Tick),stats->count(E::Auto),
                 stats->count(E::Manual),stats->count(E::Range),
                 stats->count(E::NoTarget),stats->count(E::NoMaterial),
@@ -150,6 +173,8 @@ LL_TYPE_INSTANCE_HOOK(
                 stats->above4ms(S::Plan),
                 stats->count(E::NativeAttempt),stats->count(E::NativeReturnedTrue),
                 stats->count(E::NativeReturnedFalse),stats->count(E::NativeNoGameMode),
+                stats->count(E::NativeLocalConfirm),
+                stats->count(E::NativeSendObserved),stats->count(E::NativeRejected),
                 stats->count(E::BurstSecond),stats->count(E::BurstThird),
                 stats->count(E::BurstFourth),
                 stats->count(E::PlanAccepted),stats->count(E::CandidateLegacy),
@@ -163,14 +188,84 @@ LL_TYPE_INSTANCE_HOOK(
                 stats->count(E::EquipmentFailed),
                 stats->count(E::SelectedSlotMismatch),
                 stats->count(E::LegacySlotDeferred),
-                stats->count(E::BeforeDispatch)
+                stats->count(E::BeforeDispatch),
+                stats->count(E::AimPreselect),
+                stats->count(E::AimPreselectSwap),
+                stats->count(E::AimUserOverride),
+                stats->count(E::AimEquipmentSynced),
+                stats->count(E::AimStackStale),
+                stats->aimSelectMs[0],stats->aimSelectMs[1],
+                stats->aimSelectMs[2],stats->aimSelectMs[3],
+                stats->aimSelectMs[4],
+                stats->count(E::InventoryResumeAttempted),
+                stats->count(E::InventoryResumeReady),
+                stats->count(E::InventoryResumeCanceled),
+                stats->count(E::InventoryResumeFallback),
+                stats->count(E::InventoryResumeSynchronous),
+                stats->resumeMs[0],stats->resumeMs[1],stats->resumeMs[2],
+                stats->resumeMs[3],stats->resumeMs[4],
+                stats->count(E::PlacementTickBudget)
             );
+            logger().info(
+                "EASYPLACE_RESUME_REASONS foreign={} reentrant={} duplicate={} partial={} "
+                "expired={} owner={} serial={} staleAim={} resource={} lifecycle={} runtime={} "
+                "dispatch[sent,queued,rejected]={}/{}/{} nativeSendObserved={}",
+                stats->count(E::ResumeForeignThread),stats->count(E::ResumeReentrant),
+                stats->count(E::ResumeDuplicate),stats->count(E::ResumePartialImage),
+                stats->count(E::ResumeExpired),stats->count(E::ResumeOwnerChanged),
+                stats->count(E::ResumeSerialMismatch),stats->count(E::ResumeStaleAim),
+                stats->count(E::ResumeResourceUnavailable),stats->count(E::ResumeLifecycleStopped),
+                stats->count(E::ResumeRuntimeUnavailable),stats->count(E::ResumeDispatchSent),
+                stats->count(E::ResumeDispatchQueued),stats->count(E::ResumeDispatchRejected),
+                stats->count(E::ResumeNativeSendObserved)
+            );
+            // At most eight dirty rows per five-second report. Missing phases
+            // stay -1; no player identity, coordinates, stack text or net IDs.
+            for (auto const& row : telemetry::swapPhases().drain()) {
+                if (!row.serial || !row.dirty) continue;
+                auto ms = [&](telemetry::SwapPhase phase) -> long long {
+                    auto const at = row.at[static_cast<unsigned>(phase)];
+                    return at ? static_cast<long long>(at - row.issue) : -1LL;
+                };
+                logger().info("EASYPLACE_SWAP_PHASE serial={} slots={}/{} issueMs={} notify/image/ready/select/dispatch/send={}/{}/{}/{}/{}/{} reasons={}",
+                    row.serial, row.source, row.target, row.issue,
+                    ms(telemetry::SwapPhase::Notification), ms(telemetry::SwapPhase::AfterImage),
+                    ms(telemetry::SwapPhase::Ready), ms(telemetry::SwapPhase::Selection),
+                    ms(telemetry::SwapPhase::Dispatch), ms(telemetry::SwapPhase::Send), row.reasons);
+                logger().info("EASYPLACE_SWAP_RESULT serial={} queued/nativeAttempt/nativeTrue/nativeFalse/localApplied/rejected={}/{}/{}/{}/{}/{} server=NOT_OBSERVED",
+                    row.serial, ms(telemetry::SwapPhase::Queued),
+                    ms(telemetry::SwapPhase::NativeAttempt), ms(telemetry::SwapPhase::NativeTrue),
+                    ms(telemetry::SwapPhase::NativeFalse), ms(telemetry::SwapPhase::LocalApplied),
+                    ms(telemetry::SwapPhase::Rejected));
+            }
         }
     }, [](char const* reason) noexcept {
         placementState().cancelManualPress();
         app::reportNativeCallbackFailure("game tick", reason);
     });
     origin(currentTick);
+}
+
+// The WndProc keeps forwarding middle-click for vanilla targets. Filter its
+// native action here, on the game thread, before it changes the selected slot.
+LL_TYPE_INSTANCE_HOOK(
+    LocalPlayerProjectionPickHook,
+    ll::memory::HookPriority::Normal,
+    LocalPlayer,
+    &LocalPlayer::pickBlock,
+    void,
+    HitResult const& hit, bool withData
+) {
+    app::hook_lifecycle::DetourGuard guard;
+    bool suppress = false;
+    if (guard && gPlacementHooksReady.load(std::memory_order_acquire)) {
+        app::invokeNativeCallback(
+            [&] { suppress = suppressVanillaProjectionPick(*this, hit); },
+            [](char const* reason) noexcept {
+                app::reportNativeCallbackFailure("projection pick arbitration", reason);
+            });
+    }
+    if (!suppress) origin(hit, withData);
 }
 
 // Returns true when manual mode is on and `gm` belongs to the local player, i.e.
@@ -212,6 +307,13 @@ LL_TYPE_INSTANCE_HOOK(
 ) {
     app::hook_lifecycle::DetourGuard guard;
     if (!guard) {
+        origin(pos, face, handSlot);
+        return;
+    }
+    // A GameMode call made by LHolo's own unified dispatch engine is not the
+    // player's right-click. Forward it to vanilla; only player-originated input
+    // is taken over by Manual mode.
+    if (detail::nativeDispatchInProgress()) {
         origin(pos, face, handSlot);
         return;
     }
@@ -270,6 +372,7 @@ LL_TYPE_INSTANCE_HOOK(
 ) {
     app::hook_lifecycle::DetourGuard guard;
     if (!guard) return origin(item, handSlot);
+    if (detail::nativeDispatchInProgress()) return origin(item, handSlot);
     auto resourceLease=resourcepacks::state().enter(resourcepacks::Role::Projection);
     if(!resourceLease)return origin(item,handSlot);
     auto const inputEpoch = placementState().manualInputEpoch();
@@ -319,6 +422,10 @@ LL_TYPE_INSTANCE_HOOK(
         origin();
         return;
     }
+    if (detail::nativeDispatchInProgress()) {
+        origin();
+        return;
+    }
     app::invokeNativeCallback([&] {
         if (isLocalManualBuild(*this)) placementState().releaseManualPress();
     }, [](char const* reason) noexcept {
@@ -345,6 +452,7 @@ LL_TYPE_INSTANCE_HOOK(
 ) {
     app::hook_lifecycle::DetourGuard guard;
     if (!guard) return origin(pos, face, handSlot, isSimTick);
+    if (detail::nativeDispatchInProgress()) return origin(pos, face, handSlot, isSimTick);
     auto resourceLease=resourcepacks::state().enter(resourcepacks::Role::Projection);
     if(!resourceLease)return origin(pos,face,handSlot,isSimTick);
     bool handled{};
@@ -366,32 +474,16 @@ LL_TYPE_INSTANCE_HOOK(
 
 } // namespace
 
-void setEnabled(bool enabled) {
-    if (enabled) {
-        logger().info("Easy-place enabled");
-    } else {
-        logger().info("Easy-place disabled");
-    }
-    placementState().setEnabled(enabled);
-    detail::cancelAllExternalRotationPlacements();
-}
-
 bool isEnabled() {
     return placementState().enabled();
 }
 
-void setRangeEnabled(bool enabled) {
-    if (enabled) {
-        logger().info("Range placement enabled (radius {})", placementState().radius());
-    } else {
-        logger().info("Range placement disabled");
-    }
-    placementState().setRangeEnabled(enabled);
-    detail::cancelAllExternalRotationPlacements();
-}
-
 bool isRangeEnabled() {
     return placementState().rangeEnabled();
+}
+
+bool isEasyMultiMode() {
+    return placementState().easyMultiMode();
 }
 
 void setPlacementRadius(int radius) {
@@ -426,11 +518,6 @@ int getAutoPlacementBreakCooldownSeconds() {
     return placementState().autoPlacementBreakCooldownSeconds();
 }
 
-void setManualMode(bool manual) {
-    placementState().setManualMode(manual);
-    detail::cancelAllExternalRotationPlacements();
-}
-
 bool isManualMode() {
     return placementState().manualMode();
 }
@@ -439,16 +526,85 @@ PlacementModes getPlacementModes() {
     return placementState().modes();
 }
 
+PlacementMode placementMode() {
+    return placementState().placementMode();
+}
+
+PlacementMode desiredPlacementMode() {
+    return placementState().desiredMode();
+}
+
+bool setPlacementMode(PlacementMode mode) {
+    auto const previous = placementState().placementMode();
+    if (!placementState().setPlacementMode(mode)) return false;
+    detail::cancelAllExternalRotationPlacements();
+    if (previous == mode) return false;
+    switch (mode) {
+    case PlacementMode::Easy:
+        logger().info("Easy-place enabled (ordinary single placement)");
+        break;
+    case PlacementMode::EasyMulti:
+        logger().info("High-speed multi-placement Easy Place enabled");
+        break;
+    case PlacementMode::Range:
+        logger().info("Range placement enabled (radius {})", placementState().radius());
+        break;
+    case PlacementMode::Manual:
+        logger().info("Manual placement enabled");
+        break;
+    case PlacementMode::Off:
+        logger().info("Assisted placement disabled");
+        break;
+    }
+    return true;
+}
+
+std::optional<PlacementMode> togglePlacementMode(PlacementMode target) {
+    auto const next = placementState().toggleMode(target);
+    if (!next) return std::nullopt;
+    detail::cancelAllExternalRotationPlacements();
+    switch (*next) {
+    case PlacementMode::Easy:
+        logger().info("Easy-place enabled (ordinary single placement)");
+        break;
+    case PlacementMode::EasyMulti:
+        logger().info("High-speed multi-placement Easy Place enabled");
+        break;
+    case PlacementMode::Range:
+        logger().info("Range placement enabled (radius {})", placementState().radius());
+        break;
+    case PlacementMode::Manual:
+        logger().info("Manual placement enabled");
+        break;
+    case PlacementMode::Off:
+        logger().info("Assisted placement disabled");
+        break;
+    }
+    return next;
+}
+
 bool applyPlacementModes(PlacementModes const& modes) {
     auto const previous = placementState().modes();
     if (!placementState().applyModes(modes)) return false;
     detail::cancelAllExternalRotationPlacements();
-    if (previous.enabled != modes.enabled) {
-        logger().info("Easy-place {}", modes.enabled ? "enabled" : "disabled");
+    auto const current = placementState().modes();
+    if (previous.enabled == current.enabled && previous.range == current.range
+        && previous.manual == current.manual && previous.multi == current.multi) {
+        return true;
     }
-    if (previous.range != modes.range) {
-        if (modes.range) logger().info("Range placement enabled (radius {})", placementState().radius());
+    if (previous.multi != current.multi) {
+        logger().info("High-speed multi-placement Easy Place {}",
+            current.multi ? "enabled" : "disabled");
+    }
+    if (previous.enabled != current.enabled && !current.multi) {
+        logger().info("Easy-place {}", current.enabled ? "enabled" : "disabled");
+    }
+    if (previous.range != current.range) {
+        if (current.range) logger().info("Range placement enabled (radius {})", placementState().radius());
         else logger().info("Range placement disabled");
+    }
+    if (previous.manual != current.manual) {
+        logger().info("Manual placement {}", current.manual ? "enabled" : "disabled");
     }
     return true;
 }
@@ -475,16 +631,48 @@ std::string getAimedProjectedBlockName() {
 
 void resetDimensionSession() {
     detail::cancelAllExternalRotationPlacements();
+    resetProjectionPickSession();
     placementState().resetDimensionSession();
 }
 
 void resetWorldSession() {
     detail::cancelAllExternalRotationPlacements();
+    resetProjectionPickSession();
     placementState().resetWorldSession();
+}
+
+bool restoreDesiredPlacementMode() {
+    auto const previous = placementState().placementMode();
+    if (!placementState().restoreDesiredMode()) return false;
+    detail::cancelAllExternalRotationPlacements();
+    auto const current = placementState().placementMode();
+    switch (current) {
+    case PlacementMode::Easy:
+        if (previous != current) logger().info("Easy-place restored after world transition");
+        break;
+    case PlacementMode::EasyMulti:
+        if (previous != current)
+            logger().info("High-speed multi-placement Easy Place restored after world transition");
+        break;
+    case PlacementMode::Range:
+        if (previous != current) logger().info("Range placement restored after world transition");
+        break;
+    case PlacementMode::Manual:
+        if (previous != current) logger().info("Manual placement restored after world transition");
+        break;
+    case PlacementMode::Off:
+        break;
+    }
+    return previous != current;
+}
+
+bool placementRuntimeReady() {
+    return gPlacementHooksReady.load(std::memory_order_acquire);
 }
 
 bool installHook() {
     gPlacementHooksReady.store(false, std::memory_order_release);
+    resetProjectionPickSession();
     gHookStatus.tick = LocalPlayerEasyPlaceHook::hook() == 0;
     if (!gHookStatus.tick) {
         logger().error("Failed to install easy-place tick hook");
@@ -510,6 +698,9 @@ bool installHook() {
         logger().error("Failed to install required manual-place build hook");
         return false;
     }
+    gHookStatus.pickBlock = LocalPlayerProjectionPickHook::hook() == 0;
+    if (!gHookStatus.pickBlock)
+        logger().warn("Projection PickBlock arbitration hook unavailable; vanilla picking unchanged");
     gPlacementHooksReady.store(true, std::memory_order_release);
     gHookStatus.rotation=detail::installRotationDeliveryHook();
     if (!gHookStatus.rotation) logger().warn("Placement rotation delivery unavailable; retaining current-facing placement");
@@ -532,7 +723,9 @@ bool uninstallHook() {
     remove(gHookStatus.manualStop, [] { return GameModeStopBuildHook::unhook(); });
     remove(gHookStatus.manualUseItem, [] { return GameModeUseItemHook::unhook(); });
     remove(gHookStatus.manualStart, [] { return GameModeStartBuildHook::unhook(); });
+    remove(gHookStatus.pickBlock, [] { return LocalPlayerProjectionPickHook::unhook(); });
     remove(gHookStatus.tick, [] { return LocalPlayerEasyPlaceHook::unhook(); });
+    uninstallProjectionPickSession();
     if (!ok) {
         logger().error("Failed to remove one or more placement hooks; retaining LHolo DLL");
     }

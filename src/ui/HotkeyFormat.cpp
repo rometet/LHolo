@@ -56,29 +56,46 @@ std::string hotkeyName(unsigned int key) {
     case VK_XBUTTON2: return i18n::tr(i18n::TextKey::KeyMouseSide2);
     default: break;
     }
+    // GetKeyNameTextW resolves the name through the active keyboard layout,
+    // which is what makes JIS keys (for example the half-width/full-width or
+    // yen keys) readable instead of showing a scan code. Extended keys need the
+    // E0 prefix bit, matching the layout-aware path used by the system.
     auto const scanCode = MapVirtualKeyW(key, MAPVK_VK_TO_VSC);
-    auto keyNameFlags = scanCode << 16;
-    if (key == VK_LEFT || key == VK_UP || key == VK_RIGHT || key == VK_DOWN
-        || key == VK_PRIOR || key == VK_NEXT || key == VK_END || key == VK_HOME
-        || key == VK_INSERT || key == VK_DELETE || key == VK_DIVIDE || key == VK_NUMLOCK) {
-        keyNameFlags |= 1u << 24;
+    if (scanCode != 0) {
+        auto keyNameFlags = scanCode << 16;
+        if (key == VK_LEFT || key == VK_UP || key == VK_RIGHT || key == VK_DOWN
+            || key == VK_PRIOR || key == VK_NEXT || key == VK_END || key == VK_HOME
+            || key == VK_INSERT || key == VK_DELETE || key == VK_DIVIDE || key == VK_NUMLOCK) {
+            keyNameFlags |= 1u << 24;
+        }
+        wchar_t name[128]{};
+        auto const length = GetKeyNameTextW(
+            static_cast<LONG>(keyNameFlags), name, static_cast<int>(std::size(name)));
+        if (length > 0) return wideToUtf8(std::wstring_view{name, static_cast<std::size_t>(length)});
     }
-    wchar_t name[128]{};
-    auto const length = GetKeyNameTextW(static_cast<LONG>(keyNameFlags), name, static_cast<int>(std::size(name)));
-    if (length > 0) return wideToUtf8(std::wstring_view{name, static_cast<std::size_t>(length)});
-    char fallback[24]{};
-    std::snprintf(fallback, sizeof(fallback), "VK 0x%02X", key);
-    return fallback;
+    // Some OEM/IME keys have no name in the current layout but still expose a
+    // printable character. Use it before giving up so the binding stays
+    // recognizable, while never surfacing a raw VK number in the UI.
+    auto const character = MapVirtualKeyW(key, MAPVK_VK_TO_CHAR) & 0xFFFFu;
+    if (character >= 0x20u) {
+        wchar_t text[2]{static_cast<wchar_t>(character), L'\0'};
+        auto const name = wideToUtf8(text);
+        if (!name.empty()) return name;
+    }
+    return i18n::tr(i18n::TextKey::KeyUnknown);
 }
 
-std::string hotkeyChordName(unsigned int modifiers, unsigned int key) {
-    if (key == 0) return i18n::tr(i18n::TextKey::KeyNotSet);
+std::string modifierChordName(unsigned int modifiers) {
     std::string result;
     if ((modifiers & kHotkeyModifierControl) != 0) result += "Ctrl + ";
     if ((modifiers & kHotkeyModifierAlt) != 0) result += "Alt + ";
     if ((modifiers & kHotkeyModifierShift) != 0) result += "Shift + ";
-    result += hotkeyName(key);
     return result;
+}
+
+std::string hotkeyChordName(unsigned int modifiers, unsigned int key) {
+    if (key == 0) return i18n::tr(i18n::TextKey::KeyNotSet);
+    return modifierChordName(modifiers) + hotkeyName(key);
 }
 
 } // namespace lholo::ui

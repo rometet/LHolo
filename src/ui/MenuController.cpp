@@ -5,6 +5,7 @@
 #include "overlay/BlockIconGpu.h"
 
 #include "place/PlaceHelper.h"
+#include "place/EasyPlaceTelemetry.h"
 #include "projection/Projection.h"
 #include "projection/core/ComparisonStyle.h"
 #include "structure/StructurePaths.h"
@@ -12,6 +13,8 @@
 #include "structure/MaterialTracker.h"
 #include "structure/ClientOnlyGrab.h"
 #include "structure/StructureSession.h"
+#include "structure/ProjectionEditRuntime.h"
+#include "structure/ProjectionEditSave.h"
 #include "sync/client/SyncClient.h"
 #include "sync/client/ClientPacketAdapter.h"
 #include "structure/StructureUiState.h"
@@ -23,6 +26,7 @@
 #include "ui/HotkeyFormat.h"
 #include "ui/LHoloMenu.h"
 #include "ui/MenuRoutePresentation.h"
+#include "ui/ProjectionEditModelBinding.h"
 #include "overlay/CompanionBridge.h"
 
 #include <algorithm>
@@ -55,6 +59,9 @@ auto gVerifierView = std::make_shared<VerifierViewState>();
 auto gMaterialsView = std::make_shared<MaterialsViewState>();
 auto gSharedEditView = std::make_shared<SharedEditViewState>();
 auto gSharedMutationGuard = std::make_shared<SharedMutationGuard>();
+// Projection-edit draft. Owned here, not by the per-frame MenuModel, so the
+// XYZ/block id the user is typing survives the model rebuild on every frame.
+auto gProjectionEditDraft = std::make_shared<ProjectionEditDraft>();
 
 struct HotkeyDefinition { HotkeyId id; i18n::TextKey label; };
 constexpr std::array<HotkeyDefinition, input::kHotkeyCount> kHotkeyDefinitions{{
@@ -69,11 +76,14 @@ constexpr std::array<HotkeyDefinition, input::kHotkeyCount> kHotkeyDefinitions{{
     {HotkeyId::LayerDecrease, i18n::TextKey::HotkeyLayerDecrease},
     {HotkeyId::LoadProjection, i18n::TextKey::HotkeyLoadProjection},
     {HotkeyId::CloseProjection, i18n::TextKey::HotkeyCloseProjection},
-    {HotkeyId::ToggleManualPlacement, i18n::TextKey::CheckboxManualPlace},
+    {HotkeyId::ToggleManualPlacement, i18n::TextKey::HotkeyToggleManualPlace},
     {HotkeyId::OpenPlaced, i18n::TextKey::HotkeyOpenPlaced},
     {HotkeyId::OpenFiles, i18n::TextKey::HotkeyOpenFiles},
     {HotkeyId::OpenVerification, i18n::TextKey::HotkeyOpenVerification},
-    {HotkeyId::OpenMaterials, i18n::TextKey::HotkeyOpenMaterials}
+    {HotkeyId::OpenMaterials, i18n::TextKey::HotkeyOpenMaterials},
+    {HotkeyId::ToggleEasyPlace, i18n::TextKey::HotkeyToggleEasyPlace},
+    {HotkeyId::ToggleRangePlace, i18n::TextKey::HotkeyToggleRangePlace},
+    {HotkeyId::ToggleEasyPlaceMulti, i18n::TextKey::HotkeyToggleEasyPlaceMulti}
 }};
 
 } // namespace
@@ -153,6 +163,30 @@ MenuModel buildStructureMenuModel(float effectiveUiScale) {
         }
     }
     if(sessionSnapshot.loaded) { model.sizeX=sessionSnapshot.loaded->sizeX;model.sizeY=sessionSnapshot.loaded->sizeY;model.sizeZ=sessionSnapshot.loaded->sizeZ; }
+    // Projection editing state. The overlay is bound to the loaded generation,
+    // so a stale model is reported as unavailable rather than as an empty edit.
+    model.editCount=structure::edit::editCount();
+    model.editCanUndo=structure::edit::canUndo();
+    model.editCanRedo=structure::edit::canRedo();
+    model.editUndoLabel=structure::edit::nextUndoLabel().value_or(std::string{});
+    model.editRedoLabel=structure::edit::nextRedoLabel().value_or(std::string{});
+    // The typed XYZ/block id lives in the controller-owned draft. Bind it to the
+    // published generation/path/world so an intentional source or world change
+    // resets it, while a plain frame rebuild (or this draft's own Apply) keeps
+    // what the user typed.
+    if (sessionSnapshot.loaded) {
+        auto const view = structure::capture::getClientViewSnapshot();
+        gProjectionEditDraft->synchronize(
+            sessionSnapshot.loaded->generation,
+            structure::detail::pathToUtf8(sessionSnapshot.loaded->sourcePath),
+            view ? view->worldEpoch : 0);
+    } else {
+        gProjectionEditDraft->clear();
+    }
+    publishToModel(*gProjectionEditDraft, model);
+    // Saving writes the *applied* projection, so it is offered only when a
+    // structure is loaded and the overlay holds no unapplied edit.
+    model.editCanSave = static_cast<bool>(sessionSnapshot.loaded) && model.editCount == 0;
     model.hasLoadedStructure = static_cast<bool>(sessionSnapshot.loaded);
     model.hasSavedProjection = sessionSnapshot.saved.available;
     model.savedAnchorX = sessionSnapshot.saved.anchorX;
@@ -167,9 +201,11 @@ MenuModel buildStructureMenuModel(float effectiveUiScale) {
     model.correctionSeeThrough = projection::getCorrectionSeeThrough();
     model.missingSeeThrough = projection::getMissingSeeThrough();
     auto const placementModes = place::getPlacementModes();
-    model.easyPlaceEnabled = placementModes.enabled;
+    model.easyPlaceEnabled = placementModes.enabled && !placementModes.multi;
+    model.easyPlaceMultiEnabled = placementModes.multi;
     model.manualPlace = placementModes.manual;
     model.rangeEnabled = placementModes.range;
+    model.placementRuntimeReady = place::placementRuntimeReady();
     model.placementModesRevision = placementModes.revision;
     model.experimentalConsent = structure::experimentalConsentGiven();
     model.clientOnlyGrabEnabled=structure::detail::clientOnlyGrabEnabled();
@@ -180,6 +216,31 @@ MenuModel buildStructureMenuModel(float effectiveUiScale) {
     model.placementRadius = place::getPlacementRadius();
     model.easyPlaceColumnDepth = place::getEasyPlaceColumnDepth();
     model.easyPlaceMaxPerTick = place::getEasyPlaceMaxPerTick();
+    // Non-destructive telemetry read. peek() never resets the counters, so
+    // opening the page cannot hide the next periodic log line.
+    {
+        auto const stats = place::telemetry::counters().peek();
+        using E = place::telemetry::Event;
+        using S = place::telemetry::Stage;
+        model.easyPlaceStatsAvailable = true;
+        model.easyPlaceTicks = stats.count(E::Tick);
+        model.easyPlaceSent = stats.count(E::PacketSent);
+        model.easyPlaceNativeTrue = stats.count(E::NativeReturnedTrue);
+        model.easyPlaceNativeFalse = stats.count(E::NativeReturnedFalse);
+        model.easyPlaceRejected = stats.count(E::DispatchRejected);
+        model.easyPlaceNoMaterial = stats.count(E::NoMaterial);
+        model.easyPlaceNoTarget = stats.count(E::NoTarget);
+        model.easyPlacePlanRejected = stats.count(E::PlanRejected);
+        model.easyPlaceSuppressed = stats.count(E::Suppressed);
+        model.easyPlaceStairDrift = stats.count(E::StairRotationDrift);
+        model.easyPlaceSwapBlocked = stats.count(E::InventorySwapBlocked);
+        model.easyPlaceTickAvgUs = stats.averageUs(S::Tick);
+        model.easyPlaceTickMaxUs = stats.maximumUs(S::Tick);
+        model.easyPlaceRayAvgUs = stats.averageUs(S::Ray);
+        model.easyPlaceRayMaxUs = stats.maximumUs(S::Ray);
+        model.easyPlacePlanAvgUs = stats.averageUs(S::Plan);
+        model.easyPlacePlanMaxUs = stats.maximumUs(S::Plan);
+    }
     model.autoPlacementBreakCooldownSeconds = place::getAutoPlacementBreakCooldownSeconds();
     model.offsetX = sessionSnapshot.transform.offsetX;
     model.offsetY = sessionSnapshot.transform.offsetY;
@@ -208,19 +269,59 @@ MenuModel buildStructureMenuModel(float effectiveUiScale) {
     model.hudShowWrongType = hud.showWrongType;
     model.hudShowExtraBlocks = hud.showExtraBlocks;
     model.hudShowProjectedBlockName = hud.showProjectedBlockName;
-    model.altWheelOffsetEnabled = uiState().altWheelOffsetEnabled();
+    model.projectionOffsetWheelEnabled = uiState().projectionOffsetWheelEnabled();
+    model.projectionOffsetModifiers = static_cast<int>(uiState().projectionOffsetModifiers());
     model.directMenuRoutesReady=uiState().nativeTextInputHooksReady();
     std::size_t rowIndex = 0;
-    for (auto const& definition : kHotkeyDefinitions) {
+    // Presentation order only: the four placement toggles sit together even
+    // though the Easy/Range slots are appended to HotkeyId for ABI stability.
+    static constexpr std::array<std::size_t, input::kHotkeyCount> kHotkeyDisplayOrder{
+        input::hotkeyIndex(input::HotkeyId::Gui),
+        input::hotkeyIndex(input::HotkeyId::MoveLeft),
+        input::hotkeyIndex(input::HotkeyId::MoveRight),
+        input::hotkeyIndex(input::HotkeyId::MoveForward),
+        input::hotkeyIndex(input::HotkeyId::MoveBackward),
+        input::hotkeyIndex(input::HotkeyId::MoveUp),
+        input::hotkeyIndex(input::HotkeyId::MoveDown),
+        input::hotkeyIndex(input::HotkeyId::LayerIncrease),
+        input::hotkeyIndex(input::HotkeyId::LayerDecrease),
+        input::hotkeyIndex(input::HotkeyId::LoadProjection),
+        input::hotkeyIndex(input::HotkeyId::CloseProjection),
+        input::hotkeyIndex(input::HotkeyId::ToggleManualPlacement),
+        input::hotkeyIndex(input::HotkeyId::ToggleEasyPlace),
+        input::hotkeyIndex(input::HotkeyId::ToggleEasyPlaceMulti),
+        input::hotkeyIndex(input::HotkeyId::ToggleRangePlace),
+        input::hotkeyIndex(input::HotkeyId::OpenPlaced),
+        input::hotkeyIndex(input::HotkeyId::OpenFiles),
+        input::hotkeyIndex(input::HotkeyId::OpenVerification),
+        input::hotkeyIndex(input::HotkeyId::OpenMaterials)
+    };
+    static_assert(kHotkeyDisplayOrder.size() == input::kHotkeyCount,
+        "every hotkey slot needs exactly one display row");
+    static_assert([] {
+        std::array<bool, input::kHotkeyCount> seen{};
+        for (auto const index : kHotkeyDisplayOrder) {
+            if (index >= input::kHotkeyCount || seen[index]) return false;
+            seen[index] = true;
+        }
+        return true;
+    }(), "hotkey display order must list every slot once");
+    for (auto const definitionIndex : kHotkeyDisplayOrder) {
+        auto const& definition = kHotkeyDefinitions[definitionIndex];
         auto const binding = uiState().hotkey(static_cast<std::size_t>(definition.id));
         auto& row = model.hotkeys[rowIndex++];
         row.id = definition.id;
         row.label = i18n::tr(definition.label);
         row.display = hotkeyChordName(binding.modifiers, binding.key);
         row.capturing = binding.capturing;
-        if(auto const conflict=uiState().firstHotkeyConflict(static_cast<std::size_t>(definition.id));conflict
-            && (input::isDirectMenuHotkey(static_cast<std::size_t>(definition.id)) || input::isDirectMenuHotkey(*conflict)))
+        if(auto const conflict=uiState().firstHotkeyConflict(static_cast<std::size_t>(definition.id))) {
+            // Report every collision, not only the direct-route ones: two
+            // ordinary bindings on the same chord make the later handler
+            // unreachable, and the page must not pretend both work.
             row.conflict=i18n::tr(kHotkeyDefinitions[*conflict].label);
+            row.conflictDirect=input::isDirectMenuHotkey(static_cast<std::size_t>(definition.id))
+                || input::isDirectMenuHotkey(*conflict);
+        }
         row.reserved=input::isDirectMenuHotkey(static_cast<std::size_t>(definition.id)) && binding.key==VK_F11;
     }
     auto const materials=uiState().materialListView();
@@ -274,10 +375,17 @@ void applyStructureMenuModel(MenuModel const& model, float effectiveUiScale) {
         structure::detail::setClientOnlyGrabModifiers(model.clientOnlyGrabModifiers);
         changed=true;
     }
-    // Assisted-placement modes are session-only safety controls. Applying a
-    // mode must not dirty or rewrite the persistent settings file.
-    (void)place::applyPlacementModes({model.easyPlaceEnabled, model.manualPlace,
-        model.rangeEnabled, model.placementModesRevision});
+    // Assisted-placement routes are mutually exclusive and the selected one is
+    // a persisted preference, so an effective mode change must be saved. The
+    // revision check still rejects a stale frame that could resurrect a mode
+    // the hotkey path has already changed.
+    auto const modeBefore = place::desiredPlacementMode();
+    if (place::applyPlacementModes({model.easyPlaceEnabled, model.manualPlace,
+            model.rangeEnabled, model.easyPlaceMultiEnabled,
+            model.placementModesRevision})
+        && place::desiredPlacementMode() != modeBefore) {
+        changed = true;
+    }
     changed = place::setManualPlacementAllowedItems(model.manualPlacementAllowedItems) || changed;
     auto const maxPerTick = std::clamp(model.easyPlaceMaxPerTick, 1, 4);
     if (place::getEasyPlaceMaxPerTick() != maxPerTick) {
@@ -353,9 +461,13 @@ void applyStructureMenuModel(MenuModel const& model, float effectiveUiScale) {
     hud.showExtraBlocks = model.hudShowExtraBlocks;
     hud.showProjectedBlockName = model.hudShowProjectedBlockName;
     changed = uiState().applyHud(hud) || changed;
-    // The fixed Alt+wheel gesture is an input preference of the hotkeys page;
-    // flipping it is a setting change like any other and must be persisted.
-    changed = uiState().setAltWheelOffsetEnabled(model.altWheelOffsetEnabled) || changed;
+    // The projection-offset wheel gesture is an input preference: the switch is
+    // edited on the Projection page and its required modifier chord on the
+    // Hotkeys page. Both are persisted like any other binding.
+    changed = uiState().setProjectionOffsetWheelEnabled(
+        model.projectionOffsetWheelEnabled) || changed;
+    changed = uiState().setProjectionOffsetModifiers(
+        static_cast<unsigned int>(std::clamp(model.projectionOffsetModifiers, 1, 7))) || changed;
     if (structure::materialHudEnabled() != model.materialHudEnabled) {
         structure::setMaterialHudEnabled(model.materialHudEnabled);
         changed = true;
@@ -473,6 +585,69 @@ MenuActions buildStructureMenuActions(bool& refreshModel, std::uint64_t captureR
         structure::schematic::moveToSourceOrigin(id);refreshModel=true;
     };
     actions.editPlacement = [&refreshModel](auto const& p,auto revision) { structure::schematic::edit(p,revision); refreshModel=true; };
+    // Projection editing (LH-03/04/05). Each action mutates only the pending
+    // overlay; nothing reaches the projection until editCommit republishes the
+    // structure as a new generation.
+    actions.editSetCell = [&refreshModel](structure::Cell cell,std::string const& block) {
+        structure::edit::setCell(cell,block);refreshModel=true;
+    };
+    actions.editEraseCell = [&refreshModel](structure::Cell cell) {
+        structure::edit::eraseCell(cell);refreshModel=true;
+    };
+    actions.editFillBox = [&refreshModel](structure::Cell minimum,structure::Cell maximum,std::string const& block) {
+        structure::edit::fillBox(minimum,maximum,block);refreshModel=true;
+    };
+    actions.editReplaceAll = [&refreshModel](std::string const& from,std::string const& to) {
+        structure::edit::replaceAll(from,to);refreshModel=true;
+    };
+    actions.editApplySelection = [&refreshModel](std::vector<structure::Cell> const& cells,std::string const& block) {
+        structure::edit::applySelection(cells,block);refreshModel=true;
+    };
+    actions.editUndo = [&refreshModel] { structure::edit::undo();refreshModel=true; };
+    actions.editRedo = [&refreshModel] { structure::edit::redo();refreshModel=true; };
+    actions.editCommit = [&refreshModel] {
+        if(structure::edit::commit()) {
+            // The published structure changed generation, so the projection must
+            // rebuild from the new cell set rather than reuse cached meshes.
+            structure::detail::invalidateMaterialList();
+            // This draft's own Apply keeps the typed values: the user is still
+            // editing the same blueprint, only its generation moved.
+            gProjectionEditDraft->adoptGeneration(structure::edit::generation());
+        }
+        refreshModel=true;
+    };
+    actions.editDiscard = [&refreshModel] {
+        structure::edit::bindToLoaded();refreshModel=true;
+    };
+    // LH-05 save. The dialog runs first so a cancelled dialog changes nothing;
+    // the result is reported through the session status so it follows the
+    // selected language and survives the next frame.
+    actions.editSave = [&refreshModel] {
+        auto const output = saveMcstructureFile();
+        if (!output) return;
+        std::string error;
+        auto const result = structure::edit::saveLoadedStructure(*output, error);
+        auto& session = structure::detail::StructureSession::getInstance();
+        auto const fileName = structure::detail::pathToUtf8(output->filename());
+        switch (result) {
+        case structure::edit::SaveResult::Saved:
+            session.setStatus(i18n::Message{i18n::TextKey::EditSaved, {fileName}});
+            break;
+        case structure::edit::SaveResult::NoStructure:
+            session.setStatus(i18n::Message{i18n::TextKey::EditSaveNoStructure});
+            break;
+        case structure::edit::SaveResult::PendingEdits:
+            session.setStatus(i18n::Message{i18n::TextKey::EditSavePending});
+            break;
+        case structure::edit::SaveResult::UnsupportedSource:
+            session.setStatus(i18n::Message{i18n::TextKey::EditSaveUnsupported});
+            break;
+        case structure::edit::SaveResult::WriteFailed:
+            session.setStatus(i18n::Message{i18n::TextKey::EditSaveFailed, {error}});
+            break;
+        }
+        refreshModel = true;
+    };
     actions.verifySchematic = [] { structure::schematic::verify(); };
     actions.cancelVerification = [] { structure::schematic::cancelVerification(); };
     actions.resetVerification = [] { structure::schematic::resetVerification(); };
@@ -524,7 +699,8 @@ MenuActions buildStructureMenuActions(bool& refreshModel, std::uint64_t captureR
         auto const count=MultiByteToWideChar(CP_UTF8,0,title.data(),static_cast<int>(title.size()),nullptr,0);
         std::wstring wide(static_cast<std::size_t>(count),L'\0');
         MultiByteToWideChar(CP_UTF8,0,title.data(),static_cast<int>(title.size()),wide.data(),count);
-        (void)io::materialExportJob().start(std::move(request),[wide=std::move(wide)](auto const& cancellation) {return saveMaterialFile(wide,cancellation);});
+        auto const format=request.format;
+        (void)io::materialExportJob().start(std::move(request),[wide=std::move(wide),format](auto const& cancellation) {return saveMaterialFile(wide,cancellation,format);});
     };
     actions.beginHotkeyCapture = [](HotkeyId id) {
         uiState().beginHotkeyCapture(static_cast<std::size_t>(id));
@@ -538,8 +714,8 @@ MenuActions buildStructureMenuActions(bool& refreshModel, std::uint64_t captureR
         structure::saveSettings();
     };
     actions.resetHotkeys = [] {
-        // Also restores the fixed Alt+wheel gesture to its default (enabled),
-        // which no other control on the page can bring back on its own.
+        // Also restores both gesture defaults (Alt+wheel enabled with Alt held,
+        // Alt+right-click grab), matching StructureUiState::resetHotkeys.
         uiState().resetHotkeys();
         structure::resetHotkeyState();
         structure::saveSettings();
@@ -645,6 +821,11 @@ void renderStructureMenu() {
     auto const actions = buildStructureMenuActions(refreshModel, model.captureRevision);
     auto const previousPage=model.page;
     renderMenu(model, actions, metrics);
+    // Copy the typed projection-edit values back into the controller-owned
+    // draft. The model is rebuilt from scratch next frame, so without this the
+    // XYZ/block id would reset between keystrokes. Only the values are copied:
+    // the draft's blueprint identity stays what buildStructureMenuModel bound.
+    captureFromModel(model, *gProjectionEditDraft);
     if(model.page==MenuPage::Materials && previousPage!=MenuPage::Materials)structure::requestMaterialList();
     uiState().setUiInteractionBlocked(ImGui::GetIO().WantTextInput || ImGui::IsAnyItemActive());
     gActivePage = model.page;

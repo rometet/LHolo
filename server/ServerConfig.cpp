@@ -73,6 +73,16 @@ json defaultConfigJson() {
     logging["audit"] = defaults.loggingAudit;
     logging["debug"] = defaults.loggingDebug;
 
+    // World editing (LH-06). Written explicitly so an administrator can see the
+    // feature exists and is off, instead of having to discover a hidden key.
+    json worldEdit = json::object();
+    worldEdit["enabled"] = defaults.worldEditEnabled;
+    worldEdit["require_operator"] = defaults.worldEditRequireOperator;
+    worldEdit["max_cells"] = defaults.worldEditMaxCells;
+    worldEdit["max_extent"] = defaults.worldEditMaxExtent;
+    worldEdit["min"] = json::array({defaults.worldEditMin[0], defaults.worldEditMin[1], defaults.worldEditMin[2]});
+    worldEdit["max"] = json::array({defaults.worldEditMax[0], defaults.worldEditMax[1], defaults.worldEditMax[2]});
+
     json root = json::object();
     root["schema_version"] = defaults.schemaVersion;
     root["enabled"] = defaults.enabled;
@@ -81,6 +91,7 @@ json defaultConfigJson() {
     root["transfer"] = std::move(transfer);
     root["edit_lock_seconds"] = defaults.editLockSeconds;
     root["logging"] = std::move(logging);
+    root["world_edit"] = std::move(worldEdit);
     return root;
 }
 
@@ -142,6 +153,35 @@ ServerConfig ServerConfig::loadOrCreate(std::filesystem::path const& configDir, 
                         config.transfer.window = u32("window", config.transfer.window);
                         config.transfer.partialTtlHours = u32("partial_ttl_hours", config.transfer.partialTtlHours);
                     }
+                    // World editing (LH-06). Every value is validated here so a
+                    // malformed config cannot widen the limits: an unreadable
+                    // field keeps the conservative default.
+                    if (auto worldEdit = root.find("world_edit");
+                        worldEdit != root.end() && worldEdit->is_object()) {
+                        auto const& value = *worldEdit;
+                        if (value.contains("enabled") && value["enabled"].is_boolean()) {
+                            config.worldEditEnabled = value["enabled"].get<bool>();
+                        }
+                        if (value.contains("require_operator") && value["require_operator"].is_boolean()) {
+                            config.worldEditRequireOperator = value["require_operator"].get<bool>();
+                        }
+                        if (value.contains("max_cells") && value["max_cells"].is_number_unsigned()) {
+                            config.worldEditMaxCells = value["max_cells"].get<std::uint64_t>();
+                        }
+                        if (value.contains("max_extent") && value["max_extent"].is_number_integer()) {
+                            config.worldEditMaxExtent = value["max_extent"].get<std::int32_t>();
+                        }
+                        auto const readTriple = [&](char const* key, std::array<std::int32_t, 3>& out) {
+                            auto const it = value.find(key);
+                            if (it == value.end() || !it->is_array() || it->size() != 3) return;
+                            for (std::size_t i = 0; i < 3; ++i) {
+                                if (!(*it)[i].is_number_integer()) return;
+                            }
+                            for (std::size_t i = 0; i < 3; ++i) out[i] = (*it)[i].get<std::int32_t>();
+                        };
+                        readTriple("min", config.worldEditMin);
+                        readTriple("max", config.worldEditMax);
+                    }
                 }
             } catch (std::exception const& exception) {
                 error = std::string{"config.json parse error: "} + exception.what();
@@ -160,6 +200,12 @@ ServerConfig ServerConfig::loadOrCreate(std::filesystem::path const& configDir, 
     );
     config.transfer.window = static_cast<std::uint32_t>(clampU64(config.transfer.window, 1, 64));
     config.editLockSeconds = static_cast<std::uint32_t>(clampU64(config.editLockSeconds, 10, 3600));
+    // World-edit limits are clamped to the same ceilings the policy enforces, so
+    // a hand-edited config cannot request an unbounded operation.
+    config.worldEditMaxCells = clampU64(config.worldEditMaxCells, 1, 4ull * 1024ull * 1024ull);
+    config.worldEditMaxExtent = static_cast<std::int32_t>(
+        clampU64(static_cast<std::uint64_t>(config.worldEditMaxExtent < 1 ? 1 : config.worldEditMaxExtent), 1, 4096)
+    );
 
     if (writeDefaults) {
         std::string writeError;

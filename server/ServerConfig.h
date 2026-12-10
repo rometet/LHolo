@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <string>
@@ -45,6 +46,19 @@ struct ServerConfig {
     std::uint32_t editLockSeconds{120};
     bool loggingAudit{true};
     bool loggingDebug{false};
+
+    // World editing (LH-06). Disabled by default: rewriting real blocks is an
+    // opt-in administrator decision, never something a fresh install does.
+    // `worldEditRequireOperator` defaults to true so enabling the feature alone
+    // does not hand block-rewrite power to every member.
+    bool          worldEditEnabled{false};
+    bool          worldEditRequireOperator{true};
+    std::uint64_t worldEditMaxCells{262144};
+    std::int32_t  worldEditMaxExtent{512};
+    // Optional editable fence, inclusive min / exclusive max. All zeros means
+    // "no additional bound"; the cell budget still applies.
+    std::array<std::int32_t, 3> worldEditMin{};
+    std::array<std::int32_t, 3> worldEditMax{};
 
     // Loads config.json from `configDir`, creating it with defaults when absent.
     // Invalid values are clamped to the protocol ceiling rather than trusted.

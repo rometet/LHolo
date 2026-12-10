@@ -254,10 +254,34 @@ void SyncService::handleHello(NetworkIdentifier const& source, std::span<std::ui
         "LHoloSyncServer: HELLO (client " + hello.clientVersion + ", protocol "
         + std::to_string(hello.protocolMajor) + "." + std::to_string(hello.protocolMinor) + ")"
     );
-    if (hello.protocolMajor != kProtocolMajor) {
+
+    // Negotiate through the tested compatibility layer instead of comparing the
+    // major version inline. This is what makes an old client, a current client
+    // and a future client all take the same documented path, and it is the only
+    // place the feature intersection and the limit clamping are decided.
+    LocalCapabilities local;
+    local.maxFileBytes = mMaxFileBytes;
+    local.maxActiveTransfers = static_cast<std::uint32_t>(mConfig.limits.maxTransfersPerUser);
+    local.chunkBytes = mConfig.transfer.chunkBytes;
+    local.window = mConfig.transfer.window;
+
+    PeerCapabilities peer;
+    peer.protocolMajor = hello.protocolMajor;
+    peer.protocolMinor = hello.protocolMinor;
+    peer.features = hello.features;
+
+    auto const negotiated = negotiate(local, peer);
+    if (negotiated.verdict == HandshakeVerdict::MajorMismatch) {
         sendError(source, 0, ErrorCode::UnsupportedVersion, "protocol major mismatch");
         return;
     }
+    if (negotiated.verdict == HandshakeVerdict::MissingRequiredFeature) {
+        // A peer that cannot exchange files and placements is not a usable sync
+        // peer. Refusing here is better than accepting and failing mid-transfer.
+        sendError(source, 0, ErrorCode::UnsupportedVersion, "required sync feature missing");
+        return;
+    }
+
     auto const identity = PlayerIdentityResolver::instance().resolve(source);
     ServerSessionInfo& session = mSessions[source];
     session.sessionId = Uuid::random();
@@ -269,6 +293,9 @@ void SyncService::handleHello(NetworkIdentifier const& source, std::span<std::ui
         : (mForceGuestMembers ? ("guest:" + session.sessionId.toString()) : std::string{});
     session.role = roleFor(session);
     session.ready = true;
+    // Remember what was negotiated so later handlers use the agreed limits
+    // rather than the raw config.
+    session.negotiated = negotiated;
     sendHelloAck(source, session);
 }
 
@@ -347,10 +374,12 @@ void SyncService::sendHelloAck(NetworkIdentifier const& source, ServerSessionInf
     ack.serverId = mServerId;
     ack.worldId = mWorldId;
     ack.sessionId = session.sessionId;
-    ack.features = {"files", "placements", "edit_lock"};
+    // Advertise exactly what was negotiated, not a hard-coded list: a peer that
+    // did not offer `resume` must not be told the server supports it.
+    ack.features = session.negotiated.features;
     ack.role = session.role;
-    ack.maxFileBytes = mMaxFileBytes;
-    ack.maxActiveTransfers = static_cast<std::uint32_t>(mConfig.limits.maxTransfersPerUser);
+    ack.maxFileBytes = session.negotiated.maxFileBytes;
+    ack.maxActiveTransfers = session.negotiated.maxActiveTransfers;
     ack.catalogSequence = mRepository ? mRepository->currentSequence() : 0;
     sendFrame(source, Opcode::HelloAck, 0, control::encode(ack));
 }
@@ -1063,6 +1092,11 @@ Uuid SyncService::worldId() const {
 std::size_t SyncService::sessionCount() const {
     std::lock_guard lock{mMutex};
     return mSessions.size();
+}
+
+ServerConfig SyncService::config() const {
+    std::lock_guard lock{mMutex};
+    return mConfig;
 }
 
 std::string SyncService::adminStatusText() {

@@ -79,6 +79,37 @@ void compare(ProjectionDrawCache const& cache, ReferenceDrawLists const& expecte
     }
 }
 
+void testBulkMeshRetirementDuringProgressiveUpload() {
+    ProjectionDrawCache cache;
+    std::vector<ProjectionDrawRecord> records{
+        {0, {0,0,0}, projectionDrawBit(ProjectionDrawSlot::Opaque)},
+        {1, {16,0,0}, projectionDrawBit(ProjectionDrawSlot::Opaque)},
+        {2, {32,0,0}, projectionDrawBit(ProjectionDrawSlot::Blend)}};
+    std::vector<unsigned char> visible(3,1);
+    auto prepare = [&](std::uint64_t revision) {
+        cache.prepare(1,revision,1,records.size(),{},
+            [&](std::size_t i) { return records[i]; },
+            [&](std::size_t i) { return visible[i]; });
+    };
+    prepare(1);
+    DRAW_CHECK(cache.lists[0].size()==2);
+    DRAW_CHECK(cache.ghostTerrainOrder([](std::size_t i){return float(i);}).size()==3);
+    for(auto& record : records) record.slots=0;
+    cache.invalidateAllMeshes();
+    DRAW_CHECK(cache.lists[0].empty() && cache.transparentTerrain.empty());
+    // Only one section reuploads, at the same activation/section count.
+    records[1].slots=projectionDrawBit(ProjectionDrawSlot::Alpha);
+    cache.noteMeshUpload(1);
+    prepare(3);
+    compare(cache,reference(records,visible,{}));
+    DRAW_CHECK(cache.residentCount()==1);
+    DRAW_CHECK(cache.ghostTerrainOrder([](std::size_t i){return float(i);}).size()==1);
+    cache.invalidateAllMeshes();
+    records[1].slots=0;
+    prepare(4);
+    compare(cache,reference(records,visible,{}));
+    DRAW_CHECK(cache.residentCount()==0);
+}
 void testInvalidationAndLifetime() {
     auto records = makeRecords(1024);
     std::vector<unsigned char> visible(records.size(), 1);
@@ -423,6 +454,7 @@ void testProgressivePublishing() {
 } // namespace
 
 int runProjectionDrawCacheTests() {
+    testBulkMeshRetirementDuringProgressiveUpload();
     testInvalidationAndLifetime();
     testGhostTerrainOrder();
     testMaterialPassRouting();

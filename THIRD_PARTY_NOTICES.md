@@ -1,5 +1,23 @@
 # Third-party notices
 
+## Current 26.60 source candidate (2026-12-10)
+
+The client build declarations now select LeviLamina **26.60.8** with client
+bedrockdata **v26.60.5-client.16**. The public LeviLamina tag `v26.60.8`
+resolves to `db7ea1f1a964baa9c9612845ea60575d76a012ec` (verified by Git remote tag lookup).
+Source: https://github.com/LiteLDev/LeviLamina/tree/db7ea1f1a964baa9c9612845ea60575d76a012ec
+
+LevelDB 1.23 and Snappy 1.2.2 are declared SDK dependencies; their upstream
+BSD license texts are retained in `licenses/LevelDB/LICENSE` and
+`licenses/Snappy/COPYING`. Sources: https://github.com/google/leveldb/tree/1.23
+and https://github.com/google/snappy/tree/1.2.2.
+
+The tag lookup is not by itself proof of correspondence between the local SDK
+package binaries and upstream source. Verify the exact SDK build provenance,
+linked dependency source/notice inventory and any required source archives before
+publishing a binary. Preserve historical release metadata below for its original
+versions; it does not identify the current candidate's binary.
+
 ## Chunker
 
 LHolo 的 Java Edition → Bedrock Edition 方块名称及状态映射表由
@@ -46,3 +64,9 @@ pinned to 16f0f565951dbbf1161e61c798209d2a35889684; its snapshot has no root
 license file, so this notice does not assert an additional license for it.
 The LGPL/GPL SDK license texts and SymbolProvider's source-header notice are
 included. This mod's GPL license and the Chunker MIT notice above are preserved.
+
+## Ported source
+
+| Date | Source (repo@commit) | Copyright | License | Files | Changes |
+|---|---|---|---|---|---|
+| 2026-11-24 | LiteLDev/LeviSchematic@e6f803ba11f520bbfe678c13fb79523fc340225b | Copyright (c) LiteLDev and LeviSchematic contributors; LGPL-3.0 (see licenses/LeviSchematic/LICENSE) | LGPL-3.0 | src/structure/MaterialBucketConverter.h, src/io/MaterialJeExport.h, tests/materials_je/MaterialJePortTests.cpp, src/structure/MaterialTracker.cpp (quantity rule) | Ported substituteItem and buildRule from interaction/survival/inventory/MaterialRules.h and csvCell/exportReport column sets from survival/SurvivalAlgorithms.h and service/MaterialService.cpp. Adapted from engine-coupled (Block*/ItemRegistry) to an engine-free state-map API; export renders to string instead of writing files. |

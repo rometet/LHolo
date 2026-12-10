@@ -12,6 +12,12 @@ option("waterlogged_geometry_probe")
     set_description("Observe bounded native body/liquid streams; no draw changes")
 option_end()
 
+option("native_placement_qa")
+    set_default(false)
+    set_showmenu(true)
+    set_description("QA only: opt-in native-only placement routes; never a release default")
+option_end()
+
 option("target_type")
     set_default("client")
     set_showmenu(true)
@@ -26,7 +32,11 @@ if offlineRepo and #offlineRepo > 0 then
 end
 add_repositories("levimc-repo " .. (get_config("levimc_repo") or "https://github.com/LiteLDev/xmake-repo.git"))
 
-add_requires("levilamina 26.60.0", {configs = {target_type = get_config("target_type") or "client"}})
+add_requires("levilamina 26.60.8", {configs = {target_type = get_config("target_type") or "client"}})
+if (get_config("target_type") or "client") == "client" then
+    add_requires("bedrockdata v26.60.5-client.16")
+    add_requireconfs("**.bedrockdata", {version = "v26.60.5-client.16", override = true})
+end
 add_requires("levibuildscript 0.6.1")
 add_requires("imgui v1.91.9", {configs = {shared = false, win32 = true, dx11 = true, no_demo_windows = true}})
 add_requires("minhook v1.3.4", {configs = {shared = false}})
@@ -141,12 +151,16 @@ target("LHolo")
     if has_config("waterlogged_geometry_probe") then
         add_defines("LHOLO_WATERLOGGED_GEOMETRY_PROBE")
     end
+    if has_config("native_placement_qa") then
+        add_defines("LHOLO_NATIVE_PLACEMENT_QA")
+    end
     -- Keep release optimization and emit matching CodeView/RSDS + PDB.
     set_symbols("debug")
     add_shflags("/OPT:REF", "/OPT:ICF", {force = true})
     add_rules("lholo.i18n.resources")
     add_rules("@levibuildscript/linkrule")
-    add_rules("@levibuildscript/modpacker", {modVersion = "26.60.0-sync-v1-rc.5"})
+    add_shflags("/PDBALTPATH:LHolo.pdb", {force = true})
+    add_rules("@levibuildscript/modpacker", {modVersion = "26.60.0-sync-v1-rc.6"})
     add_shflags("/DELAYLOAD:bedrock_runtime.dll", {force = true})
     add_cxflags(
         "/utf-8",
@@ -208,6 +222,7 @@ target("LHoloLogicTests")
     add_files("src/settings/SettingsStore.cpp")
     add_files("src/structure/StructureSession.cpp")
     add_files("src/structure/PlacementSession.cpp", "src/structure/StructurePaths.cpp")
+    add_files("src/structure/ProjectionEditApply.cpp")
     add_files("src/structure/StructureUiState.cpp")
     add_files("src/structure/java_to_bedrock/JavaTextComponent.cpp")
     add_files("src/ui/HotkeyFormat.cpp")
@@ -267,6 +282,7 @@ target("LHoloAuditBench")
     set_default(false)
     add_includedirs("src")
     add_files("tests/bench/**.cpp")
+    add_files("src/structure/ProjectionEditApply.cpp")
     add_cxflags("/utf-8")
 
 target("LHoloUiBench")
@@ -277,6 +293,8 @@ target("LHoloUiBench")
     add_includedirs("src")
     add_files("src/i18n/**.cpp")
     add_files("src/ui/MenuPages.cpp", "src/ui/VerifierPage.cpp", "src/ui/MaterialsPage.cpp", "src/ui/MenuWidgets.cpp", "src/ui/FluentTheme.cpp")
+    add_files("src/ui/ManualPlacementSettings.cpp")
+    add_files("src/ui/HotkeyFormat.cpp")
     add_files("src/sync/common/SharedTypes.cpp")
     add_files("tests/bench_ui/**.cpp")
     add_files("src/structure/StructureUiState.cpp")
@@ -301,6 +319,8 @@ target("LHoloUiTests")
     add_includedirs("src")
     add_files("src/i18n/**.cpp")
     add_files("src/ui/LHoloMenu.cpp", "src/ui/MenuPages.cpp", "src/ui/VerifierPage.cpp", "src/ui/MaterialsPage.cpp", "src/ui/MenuWidgets.cpp")
+    add_files("src/ui/HotkeyFormat.cpp")
+    add_files("src/structure/StructureUiState.cpp")
     add_files("src/sync/common/SharedTypes.cpp")
     add_files("src/ui/ManualPlacementSettings.cpp", "src/ui/FluentTheme.cpp")
     add_files("src/overlay/OverlayFonts.cpp")
@@ -362,6 +382,7 @@ target("LHoloVerifierRenderTests")
     add_includedirs("src")
     add_files("src/i18n/**.cpp")
     add_files("src/ui/LHoloMenu.cpp", "src/ui/MenuPages.cpp", "src/ui/VerifierPage.cpp", "src/ui/MaterialsPage.cpp", "src/ui/MenuWidgets.cpp")
+    add_files("src/ui/HotkeyFormat.cpp")
     add_files("src/sync/common/SharedTypes.cpp")
     add_files("src/ui/ManualPlacementSettings.cpp", "src/ui/FluentTheme.cpp")
     add_files("src/overlay/OverlayFonts.cpp", "src/vendor/imgui_impl_dx11.cpp")
@@ -380,11 +401,23 @@ target("LHoloMaterialsTests")
     add_files("src/i18n/**.cpp", "src/io/AtomicOutput.cpp", "src/io/MaterialExport.cpp")
     add_files("src/structure/StructureUiState.cpp", "src/ui/HotkeyFormat.cpp")
     add_files("src/ui/MenuPages.cpp", "src/ui/MaterialsPage.cpp", "src/ui/MenuWidgets.cpp", "src/ui/FluentTheme.cpp")
+    add_files("src/ui/ManualPlacementSettings.cpp")
     add_files("src/sync/common/SharedTypes.cpp")
     add_files("tests/materials/**.cpp")
     add_cxflags("/utf-8")
     add_syslinks("user32")
     add_packages("levilamina", "imgui", "zlib")
+
+-- Host-only material rule regression tests (JE export, bucket conversion,
+-- CSV formula guard). No LeviLamina dependency, so it runs offline.
+target("LHoloMaterialJePortTests")
+    set_kind("binary")
+    set_languages("c++20")
+    set_default(false)
+    add_includedirs("src")
+    add_files("tests/materials_je/**.cpp")
+    add_cxflags("/utf-8", "/W4", "/WX")
+    add_defines("NOMINMAX")
 
 target("LHoloExportDialogFixture")
     set_kind("shared")
@@ -550,6 +583,10 @@ target("LHoloSyncServer")
     add_includedirs("src", "server")
     add_files("server/**.cpp")
     add_files("src/sync/common/*.cpp")
+    -- World editing (LH-06 .. LH-09). The policy/queue/paste planners are
+    -- engine-free; WorldEditRuntime.cpp is the single native adapter that
+    -- performs the writes. /lholoedit cannot link without them.
+    add_files("src/worldedit/*.cpp")
     after_build(function (target)
         -- The modpacker rule substitutes the shared root manifest template; give
         -- the server plugin its own accurate manifest (entry/name/description).

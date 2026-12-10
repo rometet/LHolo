@@ -12,11 +12,13 @@
 #include <vector>
 
 #include "sync/common/ControlMessages.h"
+#include "sync/common/Compatibility.h"
 #include "sync/common/FrameCodec.h"
 #include "sync/common/Protocol.h"
 #include "sync/common/Sha256.h"
 #include "sync/common/SharedTypes.h"
 #include "sync/common/Validation.h"
+#include "CompatibilityChecks.h"
 
 namespace {
 
@@ -347,6 +349,7 @@ int main() {
     testValidationPrimitives();
     testControlRoundTrips();
     testControlRejection();
+    lholo::tests::runSyncCompatibilityChecks([](bool ok) { CHECK(ok); });
 
     std::printf("LHoloSyncTests: %d checks, %d failures\n", gChecks, gFailures);
     return gFailures == 0 ? 0 : 1;

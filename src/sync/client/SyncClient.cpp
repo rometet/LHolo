@@ -11,6 +11,7 @@
 #include "structure/SchematicRuntime.h"
 
 #include "sync/client/ClientPacketAdapter.h"
+#include "sync/common/Compatibility.h"
 #include "sync/common/ControlMessages.h"
 #include "sync/common/FrameCodec.h"
 #include "sync/common/PathSupport.h"
@@ -258,10 +259,12 @@ void SyncClient::tick() {
 
 void SyncClient::sendHello() {
     control::Hello hello;
-    hello.clientVersion = "LHolo/26.60.0-sync-v1-rc.5";
+    hello.clientVersion = "LHolo/26.60.0-sync-v1-rc.6";
     hello.protocolMajor = kProtocolMajor;
     hello.protocolMinor = kProtocolMinor;
-    hello.features = {"files", "placements", "edit_lock"};
+    // Advertise through the shared capability list so the client and the
+    // compatibility tests cannot drift apart.
+    hello.features = LocalCapabilities{}.features;
 
     std::vector<std::uint8_t> frame = encodeFrameBytes(Opcode::Hello, 0, std::array<std::uint8_t, kSessionIdBytes>{}, control::encode(hello));
     if (frame.empty()) {
@@ -352,15 +355,37 @@ void SyncClient::handleHelloAck(std::span<std::uint8_t const> payload) {
     }
     {
         std::lock_guard lock{mMutex};
+        // Negotiate against the server's advertised capabilities rather than
+        // trusting the ack verbatim: a server that claims a larger file limit
+        // than the protocol ceiling must not widen the client's own limit.
+        LocalCapabilities local;
+        PeerCapabilities peer;
+        peer.protocolMajor = kProtocolMajor;
+        peer.protocolMinor = kProtocolMinor;
+        peer.features = ack.features;
+        peer.maxFileBytes = ack.maxFileBytes;
+        peer.maxActiveTransfers = ack.maxActiveTransfers;
+        auto const negotiated = negotiate(local, peer);
+        if (!negotiated.compatible()) {
+            // The server answered, but the negotiated session is unusable.
+            // Report it instead of pretending to be connected. `Unavailable`
+            // is the existing "behave like vanilla LHolo" state, which is the
+            // correct fallback: the player keeps building locally.
+            mSession.state = SessionState::Unavailable;
+            mSession.available = false;
+            mSession.statusText = std::string{"incompatible: "} + handshakeVerdictName(negotiated.verdict);
+            syncLogWarn("LHolo sync: HELLO_ACK refused (" + std::string(handshakeVerdictName(negotiated.verdict)) + ")");
+            return;
+        }
         mSession.serverId = ack.serverId;
         mSession.worldId = ack.worldId;
         mSession.sessionId = ack.sessionId;
         mSession.role = ack.role;
         mSession.serverVersion = ack.serverVersion;
-        mSession.features = ack.features;
+        mSession.features = negotiated.features;
         mSession.catalogSequence = ack.catalogSequence;
-        mSession.maxFileBytes = ack.maxFileBytes;
-        mSession.maxActiveTransfers = ack.maxActiveTransfers;
+        mSession.maxFileBytes = negotiated.maxFileBytes;
+        mSession.maxActiveTransfers = negotiated.maxActiveTransfers;
         mSession.state = SessionState::Ready;
         mSession.available = true;
         mSession.statusText = "connected";

@@ -1,6 +1,7 @@
 #include "api/HudControlApi.h"
 #include "structure/StructureUiState.h"
 #include "app/HookLifecycle.h"
+#include "i18n/Translator.h"
 #ifndef LHOLO_HUD_CONTROL_TEST
 #include "plugin/LHolo.h"
 #include "ll/api/mod/NativeMod.h"
@@ -8,6 +9,7 @@
 extern bool lholoHudControlTestEnabled();
 #endif
 #include <cstdio>
+#include <array>
 namespace {
 using State=lholo::structure::detail::StructureUiState;
 bool enabled(){
@@ -28,12 +30,30 @@ uint32_t __cdecl readHotkey(uint32_t id,HudControlHotkeyV1* out) {
     try {
         if(!enabled()||!out||out->size!=sizeof(*out)||id>=lholo::input::kHotkeyCount)return 0;
         auto v=State::getInstance().hotkey(id);
-        // Slots 12..15 follow the parent's read-only directroute candidate
-        // (OpenPlaced, OpenFiles, OpenVerification, OpenMaterials), all appended.
-        constexpr char const* names[]{"メニューを開く","左へ移動","右へ移動","前へ移動","後ろへ移動","上へ移動","下へ移動","レイヤーを上げる","レイヤーを下げる","投影を読み込む","投影を閉じる","手動設置を切替","配置一覧を開く","ファイルを開く","検証を開く","材料を開く"};
-        HudControlHotkeyV1 next{};next.size=sizeof(next);next.id=id;next.key=v.key;next.modifiers=v.modifiers;next.contexts=id==0||id>=12?3:1;
-        if(id<sizeof(names)/sizeof(names[0]))std::snprintf(next.label,sizeof(next.label),"%s",names[id]);
-        else {next.contexts=3;std::snprintf(next.label,sizeof(next.label),"画面操作 %u (説明未登録)",id);}
+        // Labels follow HotkeyId's persistent order. The array is sized from
+        // the same constant, so adding a slot cannot silently shift an ABI
+        // label; a missing entry is a compile error.
+        static constexpr std::array<lholo::i18n::TextKey, lholo::input::kHotkeyCount> labels{
+            lholo::i18n::TextKey::HotkeyOpenMenu,
+            lholo::i18n::TextKey::HotkeyMoveLeft, lholo::i18n::TextKey::HotkeyMoveRight,
+            lholo::i18n::TextKey::HotkeyMoveForward, lholo::i18n::TextKey::HotkeyMoveBackward,
+            lholo::i18n::TextKey::HotkeyMoveUp, lholo::i18n::TextKey::HotkeyMoveDown,
+            lholo::i18n::TextKey::HotkeyLayerIncrease, lholo::i18n::TextKey::HotkeyLayerDecrease,
+            lholo::i18n::TextKey::HotkeyLoadProjection, lholo::i18n::TextKey::HotkeyCloseProjection,
+            lholo::i18n::TextKey::HotkeyToggleManualPlace,
+            lholo::i18n::TextKey::HotkeyOpenPlaced, lholo::i18n::TextKey::HotkeyOpenFiles,
+            lholo::i18n::TextKey::HotkeyOpenVerification, lholo::i18n::TextKey::HotkeyOpenMaterials,
+            lholo::i18n::TextKey::HotkeyToggleEasyPlace, lholo::i18n::TextKey::HotkeyToggleRangePlace,
+            lholo::i18n::TextKey::HotkeyToggleEasyPlaceMulti
+        };
+        static_assert(labels.size()==lholo::input::kHotkeyCount,
+            "every persistent hotkey slot needs an HUD-control label");
+        HudControlHotkeyV1 next{};next.size=sizeof(next);next.id=id;next.key=v.key;
+        next.modifiers=v.modifiers;
+        // The menu key and the direct navigation routes also work while the
+        // LHolo GUI is open. Ordinary movement/toggle slots are gameplay only.
+        next.contexts=(id==0||lholo::input::isDirectMenuHotkey(id))?3u:1u;
+        std::snprintf(next.label,sizeof(next.label),"%s",lholo::i18n::tr(labels[id]));
         *out=next;return 1;
     }catch(...){return 0;}
 }

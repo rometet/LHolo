@@ -6,6 +6,7 @@
 #include "ll/api/network/packet/Packet.h"
 
 #include "SyncService.h"
+#include "worldedit/WorldEditRuntime.h"
 
 #include "sync/wire/SyncFramePacket.h"
 
@@ -60,7 +61,14 @@ bool installServerPacketAdapter() {
         return true;
     }
     g_tickListener = ll::event::EventBus::getInstance().emplaceListener<ll::event::world::ServerLevelTickEvent>(
-        [](ll::event::world::ServerLevelTickEvent&) { SyncService::instance().tick(); }
+        [](ll::event::world::ServerLevelTickEvent&) {
+            SyncService::instance().tick();
+            // Drain at most one world-edit batch per server tick. The executor
+            // records the BlockSource owner thread in install(), so a batch can
+            // never run from a worker thread. This never enables editing: the
+            // policy still refuses every operation unless the config allows it.
+            worldedit::tick();
+        }
     );
     if (!g_tickListener) {
         return false;

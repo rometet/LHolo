@@ -27,6 +27,7 @@
 #include "projection/runtime/ProjectionVisibility.h"
 #include "projection/runtime/ProjectionInvalidation.h"
 #include "projection/runtime/ProjectionLifecycle.h"
+#include "projection/runtime/ProjectionLiveAnchor.h"
 #include "projection/runtime/ProjectionRegionMeshReuse.h"
 #include "projection/runtime/ProjectionProgress.h"
 #include "projection/runtime/ProjectionWorldEvents.h"
@@ -83,6 +84,7 @@ void resetWorldAfterExit() {
     place::resetWorldSession();
     structure::capture::clear();
     structure::resetWorldSession();
+    place::restoreDesiredPlacementMode();
     structure::showActionHint(
         i18n::Message{i18n::TextKey::ActionHintWorldExited},
         structure::kProjectionLifecycleHintDurationMs
@@ -214,6 +216,11 @@ bool enableStructureProjection(
     attachProjectionWorldEvents(player->getLevel(), player->getDimensionBlockSource());
     initializePublishedBuildProgress(state.structure->renderBlocks.size());
     if(!structure::recordProjectionAnchor(state.structure,state.structureGeneration,state.anchor.x,state.anchor.y,state.anchor.z))return false;
+    // Publish the anchor only after the activation and its anchor recording
+    // succeeded, so a projection edit can prove the anchor belongs to exactly
+    // the generation it is about to republish.
+    liveAnchorPublication().publish(LiveProjectionAnchor{
+        state.anchor.x, state.anchor.y, state.anchor.z, state.structureGeneration});
     logger().info(
         "Structure projection enabled: {} renderable blocks at ({}, {}, {})",
         state.structure->renderBlocks.size(),

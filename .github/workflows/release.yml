@@ -59,7 +59,7 @@ jobs:
           xmake repo -u
 
       - run: |
-          xmake f -a x64 -m release -p windows --target_type=client -y
+          xmake f -a x64 -m release -p windows --target_type=client --native_placement_qa=n --waterlogged_geometry_probe=n -y
 
       - run: |
           xmake -w -y
@@ -70,50 +70,52 @@ jobs:
 
       - name: Run logic tests
         run: |
-          xmake run LHoloLogicTests
-
+          & .\build\windows\x64\release\LHoloLogicTests.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Build and run NBT parser tests
         run: |
           xmake -v -y LHoloNbtTests
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          xmake run LHoloNbtTests
-
+          & .\build\windows\x64\release\LHoloNbtTests.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Build and run language initialization failure tests
         run: |
           xmake -v -y LHoloLanguageStoreTests
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          xmake run LHoloLanguageStoreTests
-
+          & .\build\windows\x64\release\LHoloLanguageStoreTests.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Build and run menu rendering tests
         run: |
           xmake -v -y LHoloUiTests
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          xmake run LHoloUiTests
-
+          & .\build\windows\x64\release\LHoloUiTests.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Build and run D3D11On12 queue binding tests
         run: |
           xmake -v -y LHoloGraphicsTests
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          xmake run LHoloGraphicsTests
-
+          & .\build\windows\x64\release\LHoloGraphicsTests.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Build and run native resource reload ABI v4 tests
         run: |
           xmake -v -y LHoloWorldPackReloadTests
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          xmake run LHoloWorldPackReloadTests
+          & .\build\windows\x64\release\LHoloWorldPackReloadTests.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build and run translucency tests
         run: |
           xmake -v -y LHoloTranslucencyTests
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          xmake run LHoloTranslucencyTests
-
+          & .\build\windows\x64\release\LHoloTranslucencyTests.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ github.event.repository.name }}-${{ github.sha }}-client-windows-x64
           path: |
-            bin/
+            bin/LHolo/
+            !bin/LHolo/**/*.pdb
 
   update-release-notes:
     # Published releases validate the tagged source without replacing accepted assets.

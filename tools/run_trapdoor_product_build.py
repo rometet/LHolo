@@ -1,4 +1,4 @@
-"""Build only the private candidate; record exact inputs, output hashes and exits."""
+"""Build only the selected candidate; record exact inputs, output hashes and exits."""
 from pathlib import Path
 from datetime import datetime, timezone
 import argparse, hashlib, json, os, shutil, subprocess, time
@@ -11,7 +11,8 @@ assert not git('status','--porcelain'),'commit source and harness before final b
 inputs={line.split('\t')[1]:sha(repo/line.split('\t')[1]) for line in git('ls-tree','-r','HEAD','--','src','xmake.lua','manifest.json').splitlines()}
 env=dict(os.environ);offline=repo/'.offline'
 env.update(XMAKE_GLOBALDIR=str(offline),XMAKE_PKG_INSTALLDIR=str(offline/'packages'),XMAKE_PKG_CACHEDIR=str(offline/'package-cache'))
-env['PATH']=r'E:\rufu client\.tools\llvm-22.1.8\bin;'+env['PATH']
+if os.environ.get('LHOLO_CLANG_CL'):
+    env['PATH']=str(Path(os.environ['LHOLO_CLANG_CL']).parent)+';'+env['PATH']
 argv=[shutil.which('xmake.exe'),'-b','-j','4','LHolo'];assert argv[0]
 start=time.perf_counter();r=subprocess.run(argv,cwd=repo,env=env,capture_output=True)
 (out/'product-final.log').write_bytes(r.stdout+r.stderr)

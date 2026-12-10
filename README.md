@@ -1,5 +1,7 @@
 # LHolo
 
+> **v26.60.0-sync-v1-rc.6 release candidate (2026-12-10).** The source on this branch is an unreleased Windows x64 client candidate for Minecraft 1.26.60.05, using LeviLamina 26.60.8. See [candidate changes](RELEASE_CANDIDATE.md). Historical release instructions below refer to previously published packages, not a new download.
+
 **Minecraft Bedrock Edition 向けの設計図投影・建築支援 Mod**
 
 `.mcstructure` と `.litematic` をゲーム内に投影し、建築の進捗確認、ブロックの検証、材料の管理を支援します。Windows 版 Minecraft と **LeviLamina Client** で動作するクライアント Mod です。
@@ -25,7 +27,7 @@
 | **建築の検証** | 未設置・ブロック違い・向き／状態違い・余分なブロックを確認 |
 | **材料管理** | 必要な材料、設置済み・不足数、材料 HUD の表示 |
 | **表示の調整** | 投影の透明度、比較表示、境界線、各種 HUD |
-| **建築支援（実験的）** | 手動設置、Easy Place、範囲設置などの補助機能 |
+| **建築支援（実験的）** | 手動設置、通常のEasy Place、明示的に選ぶ高速Easy Place（複数設置）、範囲設置、クリエイティブ時の投影ゴースト中央ボタン取得 |
 | **構造の書き出し** | 指定範囲を `.mcstructure` として保存 |
 
 ### 比較表示の色
@@ -67,9 +69,9 @@
 | 水平移動 | `Ctrl + 矢印キー` |
 | 上下移動 | `Shift + ↑ / ↓` |
 | 表示レイヤー切り替え | `Alt + ↑ / ↓` |
-| 視線方向へ投影を移動 | `Alt + マウスホイール` |
+| 視線方向へ投影を移動 | `Alt + マウスホイール`（修飾キーは変更可、既定 Alt） |
 
-キー割り当てはメニューから変更できます。保存済みの設定がある場合は、現在のゲーム内設定が優先されます。
+キー割り当ては各機能ページの「割当」「初期化」「解除」から変更できます（「ホットキー」ページは一覧用）。保存済みの設定がある場合は、現在のゲーム内設定が優先されます。
 
 **詳しい操作方法:** [日本語ガイド](docs/README_JA.md) · [Praxis / LHolo 操作ガイド](docs/OPERATION_GUIDE_JA.md)
 
@@ -103,3 +105,6 @@
 ## クレジット
 
 LHolo は [MarmieQi/LHolo](https://github.com/MarmieQi/LHolo) をベースとするフォークです。元のプロジェクトと各依存ライブラリの貢献者に感謝します。ライセンスと第三者著作物の条件は、上記のライセンス関連ファイルをご確認ください。
+
+
+## 開発を引き継ぐ方へ（現行 development）

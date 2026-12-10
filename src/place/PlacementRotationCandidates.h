@@ -110,6 +110,10 @@ public:
     if (kind==PlacementRotationSearch::FacingSixWay) {
         // The face-dependent vanilla predictor must determine which pitch
         // actually produces up/down; these are just bounded search inputs.
+        // Near-vertical observer faces need the steeper samples; they are not
+        // claimed to succeed without the item-specific predictor.
+        add(-89.F,currentYaw);
+        add(89.F,currentYaw);
         add(-80.F,currentYaw);
         add(80.F,currentYaw);
     } else if (kind==PlacementRotationSearch::Crafter3D) {

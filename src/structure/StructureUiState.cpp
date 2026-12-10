@@ -8,6 +8,7 @@
 #include <Windows.h>
 
 #include <algorithm>
+#include <iterator>
 #include <utility>
 
 namespace lholo::structure::detail {
@@ -25,29 +26,46 @@ struct DefaultHotkey {
     unsigned int modifiers;
 };
 
-constexpr std::array<DefaultHotkey, input::kHotkeyCount> kDefaultHotkeys{{
-    {VK_INSERT, 0},
-    {VK_LEFT, lholo::ui::kHotkeyModifierControl},
-    {VK_RIGHT,lholo::ui::kHotkeyModifierControl},
-    {VK_UP,   lholo::ui::kHotkeyModifierControl},
-    {VK_DOWN, lholo::ui::kHotkeyModifierControl},
-    {VK_UP,   lholo::ui::kHotkeyModifierShift},
-    {VK_DOWN, lholo::ui::kHotkeyModifierShift},
-    {VK_UP,   lholo::ui::kHotkeyModifierAlt},
-    {VK_DOWN, lholo::ui::kHotkeyModifierAlt},
-    {0,       0},
-    {0,       0},
-    {0,       0},
-    {0,       0}, // OpenPlaced: direct routes start unassigned.
-    {0,       0}, // OpenFiles
-    {0,       0}, // OpenVerification
-    {0,       0}, // OpenMaterials
-}};
+constexpr DefaultHotkey kDefaultHotkeyList[]{
+    {VK_INSERT, 0},                                        // Gui
+    {VK_LEFT, lholo::ui::kHotkeyModifierControl},          // MoveLeft
+    {VK_RIGHT,lholo::ui::kHotkeyModifierControl},          // MoveRight
+    {VK_UP,   lholo::ui::kHotkeyModifierControl},          // MoveForward
+    {VK_DOWN, lholo::ui::kHotkeyModifierControl},          // MoveBackward
+    {VK_UP,   lholo::ui::kHotkeyModifierShift},            // MoveUp
+    {VK_DOWN, lholo::ui::kHotkeyModifierShift},            // MoveDown
+    {VK_UP,   lholo::ui::kHotkeyModifierAlt},              // LayerIncrease
+    {VK_DOWN, lholo::ui::kHotkeyModifierAlt},              // LayerDecrease
+    {0,       0},                                          // LoadProjection
+    {0,       0},                                          // CloseProjection
+    {0,       0},                                          // ToggleManualPlacement
+    {0,       0},                                          // OpenPlaced
+    {0,       0},                                          // OpenFiles
+    {0,       0},                                          // OpenVerification
+    {0,       0},                                          // OpenMaterials
+    {0,       0},                                          // ToggleEasyPlace (appended)
+    {0,       0},                                          // ToggleRangePlace  (appended)
+    {0,       0},                                          // ToggleEasyPlaceMulti (appended)
+};
+// A missing row is a compile error instead of a silent value-initialized zero
+// that could put a default binding on the wrong slot.
+static_assert(std::size(kDefaultHotkeyList) == input::kHotkeyCount,
+    "every persistent hotkey slot needs one default row");
+
+constexpr auto makeDefaultHotkeys() {
+    std::array<DefaultHotkey, input::kHotkeyCount> result{};
+    for (std::size_t index = 0; index < result.size(); ++index) {
+        result[index] = kDefaultHotkeyList[index];
+    }
+    return result;
+}
+constexpr auto kDefaultHotkeys = makeDefaultHotkeys();
 
 // "Reset all hotkeys" restores this together with the bindings: it is an input
 // preference of the same page, and the gesture it turns off cannot be reached
 // through any other controls, so the page needs one way back to the default.
-constexpr bool kDefaultAltWheelOffsetEnabled = true;
+constexpr bool kDefaultProjectionOffsetWheelEnabled = true;
+constexpr unsigned int kDefaultProjectionOffsetModifiers = lholo::ui::kHotkeyModifierAlt;
 
 } // namespace
 
@@ -82,10 +100,16 @@ bool StructureUiState::toggleGuiVisible() {
 }
 
 void StructureUiState::setGuiVisible(bool visible) {
-    std::lock_guard lock(mMenuRouteMutex);
-    cancelMenuRoutesLocked();
-    mGuiVisible.store(visible,std::memory_order_release);
-    mUiInteractionBlocked.store(false,std::memory_order_release);
+    {
+        std::lock_guard lock(mMenuRouteMutex);
+        cancelMenuRoutesLocked();
+        mGuiVisible.store(visible,std::memory_order_release);
+        mUiInteractionBlocked.store(false,std::memory_order_release);
+    }
+    // A rebind capture must never outlive the window that displays it: without
+    // this, the next in-game keystroke would be swallowed and silently change
+    // a binding after the menu closed.
+    if (!visible) stopHotkeyCapture();
 }
 
 void StructureUiState::cancelMenuRoutesLocked() {
@@ -147,7 +171,12 @@ std::uint64_t StructureUiState::nativeTextInputToken(input::NativeTextInputFlag 
 void StructureUiState::clearNativeTextInputFlagIfCurrent(input::NativeTextInputFlag flag,std::uint64_t token) { mNativeTextInput.clearIfCurrent(flag,token); }
 void StructureUiState::setNativeTextInputHooksReady(bool ready) {
     mNativeTextInputHooksReady.store(ready, std::memory_order_release);
-    if(!ready)cancelMenuRoutes();
+    if(!ready) {
+        // Without the hooks the next keystroke cannot be routed to the capture
+        // UI, so a pending rebind must be cancelled rather than left armed.
+        stopHotkeyCapture();
+        cancelMenuRoutes();
+    }
 }
 bool StructureUiState::nativeTextInputBlocked() const {
     return !mNativeTextInputHooksReady.load(std::memory_order_acquire)
@@ -324,7 +353,10 @@ void StructureUiState::resetHotkeys() {
         mHotkeys[index].key.store(kDefaultHotkeys[index].key, std::memory_order_relaxed);
         mHotkeys[index].modifiers.store(kDefaultHotkeys[index].modifiers, std::memory_order_relaxed);
     }
-    mAltWheelOffsetEnabled.store(kDefaultAltWheelOffsetEnabled, std::memory_order_relaxed);
+    mProjectionOffsetWheelEnabled.store(
+        kDefaultProjectionOffsetWheelEnabled, std::memory_order_relaxed);
+    mProjectionOffsetModifiers.store(
+        kDefaultProjectionOffsetModifiers, std::memory_order_relaxed);
     stopHotkeyCapture();
 }
 
@@ -356,16 +388,36 @@ bool StructureUiState::tryPressHotkey(std::size_t index) {
     return storage && !storage->held.exchange(true, std::memory_order_acq_rel);
 }
 
-bool StructureUiState::altHeld() const {
-    return mAltHeld.load(std::memory_order_acquire);
+bool StructureUiState::projectionOffsetWheelEnabled() const {
+    return mProjectionOffsetWheelEnabled.load(std::memory_order_acquire);
 }
 
-bool StructureUiState::altWheelOffsetEnabled() const {
-    return mAltWheelOffsetEnabled.load(std::memory_order_acquire);
+bool StructureUiState::setProjectionOffsetWheelEnabled(bool enabled) {
+    return updateRelaxed(mProjectionOffsetWheelEnabled, enabled);
 }
 
-bool StructureUiState::setAltWheelOffsetEnabled(bool enabled) {
-    return updateRelaxed(mAltWheelOffsetEnabled, enabled);
+unsigned int StructureUiState::projectionOffsetModifiers() const {
+    return mProjectionOffsetModifiers.load(std::memory_order_acquire);
+}
+
+bool StructureUiState::setProjectionOffsetModifiers(unsigned int modifiers) {
+    // Alt is mandatory: Ctrl-only or Shift-only would claim the wheel while
+    // sprinting or sneaking and silently stop hotbar scrolling. The UI only
+    // offers Alt-containing chords; this also normalizes old/hand-edited
+    // configs to the safe default instead of arming them.
+    if ((modifiers & lholo::ui::kHotkeyModifierAlt) == 0) {
+        modifiers = lholo::ui::kHotkeyModifierAlt;
+    }
+    modifiers = std::clamp(modifiers, 1u, 7u);
+    return updateRelaxed(mProjectionOffsetModifiers, modifiers);
+}
+
+bool StructureUiState::projectionOffsetModifiersHeld() const {
+    // Exact match: an extra held modifier means the user is performing a
+    // different chord, so the wheel is left to Minecraft instead of being
+    // claimed by a partially matching gesture.
+    return projectionOffsetWheelEnabled()
+        && currentHotkeyModifiers() == projectionOffsetModifiers();
 }
 
 bool StructureUiState::releaseHotkeysForKey(unsigned int key, std::uint64_t now) {
@@ -388,6 +440,9 @@ bool StructureUiState::releaseHotkeysForKey(unsigned int key, std::uint64_t now)
 
 void StructureUiState::resetHotkeyState() {
     cancelMenuRoutes();
+    // Focus loss can happen between "click to rebind" and the next key; the
+    // captured slot must not stay armed while the game is in front again.
+    stopHotkeyCapture();
     mControlHeld.store(false, std::memory_order_release);
     mAltHeld.store(false, std::memory_order_release);
     mShiftHeld.store(false, std::memory_order_release);
@@ -426,6 +481,18 @@ void StructureUiState::queueToggleManualPlacement() {
     mPendingToggleManualPlacement.store(true, std::memory_order_release);
 }
 
+void StructureUiState::queueToggleEasyPlace() {
+    mPendingToggleEasyPlace.store(true, std::memory_order_release);
+}
+
+void StructureUiState::queueToggleRangePlace() {
+    mPendingToggleRangePlace.store(true, std::memory_order_release);
+}
+
+void StructureUiState::queueToggleEasyPlaceMulti() {
+    mPendingToggleEasyPlaceMulti.store(true, std::memory_order_release);
+}
+
 void StructureUiState::requestSettingsSave() {
     mPendingSettingsSave.store(true, std::memory_order_release);
 }
@@ -439,7 +506,10 @@ PendingHotkeyActions StructureUiState::consumePendingHotkeyActions() {
         mPendingSettingsSave.exchange(false, std::memory_order_acq_rel),
         mPendingLoadProjection.exchange(false, std::memory_order_acq_rel),
         mPendingCloseProjection.exchange(false, std::memory_order_acq_rel),
-        mPendingToggleManualPlacement.exchange(false, std::memory_order_acq_rel)
+        mPendingToggleManualPlacement.exchange(false, std::memory_order_acq_rel),
+        mPendingToggleEasyPlace.exchange(false, std::memory_order_acq_rel),
+        mPendingToggleRangePlace.exchange(false, std::memory_order_acq_rel),
+        mPendingToggleEasyPlaceMulti.exchange(false, std::memory_order_acq_rel)
     };
 }
 
@@ -579,10 +649,11 @@ std::uint64_t StructureUiState::materialHudRevision() const {
 bool StructureUiState::replaceMaterialHudSnapshot(
     std::vector<MaterialRequirement> materials,
     std::vector<int>                 available,
-    std::optional<std::uint64_t>     expectedRevision
+    std::optional<std::uint64_t>     expectedRevision,
+    bool                             availabilityComplete
 ) {
     auto next = std::make_shared<MaterialHudSnapshot>(
-        MaterialHudSnapshot{std::move(materials), std::move(available), true, 0});
+        MaterialHudSnapshot{std::move(materials), std::move(available), true, 0, availabilityComplete});
     std::shared_ptr<MaterialHudSnapshot const> retired;
     {
         std::lock_guard lock(mMaterialMutex);
@@ -594,7 +665,7 @@ bool StructureUiState::replaceMaterialHudSnapshot(
     return true;
 }
 
-bool StructureUiState::setMaterialHudAvailability(std::uint64_t revision, std::vector<int> counts) {
+bool StructureUiState::setMaterialHudAvailability(std::uint64_t revision, std::vector<int> counts, bool complete) {
     auto const previous = materialHudView();
     if (!previous || revision != previous->revision
         || counts.size() != previous->requirements.size()) return false;
@@ -603,6 +674,7 @@ bool StructureUiState::setMaterialHudAvailability(std::uint64_t revision, std::v
     // same requirements may still commit in their normal mutex order.
     auto next = std::make_shared<MaterialHudSnapshot>(*previous);
     next->available = std::move(counts);
+    next->availabilityComplete = complete;
     std::shared_ptr<MaterialHudSnapshot const> retired;
     {
         std::lock_guard lock(mMaterialMutex);
@@ -663,6 +735,9 @@ void StructureUiState::resetWorldSession() {
     mPendingLoadProjection.store(false, std::memory_order_release);
     mPendingCloseProjection.store(false, std::memory_order_release);
     mPendingToggleManualPlacement.store(false, std::memory_order_release);
+    mPendingToggleEasyPlace.store(false, std::memory_order_release);
+    mPendingToggleRangePlace.store(false, std::memory_order_release);
+    mPendingToggleEasyPlaceMulti.store(false, std::memory_order_release);
     mIgnoreHotkeyUntil.store(0, std::memory_order_release);
     stopHotkeyCapture();
     resetHotkeyState();

@@ -1,3 +1,9 @@
+# Unreleased 26.60 source candidate
+
+See [RELEASE_CANDIDATE.md](RELEASE_CANDIDATE.md) for the current build target and publication gates. The following instructions describe previous releases only.
+
+---
+
 # LHolo v26.51.2-ja.9-rc.1 corresponding source
 
 Windows x64 / Minecraft Bedrock 1.26.51.01 / LeviLamina Client 26.51.5.

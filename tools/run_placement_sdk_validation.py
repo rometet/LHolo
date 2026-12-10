@@ -6,7 +6,8 @@ p=argparse.ArgumentParser();p.add_argument('--out',type=Path,required=True);args
 root=Path(__file__).resolve().parents[1];out=args.out.resolve();out.mkdir(parents=True,exist_ok=True)
 env=dict(os.environ);offline=root/'.offline';temp=root/'build/test-temp';temp.mkdir(parents=True,exist_ok=True)
 env.update(XMAKE_GLOBALDIR=str(offline),XMAKE_PKG_INSTALLDIR=str(offline/'packages'),XMAKE_PKG_CACHEDIR=str(offline/'package-cache'),TEMP=str(temp),TMP=str(temp))
-env['PATH']=r'E:\rufu client\.tools\llvm-22.1.8\bin;'+env['PATH']
+if os.environ.get('LHOLO_CLANG_CL'):
+    env['PATH']=str(Path(os.environ['LHOLO_CLANG_CL']).parent)+';'+env['PATH']
 xmake=shutil.which('xmake.exe');assert xmake
 targets=['LHoloLogicTests','LHoloNbtTests','LHoloHudControlApiTests','LHoloLanguageStoreTests','LHoloUiTests','LHoloGraphicsTests','LHoloTranslucencyTests','LHoloVerifierRenderTests','LHoloMaterialsTests','LHoloExportLifecycleTests','LHoloBlockIconTests','LHoloAuditBench','LHoloUiBench','LHolo']
 results=[]

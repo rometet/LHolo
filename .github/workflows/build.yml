@@ -76,7 +76,7 @@ jobs:
           for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
             Write-Host "Xmake dependency resolution attempt $attempt/$maxAttempts"
             $configOutput = @()
-            & xmake f -a x64 -m release -p windows -v --target_type=client -y 2>&1 |
+            & xmake f -a x64 -m release -p windows -v --target_type=client --native_placement_qa=n --waterlogged_geometry_probe=n -y 2>&1 |
               Tee-Object -Variable configOutput
             $exitCode = $LASTEXITCODE
             if ($exitCode -eq 0) { exit 0 }
@@ -93,7 +93,7 @@ jobs:
           }
 
       - run: |
-          xmake -v -y
+          xmake -v -y LHolo
 
       - name: Build logic tests
         run: |
@@ -101,47 +101,75 @@ jobs:
 
       - name: Run logic tests
         run: |
-          xmake run LHoloLogicTests
-
+          & .\build\windows\x64\release\LHoloLogicTests.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Build and run NBT parser tests
         run: |
           xmake -v -y LHoloNbtTests
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          xmake run LHoloNbtTests
-
+          & .\build\windows\x64\release\LHoloNbtTests.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Build and run language initialization failure tests
         run: |
           xmake -v -y LHoloLanguageStoreTests
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          xmake run LHoloLanguageStoreTests
-
+          & .\build\windows\x64\release\LHoloLanguageStoreTests.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Build and run menu rendering tests
         run: |
           xmake -v -y LHoloUiTests
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          xmake run LHoloUiTests
-
+          & .\build\windows\x64\release\LHoloUiTests.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Build and run D3D11On12 queue binding tests
         run: |
           xmake -v -y LHoloGraphicsTests
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          xmake run LHoloGraphicsTests
-
+          & .\build\windows\x64\release\LHoloGraphicsTests.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Build and run native resource reload ABI v4 tests
         run: |
           xmake -v -y LHoloWorldPackReloadTests
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          xmake run LHoloWorldPackReloadTests
+          & .\build\windows\x64\release\LHoloWorldPackReloadTests.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build and run translucency tests
         run: |
           xmake -v -y LHoloTranslucencyTests
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          xmake run LHoloTranslucencyTests
+          & .\build\windows\x64\release\LHoloTranslucencyTests.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build and run material tests
+        run: |
+          xmake -v -y LHoloMaterialsTests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\build\windows\x64\release\LHoloMaterialsTests.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Ensure Windows CJK fonts for verifier rendering
+        run: |
+          $fonts = Join-Path $env:WINDIR 'Fonts'
+          foreach ($entry in @(@{file='msyh.ttc';capability='Language.Fonts.Hans~~~und-HANS~0.0.1.0'}, @{file='meiryo.ttc';capability='Language.Fonts.Jpan~~~und-JPAN~0.0.1.0'})) {
+            if (!(Test-Path (Join-Path $fonts $entry.file))) {
+              Add-WindowsCapability -Online -Name $entry.capability -ErrorAction Stop
+            }
+            if (!(Test-Path (Join-Path $fonts $entry.file))) { throw "Required test font missing: $($entry.file)" }
+          }
+          if (!(Test-Path (Join-Path $fonts 'seguisym.ttf'))) { throw 'Required test symbol font missing' }
+
+      - name: Build and run verifier UI tests
+        run: |
+          xmake -v -y LHoloVerifierRenderTests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\build\windows\x64\release\LHoloVerifierRenderTests.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - uses: actions/upload-artifact@v7
+        if: ${{ github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/tags/') }}
         with:
           name: ${{ github.event.repository.name }}-${{ github.sha }}-client-windows-x64
           path: |
-            bin/
+            bin/LHolo/
+            !bin/LHolo/**/*.pdb

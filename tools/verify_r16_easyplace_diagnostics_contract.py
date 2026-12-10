@@ -21,19 +21,21 @@ checks={
         "fetch_add(" in telemetry,
     "timing limited to Tick Ray Plan scopes":
         all(f'Stage::{x}' in executor for x in ('Tick','Ray','Plan')),
-    "expensive aimed failure cache bounded at 100ms":
-        'kAimedOrientedFailureCacheMs = 100' in executor and
-        'if (expensivePlan) {' in executor,
-    "plain full blocks bypass failed plan cache":
-        'bool const expensivePlan = isViewSensitivePlan(*target->block);' in executor and
-        'if (expensivePlan && isFailedPlanCached(failedKey,now))' in executor,
-    "new target is not incorrectly blocked by negative cache":
-        'R16 changed aimed ghost bypasses previous failed-plan cache' in fixture,
-    "cache expiry explicitly covered":
-        'R16 retry becomes eligible again after bounded 100ms' in fixture,
-    "500ms cell safety and 40ms global minimum unchanged":
+    "aimed failure never arms a time-based negative cache":
+        'kAimedOrientedFailureCacheMs' not in executor and
+        'cacheFailedPlan(' not in executor,
+    "plain full blocks and oriented targets retry without cached failure":
+        'isFailedPlanCached(' not in executor and
+        'resolveOrientedPlacement(' in executor,
+    "changed target remains immediately eligible in fixture":
+        'aimed=ProjectionTarget{{1,0,0}' in fixture and
+        'planOutcomes[1]=true;' in fixture,
+    "retry on next eligible action covered in fixture":
+        'planOutcomes[0]=false;' in fixture and
+        'tickEasyPlaceImpl(player);' in fixture,
+    "500ms cell safety with no 40ms global floor":
         'kCellLockMs = 500' in executor and
-        'kMinSendIntervalMs = 40' in executor,
+        'kMinSendIntervalMs' not in executor,
     "authoritative server send path unchanged":
         'client->getPacketSender().sendToServer(packet)' in executor,
     "no direct world mutation":

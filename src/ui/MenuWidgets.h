@@ -5,6 +5,7 @@
 #include "ui/LHoloMenu.h"
 
 #include <imgui.h>
+#include <algorithm>
 
 namespace lholo::ui {
 
@@ -41,7 +42,7 @@ void renderSection(char const* id, char const* title, UiMetrics const& metrics, 
             ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoSavedSettings
         )) {
         ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_CheckMark));
-        ImGui::TextUnformatted(title);
+        ImGui::TextWrapped("%s",title);
         ImGui::PopStyleColor();
         ImGui::Separator();
         ImGui::Dummy(ImVec2(0.0f, metrics.gap * 0.35f));
@@ -54,33 +55,27 @@ void renderSection(char const* id, char const* title, UiMetrics const& metrics, 
 }
 
 template <typename Control>
-void renderValueRow(char const* label, UiMetrics const& metrics, Control&& control) {
-    if (metrics.compact) {
-        ImGui::TextUnformatted(label);
-        ImGui::SetNextItemWidth(-FLT_MIN);
-        control();
-        return;
+void renderLabeledRow(char const* label, UiMetrics const& metrics, float preferredWidth, Control&& control) {
+    auto const available=std::max(1.f,ImGui::GetContentRegionAvail().x);
+    auto const labelWidth=ImGui::CalcTextSize(label).x;
+    auto const spacing=ImGui::GetStyle().ItemSpacing.x;
+    auto const minimumControl=ImGui::GetFrameHeight()*3.f;
+    bool const inlineRow=!metrics.compact && available>=labelWidth+spacing+std::max(preferredWidth,minimumControl);
+    if(inlineRow){
+        ImGui::AlignTextToFramePadding();ImGui::TextUnformatted(label);ImGui::SameLine();
+        ImGui::SetNextItemWidth(std::min(preferredWidth,ImGui::GetContentRegionAvail().x));
+    }else{
+        ImGui::TextWrapped("%s",label);ImGui::SetNextItemWidth(std::max(1.f,ImGui::GetContentRegionAvail().x));
     }
-    ImGui::SetNextItemWidth(fieldWidth(metrics));
     control();
-    ImGui::SameLine();
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted(label);
 }
-
+template <typename Control>
+void renderValueRow(char const* label, UiMetrics const& metrics, Control&& control) {
+    renderLabeledRow(label,metrics,fieldWidth(metrics),control);
+}
 template <typename Control>
 void renderNumericValueRow(char const* label, UiMetrics const& metrics, Control&& control) {
-    if (metrics.compact) {
-        ImGui::TextUnformatted(label);
-        ImGui::SetNextItemWidth(-FLT_MIN);
-        control();
-        return;
-    }
-    ImGui::SetNextItemWidth(numericFieldWidth(metrics));
-    control();
-    ImGui::SameLine();
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted(label);
+    renderLabeledRow(label,metrics,numericFieldWidth(metrics),control);
 }
 
 void renderCheckboxRow(char const* id, char const* label, bool& value, UiMetrics const& metrics);

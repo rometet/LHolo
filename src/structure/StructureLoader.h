@@ -90,6 +90,12 @@ bool isMenuInputCaptured();
 bool handleGuiHotkeyKeyDown(unsigned int virtualKey, bool allowDirectRoutes=false,std::uintptr_t gameWindow=0);
 bool handleGuiHotkeyKeyUp(unsigned int virtualKey);
 bool handleProjectionOffsetWheel(short wheelDelta);
+// True while the rebound-capture modal owns the next key/mouse press. The
+// creative pick action must leave that press to the hotkey editor.
+bool isHotkeyCaptureActive();
+// True when any LHolo slot is currently bound to this key with the modifiers
+// held right now. An explicit assignment wins over the contextual pick.
+bool isMouseHotkeyBound(unsigned int virtualKey);
 void resetHotkeyState();
 // Present-frame control plane for deferred world-lifecycle and hotkey actions.
 void processPendingActions();

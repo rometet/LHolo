@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include <functional>
 #include <optional>
 #include <vector>
 
@@ -51,6 +52,11 @@ bool getMissingSeeThrough();
 void setMissingSeeThrough(bool enabled);
 void requestNextStructureAnchor(int x, int y, int z);
 void cancelNextStructureAnchorRequest();
+// Anchor of the projection that is actually active right now, or nullopt when
+// no projection is active. Value-only and lock-free: safe from the menu render
+// path. A projection edit must reuse this anchor instead of falling back to the
+// player's feet, and must refuse the edit when it is absent.
+std::optional<LiveProjectionAnchor> currentStructureAnchor();
 // Reports the sticky signal produced by the LevelListener when the active
 // world is destroyed. It remains set until world-state cleanup detaches the
 // listener, so both Present and the projection render path can observe it.
@@ -62,7 +68,8 @@ BuildProgress getBuildProgress();
 // copy when the caller already holds the current version.
 std::optional<MaterialProgressKey> getMaterialProgressKey();
 std::optional<MaterialProgressSnapshot> captureMaterialProgress(
-    MaterialProgressKey const& expected
+    MaterialProgressKey const& expected,
+    std::optional<MaterialProgressKey> const& previous = std::nullopt
 );
 bool isLayerVisible(
     int layer,
@@ -75,6 +82,18 @@ bool isLayerVisible(
 std::vector<BrokenProjectionCell> takeBrokenProjectionCells(LocalPlayer& player);
 
 ProjectionQuery queryProjection(LocalPlayer& player, BlockPos const& worldPos);
+// Creative pick only: a strongly-owned snapshot of the virtual world used by
+// one native LocalPlayer::pickBlock call. The snapshot keeps the immutable
+// lookup and every Block pointer alive, and pins substitution to the local
+// player's BlockSource. Implemented in ProjectionPickWorld.h / Projection.cpp.
+struct ProjectionPickWorld;
+[[nodiscard]] std::optional<ProjectionPickWorld> captureProjectionPickWorld(
+    LocalPlayer& player
+);
+bool withProjectionPickWorld(
+    ProjectionPickWorld const& world,
+    std::function<void()> const& action
+);
 // Easy Place only: when the comparison cache is behind the visible world,
 // allow an expected schematic block whose actual world cell is already air.
 // Never make a filled world cell a placement target.

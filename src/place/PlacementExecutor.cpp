@@ -22,12 +22,24 @@
 #include "place/PlacementRotation.h"
 #include "place/PlacementRotationCandidates.h"
 #include "place/PlacementRotationDelivery.h"
+#include "place/NativeBuildRouting.h"
+#include "place/NativePlacementQa.h"
+#include "place/NativeBuildPolicy.h"
 #include "place/PlacementDispatchResult.h"
+#include "place/ProjectionPickTarget.h"
 #include "place/EasyPlaceBurstPolicy.h"
 #include "place/FloorBandGeometry.h"
 #include "plugin/LHolo.h"
 #include "place/EasyPlaceTelemetry.h"
+#include "place/InventorySwapPhases.h"
+#include "place/NativeInventorySwap.h"
+#include "mc/world/inventory/network/ItemStackNetManagerClient.h"
+#include "mc/world/inventory/network/ItemStackRequestData.h"
+#include "mc/world/inventory/transaction/InventoryTransactionManager.h"
+#include <chrono>
 #include "app/NativeCallbackBoundary.h"
+#include "app/HookLifecycle.h"
+#include "resourcepacks/WorldPackReloadState.h"
 #include "place/VoxelRayAxis.h"
 #include "place/PlacementQuantization.h"
 #include "projection/core/ProjectionCoordinateBounds.h"
@@ -50,6 +62,7 @@
 #include "mc/network/packet/PlayerActionPacket.h"
 #include "mc/world/Facing.h"
 #include "mc/world/gamemode/GameMode.h"
+#include "mc/world/level/GameType.h"
 #include "mc/world/ContainerID.h"
 #include "mc/world/actor/player/Inventory.h"
 #include "mc/world/actor/player/Player.h"
@@ -62,11 +75,14 @@
 #include "mc/world/inventory/transaction/InventoryTransactionItemGroup.h"
 #include "mc/world/inventory/transaction/ItemUseInventoryTransaction.h"
 #include "mc/world/item/ItemInstance.h"
+#include "mc/world/item/Item.h"
+#include "mc/world/item/ItemDescriptor.h"
 #include "mc/world/item/HandSlot.h"
 #include "mc/world/item/ItemStack.h"
 #include "mc/world/level/BlockPos.h"
 #include "mc/world/level/BlockSource.h"
 #include "mc/world/level/Tick.h"
+#include "mc/world/level/Level.h"
 #include "mc/world/level/block/Block.h"
 #include "mc/world/level/block/BlockType.h"
 #include "mc/world/level/block/SlabBlock.h"
@@ -89,13 +105,12 @@
 #include <optional>
 #include <string_view>
 #include <vector>
+#include <variant>
 
 namespace lholo::place {
 
 namespace {
 
-using detail::FailedPlanKey;
-using detail::FailedPlanKeyHash;
 using detail::PlacementContext;
 
 auto& placementState() {
@@ -107,12 +122,26 @@ constexpr int kInventorySlots = 36;
 // it and the correction scan catches up. This window prevents hammering one
 // cell; new cells along the ray are placed immediately (bounded by the tick).
 constexpr std::uint64_t kCellLockMs = 500;
-// Safety floor between any two placements. The tick hook already runs at 20 Hz,
-// so this just guards against double-sends on unusual tick rates.
-constexpr std::uint64_t kMinSendIntervalMs = 40;
+// Placement admission is owned by the action/tick budget and the recent-cell
+// lock, not by a wall-clock floor between unrelated valid cells.
 // Backoff for a rejected inventory swap. Without it a failed swap retries every
 // tick and spams the server.
 constexpr std::uint64_t kSwapRetryMs = 200;
+// A packet/applied-slot event may continue an exchange only for a short, bounded
+// time. A late echo must never revive an old aim after the player moved on.
+constexpr std::uint64_t kInventoryResumeExpiryMs = 1000;
+
+// The simulation callback owns placement state. InventorySlot/Content handler
+// thread affinity has not been measured in the live client. Compare against the
+// observed tick thread before any engine access; foreign callbacks only publish
+// one copied request for the next simulation tick.
+std::atomic<std::uint32_t> gGameTickThread{};
+std::atomic_bool          gTickActive{};
+// Set only while the executor is running a continuation from an applied-slot
+// event. It must not start another inventory exchange from inside packet
+// handling; the next normal tick remains the fallback.
+thread_local bool tEventResumeActive{};
+thread_local std::uint64_t tSwapTraceSerial{};
 // Bound expensive getPlacementBlock planning in range mode. Complex/directional
 // candidates keep the old tight budget; ordinary opaque full blocks use a wider
 // cheap budget so a cluster of impossible oriented blocks cannot starve them.
@@ -122,16 +151,9 @@ constexpr int           kRangeFastPlanBudgetPerTick = 64;
 // rotations. Keep a separate cap so impossible directional cells cannot
 // stall other work in the same range-placement tick.
 constexpr int           kRangeRotationPlanBudgetPerTick = 4;
-constexpr std::uint64_t kFailedPlanCacheMs          = 150;
-// Only difficult, impossible orientation targets in the *aimed* mode are
-// negatively cached. A different target/eye/view/item still checks at once.
-constexpr std::uint64_t kAimedOrientedFailureCacheMs = 100;
-// Manual-mode typematic repeat: after the first block on press, holding pauses
-// for kManualInitialDelayMs and then auto-repeats every kManualRepeatIntervalMs
-// (like keyboard key-repeat), so a tap places one and a hold streams at a steady
-// rate.
-constexpr std::uint64_t kManualInitialDelayMs   = 100;
-constexpr std::uint64_t kManualRepeatIntervalMs = 50;
+// Failed plans are not negatively cached: a changed support or aim may become
+// legal on the very next tick, and a stable invalid plan is already bounded by
+// the per-tick planning budget.
 // A pending first-block request expires if it cannot be fulfilled this long
 // after the press, so a stale click never places a block later.
 constexpr std::uint64_t kManualRequestTimeoutMs = 400;
@@ -239,38 +261,17 @@ PlacementContext makePlacementContext(Vec3 const& eye, Vec3 const& view, float r
     };
 }
 
-FailedPlanKey makeFailedPlanKey(
-    PlacementContext const& context,
-    BlockPos const&         cell,
-    Block const&            block,
-    int                     itemAux,
-    bool                    viewSensitive
-) {
-    return {
-        packBlockPos(cell),
-        block.mNetworkId,
-        itemAux,
-        context.eyeX,
-        context.eyeY,
-        context.eyeZ,
-        viewSensitive ? context.viewX : 0,
-        viewSensitive ? context.viewY : 0,
-        viewSensitive ? context.viewZ : 0,
-    };
-}
-
-bool isFailedPlanCached(FailedPlanKey const& key, std::uint64_t now) {
-    return placementState().failedPlanCached(key, now);
-}
-
-void cacheFailedPlan(FailedPlanKey const& key, std::uint64_t now) {
-    placementState().cacheFailedPlan(key, now, now + kFailedPlanCacheMs);
-}
-
 // Find an inventory slot holding the item that places `block`. Match on item +
 // aux only (ignoring block/placement data): a plain inventory comparator or
 // redstone item carries no placement state, so the stricter
 // sameItemAndAuxAndBlockData never matched a ghost that does.
+//
+// Round 4: the whole hotbar is searched before the backpack. The previous code
+// only checked the selected slot and then scanned slots 0..35; for manual
+// placement a backpack stack whose exact identity matched could win over a
+// perfectly usable hotbar stack with the neutral identity, forcing a server
+// inventory exchange (and its 200 ms safety wait) for every placement. Reusing
+// a compatible hotbar stack is both faster and safer.
 ItemFind findItemSlot(Player& player, Block const& block) {
     ItemStack const exactWant = placementState().manualMode()
         ? block::makeManualPlacementItem(block) : block::makePlacementItem(block);
@@ -285,7 +286,7 @@ ItemFind findItemSlot(Player& player, Block const& block) {
 
     // Sticky pistons must not accidentally match an ordinary piston through a
     // runtime combined-ID collision or a bad block->item conversion. Resolve
-    // the one exact canonical vanilla name and return without an ID fallback.
+    // the one exact canonical vanilla name, preferring the hotbar.
     if (block.getTypeName() == "minecraft:sticky_piston") {
         for (int slot = 0; slot < kInventorySlots; ++slot) {
             auto const& item = inventory.getItem(slot);
@@ -293,25 +294,45 @@ ItemFind findItemSlot(Player& player, Block const& block) {
         }
         return {-1, nullptr};
     }
-    // First preserve the exact native Block -> Item conversion used by manual
-    // placement, including any true material aux value.
-    if (!exactWant.isNull()) {
-        for (int slot = 0; slot < kInventorySlots; ++slot) {
-            auto const& item = inventory.getItem(slot);
-            if (!item.isNull() && item.getIdAux() == exactWant.getIdAux()) return {slot, &item};
-        }
-    }
 
-    // Direction/open/powered block states are not inventory variants. Some
-    // 26.51 Block -> Item conversions nevertheless expose a state-derived aux,
-    // which made a normal hopper/torch/trapdoor stack look "missing". Fall back
-    // to the neutral placement item only after the exact lookup failed.
-    if (!neutralWant.isNull()
-        && (exactWant.isNull() || neutralWant.getIdAux() != exactWant.getIdAux())) {
-        for (int slot = 0; slot < kInventorySlots; ++slot) {
+    auto const findByIdentity = [&](int begin, int end,
+            ItemStack const& want) -> ItemFind {
+        if (want.isNull()) return {-1, nullptr};
+        for (int slot = begin; slot < end; ++slot) {
             auto const& item = inventory.getItem(slot);
-            if (!item.isNull() && item.getIdAux() == neutralWant.getIdAux()) return {slot, &item};
+            if (!item.isNull() && item.getIdAux() == want.getIdAux()) {
+                return {slot, &item};
+            }
         }
+        return {-1, nullptr};
+    };
+    auto const findCompatible = [&](int begin, int end) -> ItemFind {
+        // First preserve the exact native Block -> Item conversion used by
+        // manual placement, including any true material aux value.
+        if (auto exact = findByIdentity(begin, end, exactWant); exact.slot >= 0) {
+            return exact;
+        }
+        // Direction/open/powered block states are not inventory variants.
+        // Some 26.51 Block -> Item conversions nevertheless expose a
+        // state-derived aux, which made a normal hopper/torch/trapdoor stack
+        // look "missing". Fall back to the neutral placement item only after
+        // the exact lookup in the same slot range failed.
+        if (!neutralWant.isNull()
+            && (exactWant.isNull() || neutralWant.getIdAux() != exactWant.getIdAux())) {
+            if (auto neutral = findByIdentity(begin, end, neutralWant);
+                neutral.slot >= 0) {
+                return neutral;
+            }
+        }
+        return {-1, nullptr};
+    };
+
+    if (auto hotbar = findCompatible(0, kHotbarSlots); hotbar.slot >= 0) {
+        return hotbar;
+    }
+    if (auto backpack = findCompatible(kHotbarSlots, kInventorySlots);
+        backpack.slot >= 0) {
+        return backpack;
     }
     return {-1, nullptr};
 }
@@ -355,21 +376,38 @@ ItemFind findItemSlot(InventorySnapshot const& snapshot, Block const& block,
         return best;
     }
 
-    auto findByIdAux = [&](ItemStack const& want) -> ItemFind {
+    auto const findByIdAux = [&](ItemStack const& want, int begin, int end) -> ItemFind {
         if (want.isNull()) return {-1, nullptr};
         auto const [first, last] = snapshot.equal_range(want.getIdAux());
+        ItemFind best{-1, nullptr};
         for (auto it = first; it != last; ++it) {
-            if (it->second.item->getIdAux() == want.getIdAux()) return it->second;
+            auto const& candidate = it->second;
+            if (!candidate.item || candidate.slot < begin || candidate.slot >= end) continue;
+            if (candidate.item->getIdAux() != want.getIdAux()) continue;
+            if (best.slot < 0 || candidate.slot < best.slot) best = candidate;
+        }
+        return best;
+    };
+    auto const findCompatible = [&](int begin, int end) -> ItemFind {
+        if (auto exact = findByIdAux(exactWant, begin, end); exact.slot >= 0) return exact;
+        if (!neutralWant.isNull()
+            && (exactWant.isNull() || neutralWant.getIdAux() != exactWant.getIdAux())) {
+            if (auto neutral = findByIdAux(neutralWant, begin, end);
+                neutral.slot >= 0) {
+                return neutral;
+            }
         }
         return {-1, nullptr};
     };
 
-    auto exact = findByIdAux(exactWant);
-    if (exact.slot >= 0) return exact;
-    if (!neutralWant.isNull()
-        && (exactWant.isNull() || neutralWant.getIdAux() != exactWant.getIdAux())) {
-        auto neutral = findByIdAux(neutralWant);
-        if (neutral.slot >= 0) return neutral;
+    // Same hotbar-first rule as single-cell Easy Place: an existing hotbar
+    // stack avoids a server inventory exchange and its retry floor.
+    if (auto hotbar = findCompatible(0, kHotbarSlots); hotbar.slot >= 0) {
+        return hotbar;
+    }
+    if (auto backpack = findCompatible(kHotbarSlots, kInventorySlots);
+        backpack.slot >= 0) {
+        return backpack;
     }
     return {-1, nullptr};
 }
@@ -380,6 +418,10 @@ ItemFind findItemSlot(InventorySnapshot const& snapshot, Block const& block,
 // (unlike a direct container mutation, which the net manager reverts).
 // True means a packet reached the sender call, not server acceptance/apply.
 bool sendInventorySwap(int fromSlot, int toSlot, ItemStack const& fromItem, ItemStack const& toItem) {
+    // A continuation runs after an applied inventory packet. It may place the
+    // material that just arrived, but it must never start another exchange from
+    // inside the packet handler. The next normal game tick is the fallback.
+    if (tEventResumeActive) return false;
     auto transaction = ComplexInventoryTransaction::fromType(
         ComplexInventoryTransaction::Type::NormalTransaction, InventoryTransaction{}
     );
@@ -401,12 +443,58 @@ bool sendInventorySwap(int fromSlot, int toSlot, ItemStack const& fromItem, Item
     return true;
 }
 
+// Round 7: how many hotbar slots carry the same combined item identity. Used
+// only to prefer a lossless eviction when the hotbar is full: evicting one copy
+// leaves another copy still in the bar, so the set of distinct held materials
+// does not shrink. A backpack copy does not count, because moving the hotbar
+// stack next to it would remove that material from the bar. This never changes
+// placement identity matching.
+int hotbarCopyCount(Player& player, ItemStack const& item) {
+    if (item.isNull()) return 0;
+    auto& inventory = player.getInventory();
+    int copies = 0;
+    for (int slot = 0; slot < kHotbarSlots; ++slot) {
+        auto const& other = inventory.getItem(slot);
+        if (!other.isNull() && other.getIdAux() == item.getIdAux()) ++copies;
+    }
+    return copies;
+}
+
+// Round 7: tools, weapons, armor, food, buckets, projectiles and utility items
+// are not Easy Place building materials. A completely full hotbar must never
+// push one of these into the backpack while a block stack could be evicted
+// instead. The classification is read-only. A descriptor that resolves a real
+// Block is always a building candidate; an unresolved descriptor is protected
+// (falls back to the old held-slot behaviour) rather than guessed as evictable.
+bool isNonBuildingHotbarItem(ItemStack const& item) {
+    if (item.isNull()) return true;
+    auto const descriptor = item.getDescriptor();
+    if (descriptor.getBlock()) return false;
+    Item const* const definition = descriptor.getItem();
+    if (!definition) return true;
+    return definition->isDamageable() || definition->isFood()
+        || definition->isBucket() || definition->isThrowable()
+        || definition->isDye() || definition->isFertilizer()
+        || definition->isPattern();
+}
+
 // Pick which hotbar slot a backpack item should swap into. Prefer an empty slot
 // so the player's held items are never evicted, and so two materials never
-// thrash through a single slot 窶・each lands in its own empty slot and stays
-// there (next tick it is already in the bar, no further swap). Only when the
-// hotbar is completely full do we fall back to the currently selected slot.
-int chooseHotbarSwapTarget(Player& player) {
+// thrash through a single slot: each lands in its own empty slot and stays
+// there (next tick it is already in the bar, no further swap).
+//
+// Round 7: when ordinary Easy Place has to use a completely full hotbar, the
+// old fallback always used the selected slot. That slot normally holds the
+// material just placed, so alternating materials swapped each other in and out
+// of it on every block. Ordinary Easy prefers, in order: a duplicate building
+// stack (evicting it removes no distinct kind), then the least recently used
+// non-selected building stack, then a duplicated non-building item, then the
+// selected slot. A unique tool/food/bucket is never evicted while the held
+// building stack can be reused. Range/manual/high-speed modes keep the previous
+// selected-slot fallback because round 7 must not change them. The chosen slot
+// is recorded so consecutive newly introduced materials fan out over the bar
+// instead of reusing one slot.
+int chooseHotbarSwapTarget(Player& player, bool preferRecentFreeSlot) {
     auto& inventory = player.getInventory();
     // An empty selected slot avoids a second selected-slot round trip.
     auto const selected = player.getSelectedItemSlot();
@@ -415,7 +503,42 @@ int chooseHotbarSwapTarget(Player& player) {
     for (int slot = 0; slot < kHotbarSlots; ++slot) {
         if (inventory.getItem(slot).isNull()) return slot;
     }
-    return player.getSelectedItemSlot();
+    if (!preferRecentFreeSlot) return selected;
+    int losslessSlot = -1;
+    int otherSlot = -1;
+    int duplicateToolSlot = -1;
+    std::uint64_t losslessUsed = 0;
+    std::uint64_t otherUsed = 0;
+    std::uint64_t duplicateToolUsed = 0;
+    for (int slot = 0; slot < kHotbarSlots; ++slot) {
+        if (slot == selected) continue;
+        auto const& item = inventory.getItem(slot);
+        if (item.isNull()) continue;
+        auto const used = placementState().hotbarSlotUsedAt(slot);
+        bool const duplicate = hotbarCopyCount(player, item) >= 2;
+        if (!isNonBuildingHotbarItem(item)) {
+            if (duplicate) {
+                if (losslessSlot < 0 || used < losslessUsed) {
+                    losslessSlot = slot;
+                    losslessUsed = used;
+                }
+            } else if (otherSlot < 0 || used < otherUsed) {
+                otherSlot = slot;
+                otherUsed = used;
+            }
+        } else if (duplicate) {
+            // Only a duplicated tool is lossless enough to evict; a unique tool
+            // is never preferred over the held building stack.
+            if (duplicateToolSlot < 0 || used < duplicateToolUsed) {
+                duplicateToolSlot = slot;
+                duplicateToolUsed = used;
+            }
+        }
+    }
+    if (losslessSlot >= 0) return losslessSlot;
+    if (otherSlot >= 0) return otherSlot;
+    if (duplicateToolSlot >= 0) return duplicateToolSlot;
+    return selected;
 }
 
 // As soon as a server-synchronized transfer is sent to a spare empty hotbar
@@ -423,12 +546,18 @@ int chooseHotbarSwapTarget(Player& player) {
 // the server's inventory echo to select it incurs a second network hop for
 // the selected-slot update. Never place from the still-empty slot here:
 // the normal tick code waits for the actual inventory after-image first.
-// Full-hotbar swaps already target the selected slot; keep that untouched.
-void preselectPendingEmptyHotbarSlot(Player& player,int hotbarSlot) {
+// A full-hotbar exchange targets an occupied slot, so it is selected on the
+// confirmed placement tick instead (same tick as the placement, not an extra
+// tick). Round 4 uses the verified PlayerInventory::selectSlot path: the plain
+// Player::setSelectedSlot setter can silently do nothing on 26.60, which made
+// the preselection a no-op and delayed the placement by an equipment round trip.
+bool selectActualHotbarSlot(LocalPlayer& player, int slot);
+
+void preselectPendingEmptyHotbarSlot(LocalPlayer& player,int hotbarSlot) {
     if(hotbarSlot<0 || hotbarSlot>=kHotbarSlots
         || hotbarSlot==player.getSelectedItemSlot())return;
     if(!player.getInventory().getItem(hotbarSlot).isNull())return;
-    player.setSelectedSlot(hotbarSlot);
+    (void)selectActualHotbarSlot(player,hotbarSlot);
 }
 
 // The canonical selected-slot field is PlayerInventory::mSelected (the
@@ -484,27 +613,196 @@ void setBurstPacketItemCount(Stack& stack, int count) {
 int swapAux(ItemStack const& stack) {
     return stack.isNull() ? -1 : stack.getIdAux();
 }
-bool canSendAnotherInventorySwap(Player& player, std::uint64_t now) {
-    auto& state=placementState();
-    if (auto const receipt=state.pendingInventorySwap()) {
-        auto const& inventory=player.getInventory();
-        auto const& source=inventory.getItem(receipt->sourceSlot);
-        auto const& target=inventory.getItem(receipt->targetSlot);
-        bool const observed = now > receipt->issuedAt
-            && swapAux(source)==receipt->outgoingAux
-            && swapCount(source)==receipt->outgoingCount
-            && swapAux(target)==receipt->incomingAux
-            && swapCount(target)==receipt->incomingCount;
-        if (!observed && now < receipt->retryAt) return false;
-        state.clearInventorySwap();
-        state.setNextSwapAt(0);
+template <class Stack>
+std::string swapUserData(Stack const& stack) {
+    if constexpr (requires { stack.mUserData; })
+        return stack.mUserData ? stack.mUserData->toSnbt() : std::string{};
+    else return stack.userData; // Explicit portable identity boundary.
+}
+template <class Stack>
+std::uint32_t swapBlockId(Stack const& stack) {
+    return stack.mBlock ? static_cast<std::uint32_t>(stack.mBlock->mNetworkId) : 0U;
+}
+template <class Stack>
+std::pair<int, int> swapNetIdentity(Stack const& stack) {
+    if constexpr (requires { stack.mNetIdVariant; }) {
+        auto const& variant = stack.mNetIdVariant.get().mVariant.get();
+        return {static_cast<int>(variant.index()),
+            std::visit([](auto const& id) { return static_cast<int>(id.mRawId); }, variant)};
+    } else return {0, stack.netId}; // Never creates/rewrites a net ID.
+}
+// Normal client-owned Legacy transaction. Never alter a server-authoritative response.
+// A real client legacy scope owns the exchange; no synthetic packet or net ID.
+#ifndef LHOLO_FIXTURE_NATIVE_SWAP
+bool tryNativePredictedSwap(LocalPlayer& player, int sourceSlot, int targetSlot) {
+    namespace qa = detail::native_inventory_swap;
+    if (!qa::nativeSwapEnabled(player) || qa::failed || qa::capturing || tEventResumeActive || sourceSlot < 9 || sourceSlot >= 36
+        || targetSlot < 0 || targetSlot >= 9) return false;
+    auto* base = player.mItemStackNetManager.get();
+    auto& tx = player.mTransactionManager.get();
+    if (!base || !base->mIsEnabled || !base->mIsClientSide || tx.mCurrentTransaction.get()) return false;
+    auto* manager = static_cast<ItemStackNetManagerClient*>(base);
+    if (manager->mRequest.get()) return false;
+    auto& inventory = player.getInventory();
+    ItemStack incoming = inventory.getItem(sourceSlot);
+    ItemStack outgoing = inventory.getItem(targetSlot);
+    if (incoming.isNull()) return false;
+    auto client = ll::service::getClientInstance();
+    if (!client || client->getLocalPlayer() != &player) return false;
+    auto& log = LHolo::getInstance().getSelf().getLogger();
+    auto started = std::chrono::steady_clock::now();
+    struct Capture { Capture(){qa::capturing=true;qa::normalSends=0;} ~Capture(){qa::capturing=false;} } capture;
+    bool touched = false;
+    try {
+        {
+            auto scope = base->_tryBeginClientLegacyTransactionRequest();
+            if (!base->mLegacyTransactionRequestId->mRawId) {
+                // No slot was written yet, so this is a refusal, not an
+                // ambiguous exchange: report it and leave placement usable.
+                log.warn("ZERO_SWAP no native legacy scope; request refused before mutation");
+                return false;
+            }
+            touched = true;
+            inventory.$setItem(sourceSlot, outgoing);
+            inventory.$setItem(targetSlot, incoming);
+            if (tx.mCurrentTransaction.get()) player.updateInventoryTransactions();
+        }
+        auto equal = [](ItemStack const& a, ItemStack const& b) {
+            if (a.isNull() || b.isNull()) return a.isNull() && b.isNull();
+            return a.matchesItem(b) && swapCount(a)==swapCount(b) && swapUserData(a)==swapUserData(b);
+        };
+        bool const image = equal(inventory.getItem(sourceSlot),outgoing) && equal(inventory.getItem(targetSlot),incoming);
+        bool const ready = image && qa::normalSends==1 && !tx.mCurrentTransaction.get();
+        log.debug("ZERO_SWAP source={} target={} normalSends={} localImage={} ready={} us={}", sourceSlot,targetSlot,qa::normalSends,image,ready,
+            std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-started).count());
+        if (!ready) { qa::failed = true; log.warn("Native inventory exchange uncertain; placement paused until restart"); return false; }
+        qa::awaitingPlace = true;
+        return true;
+    } catch (...) {
+        qa::failed = true;
+        log.warn("Native inventory exchange exception; placement paused until restart; touched={}",touched);
+        return false;
     }
-    return now >= state.nextSwapAt();
+}
+#endif
+// Strict target proof for event/same-tick continuation. Normal tick reconciliation
+// retains the established consumed/moved-stack semantics below. A mismatching
+// net ID may be legitimate server reassignment: it waits for the normal tick,
+// never substitutes a guessed ID. Source partial images are diagnostic, not ACKs.
+bool exactResumeTarget(Player& player, detail::InventorySwapReceipt const& receipt,
+                       std::uint64_t now) {
+    using R = telemetry::SwapReason;
+    auto reason = [&](R r) { telemetry::swapPhases().reason(receipt.serial, r); };
+    if (!receipt.exactIdentityCaptured) {
+        reason(R::MissingIdentity);
+        return false;
+    }
+    if (now < receipt.issuedAt || receipt.sourceSlot < kHotbarSlots
+        || receipt.sourceSlot >= kInventorySlots || receipt.targetSlot < 0
+        || receipt.targetSlot >= kHotbarSlots) return false;
+    auto const& inventory = player.getInventory();
+    auto const& source = inventory.getItem(receipt.sourceSlot);
+    auto const& target = inventory.getItem(receipt.targetSlot);
+    if (swapAux(source) != receipt.outgoingAux) reason(R::SourceIdentity);
+    else if (swapCount(source) != receipt.outgoingCount) reason(R::SourceCount);
+    bool valid = true;
+    if (target.isNull() || target.getId() != receipt.incomingItemId
+        || swapAux(target) != receipt.incomingAux
+        || target.getAuxValue() != receipt.incomingItemAux
+        || swapBlockId(target) != receipt.incomingBlockId
+        || swapUserData(target) != receipt.incomingUserData) {
+        reason(R::TargetIdentity); valid = false;
+    }
+    if (swapCount(target) != receipt.incomingCount) {
+        reason(R::TargetCount); valid = false;
+    }
+    if (receipt.exactIdentityCaptured
+        && swapNetIdentity(target) != std::pair{receipt.incomingNetKind, receipt.incomingNetId}) {
+        reason(R::TargetNetId); valid = false;
+    }
+    if (valid) telemetry::swapPhases().mark(receipt.serial, telemetry::SwapPhase::AfterImage, now);
+    return valid;
+}
+// Read-only proof that a server-synchronized exchange is reflected locally.
+// The target may legitimately differ from the original incoming count if part
+// of that stack was already placed/consumed, so exact incoming equality is not
+// required once the target no longer holds the outgoing stack.
+bool inventorySwapAfterImage(Player& player,
+                             detail::InventorySwapReceipt const& receipt,
+                             std::uint64_t now, bool trustTargetAfterImage) {
+    // The receipt's before-image is captured when the packet is sent. Equal
+    // timestamps are legitimate for a local/integrated apply that completes
+    // synchronously; matching the live stack still authorizes the continuation.
+    if (now < receipt.issuedAt) return false;
+    auto const& inventory=player.getInventory();
+    auto const& source=inventory.getItem(receipt.sourceSlot);
+    auto const& target=inventory.getItem(receipt.targetSlot);
+    bool const sourceHasOutgoing = swapAux(source)==receipt.outgoingAux
+        && swapCount(source)==receipt.outgoingCount;
+    bool const targetStillOutgoing = swapAux(target)==receipt.outgoingAux
+        && swapCount(target)==receipt.outgoingCount;
+    bool const targetHasIncoming = swapAux(target)==receipt.incomingAux
+        && swapCount(target)>=1;
+    // Ordinary Easy may also accept the target after-image alone: before the
+    // request that slot could not hold the incoming identity (findItemSlot
+    // would have used that hotbar stack instead of asking for an exchange).
+    // Requiring the source stack too forced a full retry-floor wait when the
+    // player moved the evicted stack. The other placement modes retain the
+    // stricter two-slot proof. This rests on the NormalTransaction being
+    // applied atomically server-side: a local partial image is reconciled by
+    // the next authoritative inventory sync, and the 200 ms floor still covers
+    // a request that never applied.
+    return (trustTargetAfterImage && targetHasIncoming)
+        || (sourceHasOutgoing && (targetHasIncoming || !targetStillOutgoing));
+}
+
+enum class PendingInventorySwap { None, Waiting, Settled };
+
+// A receipt and its retry floor are one unit: the 200 ms floor exists only
+// while the request is unconfirmed. Reconcile the receipt at every eligible
+// tick instead of only when the next exchange is requested. Previously, once a
+// completed exchange was followed by the incoming stack being used up (or the
+// evicted source stack being moved), neither after-image could corroborate it
+// any more; the stale floor then delayed the *next* material by up to 200 ms
+// even though the exchange itself had completed long before. A genuinely
+// in-flight or rejected request still returns Waiting and keeps the floor.
+PendingInventorySwap reconcilePendingInventorySwap(
+    Player& player, std::uint64_t now, bool trustTargetAfterImage
+) {
+    auto& state=placementState();
+    auto const receipt=state.pendingInventorySwap();
+    if (!receipt) return PendingInventorySwap::None;
+    if (!inventorySwapAfterImage(player,*receipt,now,trustTargetAfterImage)
+        && now < receipt->retryAt) {
+        return PendingInventorySwap::Waiting;
+    }
+    // Completed, or the bounded retry window expired. Clearing the receipt also
+    // clears its scheduling floor, so neither outcome can delay a later swap.
+    state.clearInventorySwap();
+    return PendingInventorySwap::Settled;
+}
+
+bool canSendAnotherInventorySwap(Player& player, std::uint64_t now,
+                                 bool trustTargetAfterImage) {
+    if (reconcilePendingInventorySwap(player,now,trustTargetAfterImage)
+        == PendingInventorySwap::Waiting) return false;
+    return now >= placementState().nextSwapAt();
 }
 detail::InventorySwapReceipt makeSwapReceipt(int sourceSlot, int targetSlot,
     ItemStack const& incoming, ItemStack const& outgoing, std::uint64_t now) {
-    return {sourceSlot,targetSlot,swapAux(incoming),swapCount(incoming),
-        swapAux(outgoing),swapCount(outgoing),now,now+kSwapRetryMs};
+    detail::InventorySwapReceipt receipt{};
+    receipt.sourceSlot = sourceSlot; receipt.targetSlot = targetSlot;
+    receipt.incomingAux = swapAux(incoming); receipt.incomingCount = swapCount(incoming);
+    receipt.outgoingAux = swapAux(outgoing); receipt.outgoingCount = swapCount(outgoing);
+    receipt.issuedAt = now; receipt.retryAt = now + kSwapRetryMs;
+    receipt.incomingItemId = incoming.getId();
+    receipt.incomingItemAux = incoming.getAuxValue();
+    receipt.incomingBlockId = swapBlockId(incoming);
+    receipt.incomingUserData = swapUserData(incoming);
+    auto const net = swapNetIdentity(incoming);
+    receipt.incomingNetKind = net.first; receipt.incomingNetId = net.second;
+    receipt.exactIdentityCaptured = true;
+    return receipt;
 }
 
 // A projected ghost cell the player aims at: the cell itself, the real block
@@ -519,7 +817,101 @@ struct ProjectionTarget {
     std::optional<detail::PlacementInteractionAngles> interactionRotation{};
     bool requireNativeRotationSync{}; // fail-closed stairs; never spoof movement/head
     bool floorBand{}; // geometry only; the same executor sends wall and floor cells
+    detail::NativeOrientationClass orientationClass{detail::NativeOrientationClass::Unknown};
+    bool itemSpecificPrediction{};
 };
+
+// Capture value-only continuation context for the exchange that has just been
+// sent. No engine pointer is retained: the event path re-reads the local player,
+// live inventory, projection ray and mode before dispatching anything.
+void armInventoryResume(Player& player, ProjectionTarget const& target,
+                        detail::InventorySwapReceipt const& receipt,
+                        bool ordinaryEasy) {
+    // Range/Manual/Fast Easy keep the original next-tick fallback. Capturing a
+    // ticket for them would only leave unreachable transient state behind.
+    if (!ordinaryEasy) return;
+    if (receipt.serial == 0 || !target.block) return;
+    detail::InventoryResumeTicket ticket{};
+    ticket.serial = receipt.serial;
+    ticket.sourceSlot = receipt.sourceSlot;
+    ticket.targetSlot = receipt.targetSlot;
+    ticket.incomingAux = receipt.incomingAux;
+    ticket.incomingCount = receipt.incomingCount;
+    ticket.issuedAt = receipt.issuedAt;
+    ticket.expiresAt = receipt.issuedAt + kInventoryResumeExpiryMs;
+    ticket.dimension = player.getDimensionId();
+    ticket.mode = static_cast<std::uint8_t>(placementState().placementMode());
+    ticket.playerRuntimeId = static_cast<std::uint64_t>(player.getRuntimeID());
+    ticket.aimCell = packBlockPos(target.cell);
+    ticket.aimRuntimeId = target.block->mNetworkId;
+    ticket.hasAim = true;
+    ticket.ordinaryEasy = ordinaryEasy;
+    ticket.inputEpoch = placementState().manualInputEpoch();
+    ticket.expectedSelectedSlot = player.getSelectedItemSlot();
+    ticket.proof = receipt;
+    telemetry::swapPhases().begin(receipt.serial, receipt.issuedAt, receipt.sourceSlot, receipt.targetSlot);
+    placementState().armInventoryResume(ticket);
+}
+
+bool sameResumeAim(
+    detail::InventoryResumeTicket const& ticket, ProjectionTarget const& target
+) {
+    return ticket.hasAim && target.block
+        && packBlockPos(target.cell) == ticket.aimCell
+        && target.block->mNetworkId == ticket.aimRuntimeId;
+}
+
+// Re-read every live fact after the native packet handler returned. A received
+// packet is not evidence; the matching receipt and the actual local slot image
+// are. This never clears the receipt on a partial/short image so a later packet
+// for the other slot can still complete the proof.
+std::optional<detail::InventoryResumeTicket> confirmInventoryResume(
+    Player& player, std::uint64_t now, std::uint64_t expectedSerial = 0
+) {
+    auto& state = placementState();
+    auto const receipt = state.pendingInventorySwap();
+    auto const ticket = state.inventoryResumeTicket();
+    if (!receipt || !ticket || receipt->serial != ticket->serial
+        || (expectedSerial && ticket->serial != expectedSerial)) {
+        telemetry::count(telemetry::Event::ResumeSerialMismatch);
+        state.clearInventoryResume();
+        return std::nullopt;
+    }
+    if (!ticket->ordinaryEasy || !ticket->hasAim) {
+        telemetry::count(telemetry::Event::InventoryResumeCanceled);
+        state.clearInventoryResume();
+        return std::nullopt;
+    }
+    if (now > ticket->expiresAt) {
+        telemetry::count(telemetry::Event::ResumeExpired);
+        telemetry::count(telemetry::Event::InventoryResumeCanceled);
+        state.clearInventorySwap();
+        return std::nullopt;
+    }
+    auto client = ll::service::getClientInstance();
+    if (!client || client->getLocalPlayer() != &player
+        || !client->isInGameInputEnabled() || structure::isGuiVisible()
+        || static_cast<std::uint8_t>(state.placementMode()) != ticket->mode
+        || player.getDimensionId() != ticket->dimension
+        || static_cast<std::uint64_t>(player.getRuntimeID()) != ticket->playerRuntimeId
+        || state.manualInputEpoch() != ticket->inputEpoch
+        || player.getSelectedItemSlot() != ticket->expectedSelectedSlot
+        || state.aimSelection().userOwned) {
+        telemetry::swapPhases().reason(ticket->serial, telemetry::SwapReason::Owner);
+        telemetry::count(telemetry::Event::ResumeOwnerChanged);
+        telemetry::count(telemetry::Event::InventoryResumeCanceled);
+        state.clearInventoryResume();
+        return std::nullopt;
+    }
+    if (!exactResumeTarget(player, *receipt, now)) {
+        telemetry::swapPhases().reason(ticket->serial, telemetry::SwapReason::Partial);
+        telemetry::count(telemetry::Event::ResumePartialImage);
+        return std::nullopt;
+    }
+    telemetry::count(telemetry::Event::InventoryResumeReady);
+    telemetry::swapPhases().mark(ticket->serial, telemetry::SwapPhase::Ready, now);
+    return *ticket;
+}
 
 // Which face of a cell points most along the given (unit) direction.
 uchar faceToward(Vec3 const& v) {
@@ -579,7 +971,8 @@ std::optional<ProjectionTarget> findProjectionTarget(
     float        maxDist,
     int          columnDepth = 1,
     bool         floorBandEnabled = false,
-    std::vector<BlockPos> const* skippedFloorCells = nullptr
+    std::vector<BlockPos> const* skippedFloorCells = nullptr,
+    bool         pickMode = false
 ) {
     auto const rayOrigin = projection::detail::checkedVoxelRayOrigin(
         {origin.x, origin.y, origin.z}, {dir.x, dir.y, dir.z}, maxDist);
@@ -705,6 +1098,20 @@ std::optional<ProjectionTarget> findProjectionTarget(
             // target the cell the camera itself is standing in.
             BlockPos const neighbor = neighborOf(cell, entryFace);
             auto const query = projection::queryPlacementProjection(player, neighbor);
+            if (pickMode) {
+                // Creative pick: only the ghost face the crosshair actually
+                // sees. No floor-band expansion, hidden column, recent-cell
+                // suppression or support search may redirect the pick.
+                if (neighbor != originCell && query.block && query.missing) {
+                    Vec3 const center{
+                        static_cast<float>(neighbor.x) + 0.5f,
+                        static_cast<float>(neighbor.y) + 0.5f,
+                        static_cast<float>(neighbor.z) + 0.5f};
+                    return ProjectionTarget{
+                        neighbor, cell, entryFace, query.block, center};
+                }
+                break;
+            }
             if (neighbor != originCell && query.block && query.missing) {
                 if (floorBandEnabled
                     && (entryFace == static_cast<uchar>(Facing::Name::Up) || dir.y < -0.2f)
@@ -741,6 +1148,19 @@ std::optional<ProjectionTarget> findProjectionTarget(
         }
         auto const query = projection::queryPlacementProjection(player, cell);
         if (!query.block || !query.missing) continue;
+        if (pickMode) {
+            // The camera's own cell is never a pick target; the first visible
+            // ghost beyond it is. No floor band or column scan is allowed.
+            if (cell != originCell) {
+                Vec3 const center{
+                    static_cast<float>(cell.x) + 0.5f,
+                    static_cast<float>(cell.y) + 0.5f,
+                    static_cast<float>(cell.z) + 0.5f};
+                return ProjectionTarget{
+                    cell, cell, entryFace, query.block, center};
+            }
+            continue;
+        }
         if (floorBandEnabled
             && (entryFace == static_cast<uchar>(Facing::Name::Up) || dir.y < -0.2f)
             && isFloorAnchor(cell))
@@ -760,6 +1180,171 @@ std::optional<ProjectionTarget> findProjectionTarget(
 bool isFastOpaquePlacementCandidate(Block const& block);
 bool canNativeBurstPlace(ProjectionTarget const& target);
 
+// These are defined below the send path. A GameMode::buildBlock call is only
+// safe when the clicked support face is both in reach and actually visible from
+// the eye; a hidden or synthetic support is routed to the explicit-use shape.
+bool placementPathVisible(
+    BlockSource& region,
+    Vec3 const& eye,
+    Vec3 const& clickPos,
+    BlockPos const& cell,
+    BlockPos const& support
+);
+
+// A portable trait: the fixture's item model has no mBlock member, while the
+// real ItemStack does. The production check is "is this a block item"; the
+// fixture deliberately supplies the block-item boundary and tests the rest.
+template <class Stack>
+bool stackHoldsBlockItem(Stack const& stack) {
+    if constexpr (requires { stack.blockItem; }) return stack.blockItem;
+    else if constexpr (requires { stack.mBlock; }) return stack.mBlock != nullptr;
+    else return true;
+}
+
+template <class Stack>
+Block const* stackBlock(Stack const& stack) {
+    if constexpr (requires { stack.mBlock; }) return stack.mBlock;
+    else return nullptr;
+}
+
+// One route decision for every assisted mode. It deliberately does not look at
+// PlacementMode: Manual, Easy, EasyMulti and Range all use the same native
+// build route when the target is a normal vanilla interaction on a real,
+// visible support with the planned stack already selected. Otherwise the
+// caller uses the explicit-use route; this function never authorizes a second
+// action after a failed native call.
+bool canNativeBuildBlock(
+    LocalPlayer& player,
+    ProjectionTarget const& target,
+    int slot,
+    ItemStack const& planned,
+    bool selectionPlanned = false,
+    detail::NativeBuildReject* rejection = nullptr,
+    bool allowAnyPlannedBlock = false,
+    bool allowStableOrientation = false
+) {
+    auto& region = player.getDimensionBlockSource();
+    if (slot < 0 || slot >= kInventorySlots) {
+        if (rejection) *rejection = detail::NativeBuildReject::MissingItem;
+        return false;
+    }
+    auto const& live = player.getInventory().getItem(slot);
+    auto const eye = player.getEyePos();
+    auto const pickRange = player.getPickRange();
+
+    detail::NativeBuildConditions conditions{};
+    conditions.hasGameMode = player.mGameMode.get() != nullptr;
+    conditions.validFace = validFace(target.face);
+    conditions.cellIsAir = region.getBlock(target.cell).isAir();
+    conditions.hasRealSupport = target.at != target.cell
+        && !region.getBlock(target.at).isAir();
+    conditions.supportFaceMapsToCell = conditions.hasRealSupport
+        && neighborOf(target.at, target.face) == target.cell;
+    float const dx = target.clickPos.x - eye.x;
+    float const dy = target.clickPos.y - eye.y;
+    float const dz = target.clickPos.z - eye.z;
+    conditions.withinReach = std::isfinite(dx) && std::isfinite(dy)
+        && std::isfinite(dz) && std::isfinite(pickRange) && pickRange > 0.0f
+        && dx * dx + dy * dy + dz * dz <= pickRange * pickRange;
+    conditions.faceVisible = conditions.hasRealSupport
+        && conditions.supportFaceMapsToCell
+        && placementPathVisible(region, eye, target.clickPos,
+            target.cell, target.at);
+    conditions.itemPresent = !live.isNull() && swapCount(live) > 0;
+    conditions.itemIsBlock = stackHoldsBlockItem(live);
+    conditions.itemMatchesPlan = !planned.isNull()
+        && live.getIdAux() == planned.getIdAux();
+    conditions.slotSelected = selectionPlanned
+        || player.getSelectedItemSlot() == slot;
+    // buildBlock follows the vanilla interaction path: an interactive support
+    // (chest, hopper, repeater, ...) may be used instead of placing against it.
+    // The explicit-use route carries the intended placement click directly.
+    conditions.supportIsInteractive = conditions.hasRealSupport
+        && region.getBlock(target.at).getBlockType().isInteractiveBlock();
+    conditions.rotationIndependent = !target.interactionRotation
+        && !target.requireNativeRotationSync;
+    conditions.supportedBlockState = target.block
+        && canNativeBurstPlace(target);
+    if (allowStableOrientation
+        && target.orientationClass == detail::NativeOrientationClass::Stable) {
+        // QA-only immediate route: the current real rotation already
+        // reproduced the projected state under the actual item predictor.
+        conditions.rotationIndependent = true;
+    }
+    if (allowAnyPlannedBlock && target.block && target.at != target.cell
+        && !region.getBlock(target.at).isAir()) {
+        // A planned real-support interaction is supported by the native
+        // buildBlock path in QA mode even when it is not one of the historical
+        // opaque burst families. The exact hit/build context is supplied at
+        // the call, and the planner has already matched the full state.
+        conditions.supportedBlockState = true;
+    }
+    auto const reason = detail::nativeBuildRejection(conditions);
+    if (rejection) *rejection = reason;
+    return reason == detail::NativeBuildReject::None;
+}
+
+// Convert a validated plan into the portable request used by the native
+// context boundary and by the QA rotation queue. No game pointer survives in
+// the request; the executor revalidates every field against the live world.
+detail::NativeBuildRequest makeNativeBuildRequest(
+    LocalPlayer& player,
+    ProjectionTarget const& target,
+    int slot,
+    ItemStack const& item
+) {
+    auto const& region = player.getDimensionBlockSource();
+    auto const& state = placementState();
+    detail::NativeBuildRequest request{};
+    request.cellX = target.cell.x;
+    request.cellY = target.cell.y;
+    request.cellZ = target.cell.z;
+    request.supportX = target.at.x;
+    request.supportY = target.at.y;
+    request.supportZ = target.at.z;
+    request.clickX = target.clickPos.x;
+    request.clickY = target.clickPos.y;
+    request.clickZ = target.clickPos.z;
+    request.face = target.face;
+    request.slot = slot;
+    request.itemId = item.getId();
+    request.itemAux = item.getAuxValue();
+    request.itemCount = swapCount(item);
+    request.ghostRuntimeId = target.block ? target.block->mNetworkId : 0U;
+    request.supportNetworkId = region.getBlock(target.at).mNetworkId;
+    request.cellKey = static_cast<std::uint64_t>(packBlockPos(target.cell));
+    request.inputEpoch = state.manualInputEpoch();
+    request.ownerEpoch = state.manualInputEpoch();
+    request.requestedAt = GetTickCount64();
+    request.inventorySwapSerial = tSwapTraceSerial;
+    request.expiresAt = request.requestedAt + 500;
+    request.dimension = static_cast<int>(player.getDimensionId());
+    request.rotationRequired = target.requireNativeRotationSync
+        || target.interactionRotation.has_value();
+    if (target.interactionRotation) {
+        request.pitch = target.interactionRotation->pitch;
+        request.yaw = target.interactionRotation->yaw;
+    } else {
+        auto const& rotation = player.getRotation();
+        request.pitch = rotation.x;
+        request.yaw = rotation.y;
+    }
+    request.orientation = target.orientationClass;
+    request.route = detail::qaRotationRoute();
+    if (request.route == detail::NativeRotationRoute::Stable
+        && target.orientationClass != detail::NativeOrientationClass::Stable) {
+        // Stable is never silently promoted to an unproven immediate action.
+        request.route = detail::NativeRotationRoute::FixedTwoPrime;
+    }
+    request.mode = static_cast<std::uint8_t>(state.placementMode());
+    return request;
+}
+
+bool nativeBuildSucceeded(detail::NativeBuildResult const& result) noexcept {
+    return result.submitted || result.sendObserved || result.localApplied;
+}
+
+
 // BDS item-use lifecycle staging. Vanilla 1.26.51 captures pair a
 // StartItemUseOn action with ItemUse and send StopItemUseOn ~150ms later.
 // The older direct inventory transaction remains the default for 1/tick.
@@ -770,6 +1355,8 @@ struct PendingBdsItemUseStop {
     ActorRuntimeID runtimeId;
     LocalPlayer* player;
     Level* level;
+    int dimension;
+    std::uint64_t sessionEpoch;
     std::uint64_t stopAt;
 };
 std::vector<PendingBdsItemUseStop> gPendingBdsStops;
@@ -792,7 +1379,9 @@ void flushPendingBdsUseStops(LocalPlayer& player, PacketSender& sender) {
     for (auto it = gPendingBdsStops.begin(); it != gPendingBdsStops.end();) {
         // Never send an old world's stop action to the new world/session.
         if (it->player != &player || it->level != &player.getLevel()
-            || it->runtimeId != id) {
+            || it->runtimeId != id
+            || it->dimension != static_cast<int>(player.getDimensionId())
+            || it->sessionEpoch != placementState().placementSessionEpoch()) {
             it = gPendingBdsStops.erase(it);
         } else if (now >= it->stopAt) {
             sendBdsUseAction(sender,id,PlayerActionType::StopItemUseOn,
@@ -800,6 +1389,18 @@ void flushPendingBdsUseStops(LocalPlayer& player, PacketSender& sender) {
             it = gPendingBdsStops.erase(it);
         } else ++it;
     }
+}
+
+bool claimOrdinaryPlacementAction(LocalPlayer& player) {
+    auto& state = placementState();
+    // Explicit EasyMulti alone can burst; all other modes admit at most one
+    // native/legacy action per simulation tick, including event continuations.
+    if (state.easyMultiMode()) return true;
+    if (state.claimOrdinaryPlacementTick(
+            static_cast<std::uint64_t>(player.getLevel().getCurrentTick().tickID))) return true;
+    telemetry::swapPhases().reason(tSwapTraceSerial, telemetry::SwapReason::TickBudget);
+    telemetry::count(telemetry::Event::PlacementTickBudget);
+    return false;
 }
 
 detail::PlacementDispatchResult placeBlock(LocalPlayer& player, ProjectionTarget const& target, int slot, ItemStack const& item) {
@@ -813,38 +1414,146 @@ detail::PlacementDispatchResult placeBlock(LocalPlayer& player, ProjectionTarget
     auto& region = player.getDimensionBlockSource();
     if (!region.getBlock(target.cell).isAir()) return detail::PlacementDispatchResult::Rejected;
 
-    // Prefer the 26.60 native client placement path for experimental opaque
-    // Easy Place bursts. The previous handwritten multi-use ItemUse packets
-    // reported four submissions but BDS accepted only one, then waited for
-    // 500ms retry locks. GameMode::buildBlock is the same in-game placement
-    // entry point used by the Bedrock Baritone builder. It owns the selected
-    // item / inventory authority and wire serialization; never emit a second
-    // synthetic transaction as fallback after a native attempt.
-    // Manual, Range, oriented blocks and default 1/tick keep the old path.
-    bool const useNativeBuild = placementState().enabled()
-        && !placementState().manualMode() && !placementState().rangeEnabled()
-        && placementState().easyPlaceMaxPerTick() > 1
-        && !target.interactionRotation
-        && target.at != target.cell
-        && !region.getBlock(target.at).isAir()
-        && canNativeBurstPlace(target);
-    if (useNativeBuild) {
-        auto const& gameMode = player.mGameMode.get();
-        if (!gameMode) {
-            telemetry::count(telemetry::Event::NativeNoGameMode);
-            return detail::PlacementDispatchResult::Rejected;
+    // One native dispatch engine for Manual, ordinary Easy, EasyMulti and
+    // Range. In the normal build the route is a property of the target and the
+    // real selected stack: a normal vanilla interaction against a real,
+    // visible support is handed to GameMode::buildBlock. The explicit-use
+    // transaction remains a deterministic route for targets that need an exact
+    // click point, an air mPos or a proven event rotation. It is never a
+    // fallback after a native attempt.
+    //
+    // The QA-native build has a stricter contract: every assisted mode uses
+    // this same engine for every supported target, directional targets go
+    // through a genuine-input rotation queue, and any unsupported/unproven
+    // target fails closed with a logged reason instead of silently using the
+    // legacy ItemUse comparator.
+    bool const qaNative = detail::qaNativeOnly();
+    bool const qaLegacy = detail::qaLegacyComparator();
+    if (!qaLegacy) {
+        bool const stableOrientation =
+            target.orientationClass == detail::NativeOrientationClass::Stable;
+        bool const stableQaRoute =
+            detail::qaRotationRoute() == detail::NativeRotationRoute::Stable;
+        bool const rotationRequired = target.requireNativeRotationSync
+            || target.interactionRotation.has_value();
+        bool const immediateNative = !rotationRequired
+            || (qaNative && stableQaRoute && stableOrientation);
+        if (immediateNative) {
+            detail::NativeBuildReject nativeRejection{};
+            bool const nativeBuild = canNativeBuildBlock(
+                player, target, slot, item, /*selectionPlanned=*/false,
+                &nativeRejection, /*allowAnyPlannedBlock=*/qaNative,
+                /*allowStableOrientation=*/qaNative && stableOrientation);
+            if (nativeBuild) {
+                auto const request = makeNativeBuildRequest(player, target, slot, item);
+                if (!claimOrdinaryPlacementAction(player))
+                    return detail::PlacementDispatchResult::Rejected;
+                telemetry::count(telemetry::Event::NativeAttempt);
+                telemetry::swapPhases().mark(request.inventorySwapSerial, telemetry::SwapPhase::NativeAttempt, GetTickCount64());
+                detail::NativeBuildResult result{};
+                auto const invoked = app::invokeNativeCallback([&] {
+                    result = detail::nativeBuildWithContext(player, request, false);
+                }, [](char const* reason) noexcept {
+                    app::reportNativeCallbackFailure("native buildBlock", reason);
+                });
+                if (!invoked) {
+                    // GameMode or the sender can throw after the Place packet
+                    // was emitted. No result means uncertainty, not proof of
+                    // a no-send; lock only this cell against an immediate replay.
+                    markPlaced(target.cell,GetTickCount64());
+                    return detail::PlacementDispatchResult::Rejected;
+                }
+                telemetry::recordNativeSwapResult(request.inventorySwapSerial, result.submitted,
+                    result.localApplied, result.sendObserved, GetTickCount64());
+                telemetry::count(result.submitted
+                    ? telemetry::Event::NativeReturnedTrue
+                    : telemetry::Event::NativeReturnedFalse);
+                if (result.sendObserved) {
+                    telemetry::count(telemetry::Event::NativeSendObserved);
+                    telemetry::swapPhases().mark(tSwapTraceSerial, telemetry::SwapPhase::Send, GetTickCount64());
+                    if (tEventResumeActive)
+                        telemetry::count(telemetry::Event::ResumeNativeSendObserved);
+                }
+                if (result.localApplied && !result.submitted)
+                    telemetry::count(telemetry::Event::NativeLocalConfirm);
+                // A sender observation with neither native success nor local
+                // application is uncertain: reserve its cell, but never use
+                // it as progress for another action in this burst.
+                if (placementState().easyMultiMode() && result.sendObserved
+                    && !result.submitted && !result.localApplied) {
+                    markPlaced(target.cell, GetTickCount64());
+                    return detail::PlacementDispatchResult::Rejected;
+                }
+                if (!nativeBuildSucceeded(result)) {
+                    telemetry::count(telemetry::Event::NativeRejected);
+                    if (qaNative)
+                        LHolo::getInstance().getSelf().getLogger().info(
+                            "NATIVE_QA_REJECT cell=({},{},{}) mode={} reason=native-no-send",
+                            target.cell.x, target.cell.y, target.cell.z,
+                            static_cast<int>(placementState().placementMode()));
+                    return detail::PlacementDispatchResult::Rejected;
+                }
+                return result.submitted && result.sendObserved && result.localApplied
+                    ? detail::PlacementDispatchResult::NativeApplied
+                    : detail::PlacementDispatchResult::Sent; // Neither is a BDS acknowledgment
+            }
+            if (nativeRejection == detail::NativeBuildReject::NoGameMode) {
+                telemetry::count(telemetry::Event::NativeNoGameMode);
+                return detail::PlacementDispatchResult::Rejected;
+            }
+            if (qaNative) {
+                telemetry::count(telemetry::Event::NativeRejected);
+                LHolo::getInstance().getSelf().getLogger().info(
+                    "NATIVE_QA_FAIL_CLOSED cell=({},{},{}) support=({},{},{}) face={} "
+                    "orientation={} reason={} mode={}",
+                    target.cell.x, target.cell.y, target.cell.z,
+                    target.at.x, target.at.y, target.at.z,
+                    static_cast<int>(target.face),
+                    detail::nativeOrientationClassName(target.orientationClass),
+                    detail::nativeBuildRejectReason(nativeRejection),
+                    static_cast<int>(placementState().placementMode()));
+                return detail::PlacementDispatchResult::Rejected;
+            }
+        } else if (qaNative) {
+            bool const validRotationPlan = target.block
+                && target.at != target.cell
+                && !region.getBlock(target.at).isAir()
+                // Queued native buildBlock can invoke an interactive support;
+                // genuine sneaking equivalence has not been established.
+                && !region.getBlock(target.at).getBlockType().isInteractiveBlock()
+                && target.orientationClass != detail::NativeOrientationClass::Unknown
+                && target.orientationClass != detail::NativeOrientationClass::NoLegalCandidate
+                && target.orientationClass != detail::NativeOrientationClass::MissingPredictor;
+            if (!validRotationPlan) {
+                telemetry::count(telemetry::Event::NativeRejected);
+                LHolo::getInstance().getSelf().getLogger().info(
+                    "NATIVE_QA_FAIL_CLOSED cell=({},{},{}) orientation={} "
+                    "reason=no-rotation-plan mode={}",
+                    target.cell.x, target.cell.y, target.cell.z,
+                    detail::nativeOrientationClassName(target.orientationClass),
+                    static_cast<int>(placementState().placementMode()));
+                return detail::PlacementDispatchResult::Rejected;
+            }
+            auto const request = makeNativeBuildRequest(player, target, slot, item);
+            if (!detail::queueNativeBuild(request)) {
+                telemetry::count(telemetry::Event::NativeRejected);
+                LHolo::getInstance().getSelf().getLogger().info(
+                    "NATIVE_QA_FAIL_CLOSED cell=({},{},{}) orientation={} "
+                    "reason=rotation-queue-busy mode={}",
+                    target.cell.x, target.cell.y, target.cell.z,
+                    detail::nativeOrientationClassName(target.orientationClass),
+                    static_cast<int>(placementState().placementMode()));
+                return detail::PlacementDispatchResult::Rejected;
+            }
+            telemetry::count(telemetry::Event::NativeQueued);
+            return detail::PlacementDispatchResult::Queued;
         }
-        telemetry::count(telemetry::Event::NativeAttempt);
-        // The actual 26.60 LeviLamina virtual signature is
-        // (clicked support, face, HandSlot, isSimTick). No raw ABI casts.
-        bool const submitted = gameMode->buildBlock(
-            target.at, target.face, HandSlot::Mainhand, false
-        );
-        telemetry::count(submitted ? telemetry::Event::NativeReturnedTrue
-                                   : telemetry::Event::NativeReturnedFalse);
-        if (!submitted) return detail::PlacementDispatchResult::Rejected;
-        placementState().setNextPlaceAt(GetTickCount64() + kMinSendIntervalMs);
-        return detail::PlacementDispatchResult::Sent; // NOT a BDS acknowledgment
+    }
+    if (qaNative && !qaLegacy) {
+        // Defensive: the QA-native route must never fall through to the legacy
+        // comparator. Reaching here means the target was not proven native.
+        telemetry::count(telemetry::Event::NativeRejected);
+        return detail::PlacementDispatchResult::Rejected;
     }
 
     // Server-authoritative placement: build an ItemUseInventoryTransaction and
@@ -898,7 +1607,7 @@ detail::PlacementDispatchResult placeBlock(LocalPlayer& player, ProjectionTarget
                 player,target.cell,packBlockPos(target.cell),
                 target.block->mNetworkId,slot,item,angles.pitch,angles.yaw,
                 std::move(transactionBase),target.requireNativeRotationSync,
-                target.block->getTypeName().ends_with("_stairs"))) {
+                target.block->getTypeName().ends_with("_stairs"),tSwapTraceSerial)) {
             telemetry::count(telemetry::Event::NativeQueued);
             if(target.requireNativeRotationSync)
                 telemetry::count(telemetry::Event::StairQueued);
@@ -913,28 +1622,40 @@ detail::PlacementDispatchResult placeBlock(LocalPlayer& player, ProjectionTarget
     auto client = ll::service::getClientInstance();
     if (!client) return detail::PlacementDispatchResult::Rejected;
     auto& sender = client->getPacketSender();
+    if (!claimOrdinaryPlacementAction(player))
+        return detail::PlacementDispatchResult::Rejected;
     // Only the experimental 2..4/tick path changes the wire protocol.
     // A true vanilla start/use/stop action is more likely to be recognized by
     // BDS than extra independent ItemUse packets with no use lifecycle.
-    bool const bdsLifecycle = placementState().enabled()
+    bool const bdsLifecycle = placementState().easyMultiMode()
         && !placementState().manualMode() && !placementState().rangeEnabled()
         && placementState().easyPlaceMaxPerTick() > 1
         && (isFastOpaquePlacementCandidate(*target.block)
             || detail::isVanillaConnectivityPlacementBlock(target.block->getTypeName()));
     if (bdsLifecycle) {
         auto const id = player.getRuntimeID();
+        auto const sessionEpoch = placementState().placementSessionEpoch();
         // Reserve first so allocation cannot fail after Start reaches BDS.
         if (gPendingBdsStops.size() >= 32) return detail::PlacementDispatchResult::Rejected;
         gPendingBdsStops.reserve((std::max)(gPendingBdsStops.capacity(), std::size_t{32}));
+        // The sender can throw after an action crossed the transport. Reserve
+        // this cell before the first wire call so an uncertain use is not
+        // replayed on the next tick. Other cells remain immediately eligible.
+        markPlaced(target.cell,GetTickCount64());
         sendBdsUseAction(sender,id,PlayerActionType::StartItemUseOn,
             target.at,target.cell,static_cast<int>(target.face));
         // Keep the matching Stop even if forwarding the transaction raises.
         gPendingBdsStops.push_back({target.cell,id,&player,&player.getLevel(),
-            GetTickCount64()+kBdsItemUseStopDelayMs});
+            static_cast<int>(player.getDimensionId()),
+            sessionEpoch, GetTickCount64()+kBdsItemUseStopDelayMs});
+    } else {
+        // A failed/throwing forward is ambiguous, not proof that nothing was
+        // serialized. Lock this one cell before entering the send boundary.
+        markPlaced(target.cell,GetTickCount64());
     }
     sender.sendToServer(packet);
+    telemetry::swapPhases().mark(tSwapTraceSerial, telemetry::SwapPhase::Send, GetTickCount64());
     telemetry::count(telemetry::Event::PacketSent);
-    placementState().setNextPlaceAt(GetTickCount64() + kMinSendIntervalMs);
     return detail::PlacementDispatchResult::Sent;
 }
 
@@ -951,12 +1672,16 @@ void forEachClickCandidate(BlockPos const& cell, uchar sf, F&& fn) {
     case Facing::Name::Down:  fn(Vec3{cx + 0.5f, cy + 0.0f, cz + 0.5f}); break;
     case Facing::Name::Up:    fn(Vec3{cx + 0.5f, cy + 1.0f, cz + 0.5f}); break;
     case Facing::Name::North: fn(Vec3{cx + 0.5f, cy + 0.25f, cz + 0.0f});
+                              fn(Vec3{cx + 0.5f, cy + 0.50f, cz + 0.0f});
                               fn(Vec3{cx + 0.5f, cy + 0.75f, cz + 0.0f}); break;
     case Facing::Name::South: fn(Vec3{cx + 0.5f, cy + 0.25f, cz + 1.0f});
+                              fn(Vec3{cx + 0.5f, cy + 0.50f, cz + 1.0f});
                               fn(Vec3{cx + 0.5f, cy + 0.75f, cz + 1.0f}); break;
     case Facing::Name::West:  fn(Vec3{cx + 0.0f, cy + 0.25f, cz + 0.5f});
+                              fn(Vec3{cx + 0.0f, cy + 0.50f, cz + 0.5f});
                               fn(Vec3{cx + 0.0f, cy + 0.75f, cz + 0.5f}); break;
     case Facing::Name::East:  fn(Vec3{cx + 1.0f, cy + 0.25f, cz + 0.5f});
+                              fn(Vec3{cx + 1.0f, cy + 0.50f, cz + 0.5f});
                               fn(Vec3{cx + 1.0f, cy + 0.75f, cz + 0.5f}); break;
     default: break;
     }
@@ -971,6 +1696,60 @@ bool isWithinPlacementReach(PlacementContext const& context, Vec3 const& clickPo
     float const dy = clickPos.y - context.eye.y;
     float const dz = clickPos.z - context.eye.z;
     return dx * dx + dy * dy + dz * dz <= context.reachSquared;
+}
+
+// The explicit high-speed mode may inspect floor/column candidates that the
+// ordinary crosshair ray never visited. Before the native predictor is asked,
+// walk the actual voxels from the eye to the click point and reject a target
+// whose face is hidden behind an unrelated solid block. The target cell and
+// the clicked support are the only non-air cells the path may pass through.
+// Ordinary Easy Place keeps its visible-ray path unchanged.
+bool placementPathVisible(
+    BlockSource& region,
+    Vec3 const& eye,
+    Vec3 const& clickPos,
+    BlockPos const& cell,
+    BlockPos const& support
+) {
+    float const dx = clickPos.x - eye.x;
+    float const dy = clickPos.y - eye.y;
+    float const dz = clickPos.z - eye.z;
+    float const distance = std::sqrt(dx * dx + dy * dy + dz * dz);
+    if (!(distance > 0.0001f)) return true;
+    Vec3 const dir{dx / distance, dy / distance, dz / distance};
+    auto const origin = projection::detail::checkedVoxelRayOrigin(
+        {eye.x, eye.y, eye.z}, {dir.x, dir.y, dir.z}, distance);
+    if (!origin) return false;
+    auto const axisX = detail::voxelRayAxis(eye.x, (*origin)[0], dir.x);
+    auto const axisY = detail::voxelRayAxis(eye.y, (*origin)[1], dir.y);
+    auto const axisZ = detail::voxelRayAxis(eye.z, (*origin)[2], dir.z);
+    int x = (*origin)[0];
+    int y = (*origin)[1];
+    int z = (*origin)[2];
+    double tMaxX = axisX.nextBoundary;
+    double tMaxY = axisY.nextBoundary;
+    double tMaxZ = axisZ.nextBoundary;
+    for (int step = 0; step < 128; ++step) {
+        double tEnter;
+        if (tMaxX < tMaxY && tMaxX < tMaxZ) {
+            x += axisX.step;
+            tEnter = tMaxX;
+            tMaxX += axisX.delta;
+        } else if (tMaxY < tMaxZ) {
+            y += axisY.step;
+            tEnter = tMaxY;
+            tMaxY += axisY.delta;
+        } else {
+            z += axisZ.step;
+            tEnter = tMaxZ;
+            tMaxZ += axisZ.delta;
+        }
+        if (tEnter > static_cast<double>(distance) + 0.0001) return true;
+        BlockPos const visited{x, y, z};
+        if (visited == cell || visited == support) continue;
+        if (!region.getBlock(visited).isAir()) return false;
+    }
+    return false;
 }
 
 // Read a serialized Bedrock block-state value using the official Block API.
@@ -1046,7 +1825,13 @@ bool isFastOpaquePlacementCandidate(Block const& ghost) {
         return false;
     }
     auto const* states = placementSerializedStates(ghost);
-    if (!states) return false;
+    if (!states) {
+        // A full opaque cube with no serialized state set cannot be proven to
+        // have no placement-controlled state, so it stays on the strict path.
+        // Counted so a live log can distinguish "no states" from "has states".
+        telemetry::count(telemetry::Event::CandidateStatesMissing);
+        return false;
+    }
     for (auto const& [key, value] : states->mTags) {
         (void)value;
         if (detail::isPlacementControlledStateKey(key)) return false;
@@ -1054,13 +1839,22 @@ bool isFastOpaquePlacementCandidate(Block const& ghost) {
     return true;
 }
 
-// A plain opaque cube is always allowed through the proven fast path.
-// Canonical vertical deepslate is also safe when the native planner has
-// already matched its full block state using the actual top support face.
-// Other pillars, directional blocks, walls, slabs, etc. remain unchanged.
+// Admit only a fresh exact-predicted stable slab or pillar in addition to
+// the established opaque-cube path. The native route still requires a real
+// visible noninteractive support, selected stack, reach and an air target;
+// rotation-dependent placements remain owned by genuine AuthInput.
+bool isDoubleSlab(Block const& block);
 bool canNativeBurstPlace(ProjectionTarget const& target) {
     if (!target.block) return false;
     if (isFastOpaquePlacementCandidate(*target.block)) return true;
+    if (target.orientationClass == detail::NativeOrientationClass::Stable
+        && !target.interactionRotation && !target.requireNativeRotationSync
+        && target.at != target.cell) {
+        if (target.block->getBlockType().isSlabBlock()
+            && !isDoubleSlab(*target.block)) return true;
+        if (target.block->getBlockType().mIsOpaqueFullBlock
+            && !serializedState(*target.block, "pillar_axis").empty()) return true;
+    }
     if (!target.floorBand || !target.block->getBlockType().mIsOpaqueFullBlock
         || target.interactionRotation || target.requireNativeRotationSync) return false;
     // The support must be the exact block directly beneath the target.
@@ -1072,11 +1866,6 @@ bool canNativeBurstPlace(ProjectionTarget const& target) {
         serializedState(*target.block, "pillar_axis"),
         static_cast<int>(target.face), below
     );
-}
-
-bool isViewSensitivePlan(Block const& ghost) {
-    if (detail::isEnvironmentOnlyPlacementBlock(ghost.getTypeName())) return false;
-    return !isFastOpaquePlacementCandidate(ghost);
 }
 
 bool manualSerializedPlacementMatches(Block const& predicted, Block const& ghost) {
@@ -1215,10 +2004,15 @@ bool resolveOrientedPlacement(
     BlockPos const&         cell,
     Block const&            ghost,
     int                     itemAux,
+    Block const*            itemBlock,
     ProjectionTarget&       out
 ) {
     telemetry::ScopedTimer planTimer(telemetry::Stage::Plan);
     bool const strictStairs = ghost.getTypeName().ends_with("_stairs");
+    // Until a successful candidate is found, a directional plan has no proven
+    // legal native target. This is a classification, not a server result.
+    out.orientationClass = detail::NativeOrientationClass::NoLegalCandidate;
+    out.itemSpecificPrediction = itemBlock != nullptr;
     // Reject stale projection targets before any orientation search.
     if (!region.getBlock(cell).isAir()) return false;
 
@@ -1247,6 +2041,36 @@ bool resolveOrientedPlacement(
         if (!ghost.getBlockType().mayPlace(region, cell)) return false;
     }
 
+    // A side click on a half slab must hit its occupied half regardless of
+    // what item is being placed. The predictor determines the NEW block, not
+    // whether the clicked support actually has a face at this hit height.
+    auto const hitsRealSupportHalf = [&](BlockPos const& at, uchar face, Vec3 const& clickPos) {
+        if (at == cell || face == static_cast<uchar>(Facing::Name::Up)
+            || face == static_cast<uchar>(Facing::Name::Down)) return true;
+        Block const& support = region.getBlock(at);
+        if (!support.getBlockType().isSlabBlock() || isDoubleSlab(support)) return true;
+        std::string half = serializedState(support, "minecraft:vertical_half");
+        if (half.empty()) {
+            std::string const legacy = serializedState(support, "top_slot_bit");
+            if (legacy == "1") half = "top";
+            else if (legacy == "0") half = "bottom";
+        }
+        float const height = clickPos.y - static_cast<float>(at.y);
+        return (half == "top" && height > 0.5f && height < 1.0f)
+            || (half == "bottom" && height > 0.0f && height < 0.5f);
+    };
+
+    // Only the active native-only route rejects native-ineligible candidates.
+    // The explicit QA legacy comparator must retain its air-mPos coverage.
+    // Continue to another legal face before sending, never after uncertainty.
+    bool const nativeOnlyRoute = detail::qaNativeOnly() && !detail::qaLegacyComparator();
+    auto const nativeCandidateEligible = [&](BlockPos const& at, Vec3 const& clickPos) {
+        return !nativeOnlyRoute || (at != cell
+            && !region.getBlock(at).isAir()
+            && !region.getBlock(at).getBlockType().isInteractiveBlock()
+            && placementPathVisible(region, context.eye, clickPos, cell, at));
+    };
+
     // Only accept a real support and a click point for which the official
     // placement predictor reproduces the complete projected block state.
     // Do not call BlockSource::mayPlace here: LHolo sends a legacy transaction
@@ -1256,7 +2080,13 @@ bool resolveOrientedPlacement(
         // Stairs must click a REAL support block, not the synthetic air-mPos
         // fallback: unsupported air interactions can resolve a different half.
         if (strictStairs && at == cell) return false;
+        if (!nativeCandidateEligible(at, clickPos)) return false;
+        if (!hitsRealSupportHalf(at, face, clickPos)) return false;
         if (!isWithinPlacementReach(context, clickPos)) return false;
+        // Floor/column candidates can be outside the ordinary crosshair path.
+        // The high-speed variant must still prove the click face is visible.
+        if (placementState().easyMultiMode()
+            && !placementPathVisible(region, context.eye, clickPos, cell, at)) return false;
 
         // Mirror the official use-on chain: `at` is the block being clicked,
         // matching GameMode::useItemOn(... at, face, hit ...) and the
@@ -1270,12 +2100,16 @@ bool resolveOrientedPlacement(
         // BlockItem first converts the clicked support position to the target
         // placement cell, then asks the block for its permutation. Feed the same
         // target position and relative hit vector used by the item-use path.
-        Block const& predicted = ghost.getBlockType().getPlacementBlock(
+        // When the real stack exposes its block, predict through that item
+        // type instead of the ghost type; a mismatching item must fail closed.
+        Block const& predictionSource = itemBlock ? *itemBlock : ghost;
+        Block const& predicted = predictionSource.getBlockType().getPlacementBlock(
             player, cell, face, relativeClick, itemAux
         );
         if (!placementPredictionMatches(predicted, ghost, expectedDoorUpper)) return false;
 
         result = ProjectionTarget{cell, at, face, &ghost, clickPos};
+        result.itemSpecificPrediction = itemBlock != nullptr;
         return true;
     };
 
@@ -1290,7 +2124,9 @@ bool resolveOrientedPlacement(
                 uchar const face = oppositeFace(*supportDirection);
                 bool matched = false;
                 forEachClickCandidate(cell, *supportDirection, [&](Vec3 const& clickPos) {
-                    if (matched || !isWithinPlacementReach(context, clickPos)) return;
+                    if (matched || !nativeCandidateEligible(at, clickPos)
+                        || !hitsRealSupportHalf(at, face, clickPos)
+                        || !isWithinPlacementReach(context, clickPos)) return;
                     result = ProjectionTarget{cell, at, face, &ghost, clickPos};
                     matched = true;
                 });
@@ -1347,9 +2183,28 @@ bool resolveOrientedPlacement(
 
             uchar const face = oppositeFace(sf);
             bool matched = false;
-            forEachClickCandidate(cell, sf, [&](Vec3 const& clickPos) {
-                if (!matched && tryPlacement(at, face, clickPos, result)) matched = true;
-            });
+            bool const preferHighSideHit = !verticalSupport && ghost.getBlockType().isSlabBlock()
+                && (serializedState(ghost, "minecraft:vertical_half") == "top"
+                    || serializedState(ghost, "top_slot_bit") == "1");
+            auto const attemptClick = [&](Vec3 const& clickPos) {
+                if (matched) return;
+                if (tryPlacement(at, face, clickPos, result)) matched = true;
+            };
+            // For a top slab, try the unambiguous interior upper hit before a
+            // center-plane hit that may predict top yet resolve differently in
+            // native use-on. Preserve the ordinary midpoint as a fallback if
+            // the upper hit is unreachable or its prediction does not match.
+            if (preferHighSideHit) {
+                forEachClickCandidate(cell, sf, [&](Vec3 const& clickPos) {
+                    if (clickPos.y - static_cast<float>(at.y) == 0.75f) attemptClick(clickPos);
+                });
+            }
+            if (!matched) {
+                forEachClickCandidate(cell, sf, [&](Vec3 const& clickPos) {
+                    if (!preferHighSideHit || clickPos.y - static_cast<float>(at.y) != 0.75f)
+                        attemptClick(clickPos);
+                });
+            }
             if (matched) return true;
         }
 
@@ -1379,6 +2234,7 @@ bool resolveOrientedPlacement(
     };
 
     if (searchCurrentRotation(out)) {
+        out.orientationClass = detail::NativeOrientationClass::Stable;
         bool const syncOriented = strictStairs
             || ghost.getTypeName().ends_with("_trapdoor")
             || detail::placementDirectionRule(ghost.getTypeName())
@@ -1425,13 +2281,27 @@ bool resolveOrientedPlacement(
                 );
             }
         );
-        if (!ok) return false;
+        if (!ok) {
+            out.orientationClass = detail::NativeOrientationClass::Unknown;
+            return false;
+        }
         if (matched) {
+            out.orientationClass = detail::NativeOrientationClass::NeedsRotation;
             out.interactionRotation=candidate;
             out.requireNativeRotationSync=true;
+            // The current view did not reproduce the projected state, so the
+            // bounded search had to move the interaction rotation. Counted so a
+            // live log can tell "the aim was already right" from "the search
+            // rescued it"; the latter is the drift signal for EP-01.
+            if (strictStairs) telemetry::count(telemetry::Event::StairRotationDrift);
             return true;
         }
     }
+    // A family without a bounded predictor cannot be called "physically
+    // impossible"; keep the distinction so QA can separate missing predictor
+    // coverage from a legal-candidate search that was actually exhausted.
+    if (kind == detail::PlacementRotationSearch::None)
+        out.orientationClass = detail::NativeOrientationClass::MissingPredictor;
     return false;
 }
 
@@ -1475,24 +2345,21 @@ void tickRangePlaceImpl(LocalPlayer& player, PlacementContext const& placementCo
                 inventorySnapshot,*focused.block,selectedItem
             );
             if (found.slot == selectedSlot) {
-                auto const key = makeFailedPlanKey(
-                    placementContext,focused.cell,*focused.block,
-                    found.item->getAuxValue(),isViewSensitivePlan(*focused.block)
-                );
-                if (!isFailedPlanCached(key,now)) {
+                {
                     ProjectionTarget target;
                     if (resolveOrientedPlacement(player,region,placementContext,
-                        focused.cell,*focused.block,found.item->getAuxValue(),target)) {
+                        focused.cell,*focused.block,found.item->getAuxValue(),
+                        stackBlock(*found.item),target)) {
                         auto const dispatched = placeBlock(
                             player,target,found.slot,*found.item
                         );
                         if (detail::isPlacementSent(dispatched)) {
                             markPlaced(focused.cell,now);
+                            placementState().noteHotbarSlotUsed(found.slot,now);
                             return;
                         }
                         if (detail::consumesPlacementTick(dispatched)) return;
                     }
-                    cacheFailedPlan(key,now);
                 }
             }
         }
@@ -1534,14 +2401,6 @@ void tickRangePlaceImpl(LocalPlayer& player, PlacementContext const& placementCo
         bool const rotationPlan = detail::placementRotationSearch(
             cand.block->getTypeName(),isTwoBlockDoor(*cand.block)
         ) != detail::PlacementRotationSearch::None;
-        FailedPlanKey const failedKey = makeFailedPlanKey(
-            placementContext,
-            cell,
-            *cand.block,
-            found.item->getAuxValue(),
-            isViewSensitivePlan(*cand.block)
-        );
-        if (isFailedPlanCached(failedKey, now)) continue;
         if (fastPlan) {
             if (fastPlannedCandidates >= kRangeFastPlanBudgetPerTick) continue;
             ++fastPlannedCandidates;
@@ -1557,8 +2416,8 @@ void tickRangePlaceImpl(LocalPlayer& player, PlacementContext const& placementCo
         }
 
         // Restart after the last admitted plan, not at the sorted prefix on
-        // every tick. With 16 plans/50ms and a 250ms failure cache, a permanent
-        // prefix of 80 failures otherwise starves all later complex candidates.
+        // every tick. A permanent prefix of impossible candidates otherwise
+        // starves all later complex candidates.
         // Freeze at the FIRST exhausted budget: later fast plans must not move
         // the cursor back past the complex candidates deferred this tick.
         if (!resumeFixed) {
@@ -1578,50 +2437,268 @@ void tickRangePlaceImpl(LocalPlayer& player, PlacementContext const& placementCo
                 cell,
                 *cand.block,
                 found.item->getAuxValue(),
+                stackBlock(*found.item),
                 target
             )) {
-            cacheFailedPlan(failedKey, now);
             continue;
         }
 
         if (found.slot >= kHotbarSlots) {
             // Back off a rejected swap; see sendInventorySwap and the same
             // logic in tickEasyPlaceImpl.
-            if (!canSendAnotherInventorySwap(player, now)) continue;
+            if (!canSendAnotherInventorySwap(player, now,/*trustTargetAfterImage=*/false)) continue;
             auto& inventory = player.getInventory();
-            int const hotbarSlot = chooseHotbarSwapTarget(player);
+            int const hotbarSlot = chooseHotbarSwapTarget(player,/*preferRecentFreeSlot=*/false);
             auto const& toItem = inventory.getItem(hotbarSlot);
             auto const receipt=makeSwapReceipt(found.slot,hotbarSlot,*found.item,toItem,now);
             if (!sendInventorySwap(found.slot, hotbarSlot, *found.item, toItem)) {
                 // No packet was sent. Keep later hotbar candidates eligible in
                 // this tick; a local factory/sender failure is not a pending swap.
-                cacheFailedPlan(failedKey, now);
                 continue;
             }
-            placementState().recordInventorySwap(receipt);
+            auto const recorded=placementState().recordInventorySwap(receipt);
+            armInventoryResume(player,target,recorded,/*ordinaryEasy=*/false);
             placementState().setNextSwapAt(now + kSwapRetryMs);
+            // Protect the destination slot from being the next eviction while
+            // the exchange is in flight.
+            placementState().noteHotbarSlotUsed(hotbarSlot,now);
             preselectPendingEmptyHotbarSlot(player,hotbarSlot);
             telemetry::count(telemetry::Event::SwapRequested);
             return;
         }
         if (player.getSelectedItemSlot() != found.slot) {
-            player.setSelectedSlot(found.slot);
+            // Use the same verified PlayerInventory selection as ordinary Easy
+            // Place. Player::setSelectedSlot can silently do nothing on 26.60,
+            // and the native dispatch must see the exact planned stack.
+            if (!selectActualHotbarSlot(player, found.slot)) {
+                telemetry::count(telemetry::Event::SelectedSlotMismatch);
+                continue;
+            }
+            if (!sendEquipmentBeforeNativeBuild(player, found.slot, *found.item)) {
+                telemetry::count(telemetry::Event::EquipmentFailed);
+                continue;
+            }
+            telemetry::count(telemetry::Event::EquipmentSent);
+            if (player.getSelectedItemSlot() != found.slot) {
+                telemetry::count(telemetry::Event::SelectedSlotMismatch);
+                continue;
+            }
             if (target.requireNativeRotationSync) return;
         }
         auto const result = placeBlock(player, target, found.slot, *found.item);
         if (detail::isPlacementSent(result)) {
             markPlaced(cell, now);
+            placementState().noteHotbarSlotUsed(found.slot,now);
             return;
         }
         // A queued rotation owns the next AuthInput. It is not a failure:
         // do not plan another cell or change slots before native delivery.
         if (detail::consumesPlacementTick(result)) return;
         // One stale/invalid cell must not consume the whole range-placement tick.
-        cacheFailedPlan(failedKey, now);
     }
 }
 
-void tickEasyPlaceImpl(LocalPlayer& activePlayer) {
+// Round 8: ordinary Easy Place used to run its hotbar selection only after the
+// 40 ms global send floor, the cell lock/suppression gates and the whole
+// orientation plan had accepted the aimed cell. The held item therefore stayed
+// on the previous material while the crosshair already pointed at a different
+// projected block. This phase selects the aimed material (or starts the
+// server-synchronized backpack exchange) at the first eligible game tick.
+// It never sends a placement and changes no safety gate: the existing dispatch
+// path still performs the one-per-tick ItemUse transaction after its own
+// checks, and the real selected stack is revalidated immediately before send.
+enum class AimPrepare { NotReady, Ready, TickConsumed };
+
+bool sameAimTarget(detail::AimSelectionState const& aim, ProjectionTarget const& target) {
+    return target.block && aim.observed
+        && aim.targetCell == packBlockPos(target.cell)
+        && aim.targetRuntimeId == target.block->mNetworkId;
+}
+
+AimPrepare prepareOrdinaryAimSelection(LocalPlayer& player, ProjectionTarget const& target,
+                                       std::uint64_t now) {
+    if (!target.block) return AimPrepare::NotReady;
+    auto& state = placementState();
+    auto aim = state.aimSelection();
+    bool const sameTarget = sameAimTarget(aim, target);
+    // Records the slot left behind by this phase so the next tick can tell a
+    // real input/other-owner change from an LHolo-selected slot.
+    auto finish = [&](AimPrepare result) {
+        aim.lastSelectedSlot = player.getSelectedItemSlot();
+        state.setAimSelection(aim);
+        return result;
+    };
+    // A selected slot that differs from what this phase left behind was changed
+    // by real hotbar input or another inventory owner. Do not fight it for the
+    // same cell; a new aim target re-enables automatic selection.
+    if (aim.observed && aim.lastSelectedSlot >= 0
+        && player.getSelectedItemSlot() != aim.lastSelectedSlot) {
+        aim.equipmentPending = false;
+        if (sameTarget && !aim.userOwned) {
+            aim.userOwned = true;
+            telemetry::count(telemetry::Event::AimUserOverride);
+        }
+    }
+    if (!sameTarget) {
+        aim.observed = true;
+        aim.targetCell = packBlockPos(target.cell);
+        aim.targetRuntimeId = target.block->mNetworkId;
+        aim.targetFirstSeenAt = now;
+        aim.userOwned = false;
+    }
+    // These guards describe a cell that must not be placed yet. Do not perform
+    // a speculative selection for a suppressed or just-placed cell.
+    bool const suppressed = state.autoPlacementSuppressionsActive(now)
+        && state.autoPlacementSuppressed(packBlockPos(target.cell), now);
+    if (suppressed || recentlyPlaced(target.cell, now)) return finish(AimPrepare::NotReady);
+
+    auto const found = findItemSlot(player, *target.block);
+    if (aim.userOwned) {
+        // Honour the player's deliberate choice unless they themselves
+        // selected the material this aim requires.
+        if (found.slot < 0 || found.slot >= kHotbarSlots
+            || player.getSelectedItemSlot() != found.slot) {
+            return finish(AimPrepare::NotReady);
+        }
+        aim.userOwned = false;
+    }
+    if (found.slot < 0) return finish(AimPrepare::NotReady);
+    auto selectFoundHotbar = [&](ItemFind const& hotbar) -> AimPrepare {
+        if (player.getSelectedItemSlot() != hotbar.slot) {
+            if (!selectActualHotbarSlot(player, hotbar.slot)) {
+                telemetry::count(telemetry::Event::SelectedSlotMismatch);
+                return finish(AimPrepare::NotReady);
+            }
+            aim.selectedSlot = hotbar.slot;
+            aim.selectedAux = hotbar.item->getAuxValue();
+            aim.equipmentPending = true;
+            telemetry::count(telemetry::Event::AimPreselect);
+            telemetry::counters().observeAimSelection(
+                now >= aim.targetFirstSeenAt ? now - aim.targetFirstSeenAt : 0);
+        }
+        return finish(AimPrepare::Ready);
+    };
+    if (found.slot >= kHotbarSlots) {
+        // Start the same server-authoritative exchange that the dispatch path
+        // would start, just earlier (possibly during the send floor). The item
+        // still cannot be placed until its local after-image is observed.
+        if (!canSendAnotherInventorySwap(player, now, /*trustTargetAfterImage=*/true)) {
+            telemetry::count(telemetry::Event::InventorySwapBlocked);
+            return finish(AimPrepare::TickConsumed);
+        }
+        auto& inventory = player.getInventory();
+        int const hotbarSlot = chooseHotbarSwapTarget(player, /*preferRecentFreeSlot=*/true);
+        bool const nativeEnabled = detail::native_inventory_swap::nativeSwapEnabled(player);
+        if (nativeEnabled) {
+            // Native Legacy swap runs on the first eligible aim tick; its
+            // inventory order and actual after-image validation stay unchanged.
+            auto const session=state.placementSessionEpoch();
+            auto const input=state.manualInputEpoch();
+            auto const selected=player.getSelectedItemSlot();
+            auto* const level=&player.getLevel();
+            auto const dimension=player.getDimensionId();
+            auto const runtime=static_cast<std::uint64_t>(player.getRuntimeID());
+            if (!tryNativePredictedSwap(player, found.slot, hotbarSlot)) return finish(AimPrepare::TickConsumed);
+            auto client=ll::service::getClientInstance();
+            if(!client || client->getLocalPlayer()!=&player || !client->isInGameInputEnabled()
+                || structure::isGuiVisible() || !state.enabled() || state.manualMode()
+                || state.rangeEnabled() || state.easyMultiMode()
+                || state.placementSessionEpoch()!=session || state.manualInputEpoch()!=input
+                || player.getSelectedItemSlot()!=selected || &player.getLevel()!=level
+                || player.getDimensionId()!=dimension || static_cast<std::uint64_t>(player.getRuntimeID())!=runtime
+                || detail::rotationPlacementBusy(player) || detail::nativeBuildBusy(player)) {
+                detail::native_inventory_swap::failed=true;
+                return AimPrepare::TickConsumed;
+            }
+            state.noteHotbarSlotUsed(hotbarSlot, now);
+            auto const arrived = findItemSlot(player, *target.block);
+            if (arrived.slot != hotbarSlot) {
+                detail::native_inventory_swap::failed = true;
+                return finish(AimPrepare::TickConsumed);
+            }
+            auto const result = selectFoundHotbar(arrived);
+            if (result != AimPrepare::Ready) { detail::native_inventory_swap::failed = true; return finish(AimPrepare::TickConsumed); }
+            // The held stack changed even if the selected slot number did not.
+            aim.selectedSlot = hotbarSlot;
+            aim.selectedAux = arrived.item->getAuxValue();
+            aim.equipmentPending = true;
+            return finish(AimPrepare::Ready);
+        }
+        auto const& toItem = inventory.getItem(hotbarSlot);
+        auto const receipt = makeSwapReceipt(found.slot, hotbarSlot, *found.item, toItem, now);
+        if (!sendInventorySwap(found.slot, hotbarSlot, *found.item, toItem))
+            return finish(AimPrepare::TickConsumed);
+        auto const recorded = state.recordInventorySwap(receipt);
+        state.setNextSwapAt(now + kSwapRetryMs);
+        state.noteHotbarSlotUsed(hotbarSlot, now);
+        int const selectedBeforePreselect = player.getSelectedItemSlot();
+        preselectPendingEmptyHotbarSlot(player, hotbarSlot);
+        if (player.getSelectedItemSlot() != selectedBeforePreselect
+            && player.getSelectedItemSlot() == hotbarSlot) {
+            // The empty destination slot is now locally selected while its
+            // server exchange is in flight. Defer the MobEquipment until the
+            // after-image actually places the item in that slot, but remember
+            // that the dispatch tick still has to announce it.
+            aim.selectedSlot = hotbarSlot;
+            aim.selectedAux = found.item->getAuxValue();
+            aim.equipmentPending = true;
+        }
+        armInventoryResume(player, target, recorded, /*ordinaryEasy=*/true);
+        telemetry::count(telemetry::Event::SwapRequested);
+        telemetry::count(telemetry::Event::AimPreselectSwap);
+        // An integrated/local server can apply the whole exchange before the
+        // sender returns. Continue only when BOTH slot after-images are
+        // already visible; a target-only echo still waits for the packet event
+        // or the next tick. The receipt's floor is cleared with that proof.
+        if (inventorySwapAfterImage(player, recorded, now, /*trustTargetAfterImage=*/false)
+            && exactResumeTarget(player, recorded, now)) {
+            tSwapTraceSerial = recorded.serial;
+            telemetry::swapPhases().mark(recorded.serial, telemetry::SwapPhase::Ready, now);
+            aim.swapTrace = state.inventoryResumeTicket();
+            state.clearInventorySwap();
+            auto const arrived = findItemSlot(player, *target.block);
+            if (arrived.slot >= 0 && arrived.slot < kHotbarSlots) {
+                telemetry::count(telemetry::Event::InventoryResumeSynchronous);
+                return selectFoundHotbar(arrived);
+            }
+        }
+        // finish() records the preselected slot as this phase's own selection.
+        return finish(AimPrepare::TickConsumed);
+    }
+    return selectFoundHotbar(found);
+}
+
+void tickEasyPlaceImpl(
+    LocalPlayer& activePlayer,
+    detail::InventoryResumeTicket const* resumeTicket = nullptr
+) {
+    struct TickActiveGuard {
+        bool previous;
+        TickActiveGuard()
+            : previous(gTickActive.exchange(true, std::memory_order_acq_rel)) {}
+        ~TickActiveGuard() { gTickActive.store(previous, std::memory_order_release); }
+    } tickActiveGuard;
+    if (tickActiveGuard.previous) return;
+    struct ZeroSwapTickScope {
+        ZeroSwapTickScope(){detail::native_inventory_swap::awaitingPlace=false;detail::native_inventory_swap::placedSameTick=false;}
+        ~ZeroSwapTickScope(){
+            if(detail::native_inventory_swap::awaitingPlace) {
+                LHolo::getInstance().getSelf().getLogger().debug("ZERO_SWAP sameTickPlaceSend={}",detail::native_inventory_swap::placedSameTick);
+                detail::native_inventory_swap::awaitingPlace=false;
+            }
+        }
+    } zeroSwapTickScope;
+    struct TraceScope {
+        std::uint64_t previous{tSwapTraceSerial};
+        TraceScope() { tSwapTraceSerial = 0; }
+        ~TraceScope() { tSwapTraceSerial = previous; }
+    } traceScope;
+    if (gGameTickThread.load(std::memory_order_acquire) == 0) {
+        std::uint32_t expected = 0;
+        (void)gGameTickThread.compare_exchange_strong(
+            expected, GetCurrentThreadId(), std::memory_order_acq_rel,
+            std::memory_order_acquire);
+    }
     auto client = ll::service::getClientInstance();
     if (!client) {
         placementState().cancelManualPress();
@@ -1655,6 +2732,47 @@ void tickEasyPlaceImpl(LocalPlayer& activePlayer) {
         updateAimedProjectedBlockName(nullptr);
         return;
     }
+    // Ordinary Easy Place can confirm a backpack exchange from the target
+    // after-image alone; the other routes keep the stricter two-slot proof.
+    bool const ordinaryEasyAim = placementState().enabled()
+        && !placementState().manualMode()
+        && !placementState().rangeEnabled()
+        && !placementState().easyMultiMode();
+    if (detail::native_inventory_swap::failed && placementActive) return;
+    // A packet event that was coalesced from a non-simulation thread is
+    // consumed at the first safe tick. A direct event calls this body with the
+    // ticket already supplied. Both paths revalidate the live after-image.
+    auto traceCandidate = placementState().inventoryResumeTicket();
+    if (!traceCandidate) traceCandidate = placementState().aimSelection().swapTrace;
+    std::optional<detail::InventoryResumeTicket> pendingResume;
+    if (!resumeTicket) {
+        if (auto const serial = placementState().takeInventoryResumeRequest(); serial) {
+            auto const confirmed = confirmInventoryResume(*player, tickNow, serial);
+            if (confirmed) {
+                placementState().clearInventorySwap();
+                pendingResume = *confirmed;
+                resumeTicket = &*pendingResume;
+            }
+        }
+    }
+    struct ResumeActiveGuard {
+        bool previous;
+        explicit ResumeActiveGuard(bool active) : previous(tEventResumeActive) {
+            if (active) tEventResumeActive = true;
+        }
+        ~ResumeActiveGuard() { tEventResumeActive = previous; }
+    } resumeActiveGuard(resumeTicket != nullptr);
+    if (resumeTicket && !ordinaryEasyAim) {
+        telemetry::count(telemetry::Event::InventoryResumeCanceled);
+        return;
+    }
+    // Settle a completed exchange here, before any aim/dispatch decision. The
+    // receipt used to be reconciled only when another exchange was requested,
+    // so a completed exchange whose stacks had since been used up or moved
+    // still charged its 200 ms retry floor to the next material.
+    if (placementState().pendingInventorySwap()) {
+        (void)reconcilePendingInventorySwap(*player, tickNow, ordinaryEasyAim);
+    }
     telemetry::ScopedTimer tickTimer(telemetry::Stage::Tick);
     if (placementActive) {
         telemetry::count(telemetry::Event::Tick);
@@ -1664,25 +2782,29 @@ void tickEasyPlaceImpl(LocalPlayer& activePlayer) {
     }
 
     // Ray from the camera eye along the view direction against the projection.
-    Vec3 const origin = player->getEyePos();
+    Vec3 origin = player->getEyePos();
     Vec3 const rawDir = player->getViewVector(1.0f);
     float const length = std::sqrt(rawDir.x * rawDir.x + rawDir.y * rawDir.y + rawDir.z * rawDir.z);
     if (length <= 0.0f) {
         updateAimedProjectedBlockName(nullptr);
         return;
     }
-    Vec3 const dir{rawDir.x / length, rawDir.y / length, rawDir.z / length};
+    Vec3 dir{rawDir.x / length, rawDir.y / length, rawDir.z / length};
 
-    float const pickRange = player->getPickRange();
+    float pickRange = player->getPickRange();
     if (!projection::detail::checkedVoxelRayOrigin(
             {origin.x, origin.y, origin.z}, {dir.x, dir.y, dir.z}, pickRange)) {
         updateAimedProjectedBlockName(nullptr);
         return;
     }
-    // Keep column depth stable for this entire game tick/burst.
-    bool const floorBandEnabled = placementState().enabled()
+    // Ordinary Easy Place is deliberately limited to the visible crosshair
+    // target. Floor-band and hidden-column expansion belong exclusively to the
+    // explicitly selected high-speed variant; a legacy max/depth value or an
+    // enabled ordinary Easy Place must never re-open those scans.
+    bool const multiPlacement = placementState().easyMultiMode()
         && !placementState().manualMode() && !placementState().rangeEnabled();
-    int const columnDepth = floorBandEnabled ? placementState().easyPlaceColumnDepth() : 1;
+    bool const floorBandEnabled = multiPlacement;
+    int const columnDepth = multiPlacement ? placementState().easyPlaceColumnDepth() : 1;
     // These temporary rejections apply only to this tick and only to the
     // anchored floor strip. They never alter wall or range placement state.
     std::vector<BlockPos> skippedFloorCells;
@@ -1695,6 +2817,54 @@ void tickEasyPlaceImpl(LocalPlayer& activePlayer) {
     updateAimedProjectedBlockName(
         showProjectedBlockName && target ? target->block : nullptr
     );
+    // Re-ray and re-plan the CURRENT cell, never dispatch the captured cell.
+    // A direct event may follow a same-material sweep only when that exact
+    // receipt target is still the live hotbar match and ownership has not moved.
+    // It cannot select an unrelated stack or start another exchange here.
+    if (resumeTicket && (!target || !sameResumeAim(*resumeTicket, *target))) {
+        bool sameMaterial = false;
+        if (target && target->block && !pendingResume) {
+            auto const found = findItemSlot(*player, *target->block);
+            sameMaterial = found.item && found.slot == resumeTicket->targetSlot
+                && found.slot >= 0 && found.slot < kHotbarSlots
+                && swapAux(*found.item) == resumeTicket->incomingAux
+                && swapCount(*found.item) == resumeTicket->incomingCount;
+        }
+        telemetry::swapPhases().reason(resumeTicket->serial, sameMaterial
+            ? telemetry::SwapReason::AimRetargeted : telemetry::SwapReason::AimMoved);
+        if (!sameMaterial) {
+            telemetry::count(telemetry::Event::ResumeStaleAim);
+            telemetry::count(telemetry::Event::InventoryResumeCanceled);
+            if (!pendingResume) return;
+            resumeTicket = nullptr;
+            tEventResumeActive = resumeActiveGuard.previous;
+        }
+    }
+    // Associate only a validated continuation that still serves the live aim.
+    // A retired coalesced ticket must not label an unrelated normal action.
+    if (resumeTicket) {
+        tSwapTraceSerial = resumeTicket->serial;
+        traceCandidate = *resumeTicket;
+    } else if (ordinaryEasyAim && traceCandidate && target
+        && sameResumeAim(*traceCandidate, *target)
+        && tickNow <= traceCandidate->expiresAt
+        && traceCandidate->inputEpoch == placementState().manualInputEpoch()
+        && traceCandidate->mode == static_cast<std::uint8_t>(placementState().placementMode())
+        && traceCandidate->dimension == player->getDimensionId()
+        && traceCandidate->playerRuntimeId == static_cast<std::uint64_t>(player->getRuntimeID())
+        && traceCandidate->expectedSelectedSlot == player->getSelectedItemSlot()
+        && !placementState().aimSelection().userOwned
+        && exactResumeTarget(*player, traceCandidate->proof, tickNow)) {
+        // Timing association only: ordinary fallback keeps its existing gates.
+        tSwapTraceSerial = traceCandidate->serial;
+        telemetry::swapPhases().mark(tSwapTraceSerial, telemetry::SwapPhase::Ready, tickNow);
+    }
+    if (!tSwapTraceSerial) {
+        traceCandidate.reset();
+        auto aim = placementState().aimSelection();
+        aim.swapTrace.reset();
+        placementState().setAimSelection(aim);
+    }
     if (!placementActive) return;
     // Recheck every tick: switching to an exempt item while holding right-click
     // must cancel a queued/repeating LHolo action before any slot swap or send.
@@ -1705,13 +2875,45 @@ void tickEasyPlaceImpl(LocalPlayer& activePlayer) {
     // While a projected rotated placement waits for real AuthInput, hold the
     // selected stack stable. A second Easy Place attempt may otherwise switch
     // slots and make the queued observer/piston fail validation before BDS.
-    if (detail::rotationPlacementBusy(*player)) return;
-    PlacementContext const placementContext = makePlacementContext(origin, dir, pickRange);
-    if (tickNow < placementState().nextPlaceAt()) {
-        telemetry::count(telemetry::Event::GlobalInterval);
+    if (detail::rotationPlacementBusy(*player)
+        || detail::nativeBuildBusy(*player)) {
+        telemetry::swapPhases().reason(tSwapTraceSerial, telemetry::SwapReason::Busy);
         return;
     }
-
+    // Round 8: ordinary Easy Place acquires/selects the aimed material before
+    // the send floor and orientation planning can defer the placement. The
+    // phase only touches the local selected slot (or starts the confirmed
+    // exchange); dispatch below remains unchanged and still revalidates it.
+    if (ordinaryEasyAim) {
+        if (target) {
+            auto const prepared = prepareOrdinaryAimSelection(*player, *target, tickNow);
+            if (prepared == AimPrepare::Ready) {
+                auto aim = placementState().aimSelection();
+                if (!traceCandidate && tSwapTraceSerial) traceCandidate = aim.swapTrace;
+                if (tSwapTraceSerial && traceCandidate) {
+                    traceCandidate->aimCell = packBlockPos(target->cell);
+                    traceCandidate->aimRuntimeId = target->block->mNetworkId;
+                    traceCandidate->expectedSelectedSlot = player->getSelectedItemSlot();
+                    aim.swapTrace = traceCandidate;
+                } else aim.swapTrace.reset();
+                placementState().setAimSelection(aim);
+                telemetry::swapPhases().mark(tSwapTraceSerial, telemetry::SwapPhase::Selection, tickNow);
+            }
+            if (prepared == AimPrepare::TickConsumed) return;
+        } else {
+            // Losing the crosshair target ends the current aim acquisition.
+            // A manual-slot override must not survive looking away and back;
+            // a pending equipment announcement for an already selected stack
+            // is kept until dispatch.
+            auto aim = placementState().aimSelection();
+            if (aim.observed || aim.userOwned) {
+                aim.observed = false;
+                aim.userOwned = false;
+                placementState().setAimSelection(aim);
+            }
+        }
+    }
+    PlacementContext placementContext = makePlacementContext(origin, dir, pickRange);
     // Range placement scans everything within the configured radius.
     if (placementState().rangeEnabled()) {
         tickRangePlaceImpl(*player, placementContext, target ? &*target : nullptr);
@@ -1735,14 +2937,9 @@ void tickEasyPlaceImpl(LocalPlayer& activePlayer) {
                 placementState().setManualPlaceRequested(false);
             }
         }
-        // While the button stays held, pause for the initial delay and then
-        // repeat at a steady rate (typematic), so a held right-click keeps
-        // placing along the projection cells the crosshair sweeps over.
-        if (!allowed && placementState().manualHeld()
-            && nowManual - placementState().manualPressAt() >= kManualInitialDelayMs
-            && nowManual - placementState().lastManualPlaceAt() >= kManualRepeatIntervalMs) {
-            allowed = true;
-        }
+        // A held press admits each subsequent eligible action immediately;
+        // same-cell locking and the native action owner prevent duplicate use.
+        if (!allowed && placementState().manualHeld()) allowed = true;
         if (!allowed) {
             telemetry::count(telemetry::Event::ManualRepeatGate);
             return;
@@ -1756,29 +2953,109 @@ void tickEasyPlaceImpl(LocalPlayer& activePlayer) {
     // The aimed Y column is rescanned after each accepted native submission.
     // Mixed full-block hotbar slots may switch within the SAME client tick via
     // ordered MobEquipment -> GameMode::buildBlock transmissions. Inventory
-    // backpack swaps and native rotation queues remain single-send only.
-    int const maxPerTick = manualPlacement ? 1 : placementState().easyPlaceMaxPerTick();
+    // Native QA backpack exchanges may join only the bounded native burst;
+    // rotation queues and ordinary server-synchronized exchanges remain separate.
+    // One legal native placement per tick/action for ordinary Easy Place and
+    // Manual. Only the explicit high-speed variant may honor a larger cap.
+    int const maxPerTick = manualPlacement ? 1
+        : (multiPlacement ? placementState().easyPlaceMaxPerTick() : 1);
     int sentInTick = 0;
+    // A native result plus exact local world readback permits a bounded
+    // prediction chain; this is never a BDS acknowledgement.
+    struct LocalSupportProof { BlockPos cell; unsigned int networkId; bool proven; };
+    std::vector<LocalSupportProof> submittedCells;
+    auto const burstSession = placementState().placementSessionEpoch();
+    auto const burstInput = placementState().manualInputEpoch();
+    auto* const burstLevel = &player->getLevel();
+    auto const burstDimension = player->getDimensionId();
+    auto const burstRuntime = static_cast<std::uint64_t>(player->getRuntimeID());
     int burstSlot = -1;
     int burstAux = -1;
     bool nativeBurst = false;
+    bool trackNativeIdentity = false;
+    auto const burstTickId = static_cast<std::uint64_t>(player->getLevel().getCurrentTick().tickID);
+    trackNativeIdentity = multiPlacement
+        && detail::native_inventory_swap::nativeSwapEnabled(*player);
+    // A second invocation of the tick hook may occur within the same genuine
+    // simulation tick; no second invocation can reset the user's 1..4 cap.
+    struct NativeTickBudget {
+        std::uint64_t tick{}, session{}, runtime{};
+        int dimension{};
+        bool claimed{};
+    };
+    static thread_local NativeTickBudget nativeTickBudget;
+    if (trackNativeIdentity) {
+        if (nativeTickBudget.tick != burstTickId
+            || nativeTickBudget.session != burstSession
+            || nativeTickBudget.runtime != burstRuntime
+            || nativeTickBudget.dimension != static_cast<int>(burstDimension)) {
+            nativeTickBudget = {burstTickId,burstSession,burstRuntime,
+                static_cast<int>(burstDimension),false};
+        }
+        // One owning invocation per genuine tick: a second invocation would
+        // lose per-slot count generations or replay an ambiguous sender result.
+        if (nativeTickBudget.claimed) return;
+        nativeTickBudget.claimed = true;
+    }
+    // A slot that has submitted an action cannot be evicted during this burst:
+    // its outgoing stack has an unresolved use/count budget. Each untouched
+    // destination receives its own actual post-exchange generation.
     std::array<int,kHotbarSlots> countAtStart;
     std::array<int,kHotbarSlots> auxAtStart;
+    std::array<int,kHotbarSlots> idAtStart;
+    std::array<std::string,kHotbarSlots> dataAtStart{};
     std::array<int,kHotbarSlots> sentPerSlot{};
+    std::array<bool,kInventorySlots> exchangedSource{};
+    // Slots whose current stack arrived through a completed native exchange
+    // in this burst: their identity is what the engine assigned, and their
+    // count budget starts at that arrival, not at the pre-exchange byte image.
+    std::array<bool,kHotbarSlots> touchedNativeSlots{};
+    int exchangeCount = 0;
     countAtStart.fill(-1);
     auxAtStart.fill(-1);
+    idAtStart.fill(-1);
     for (int attempt = 0; attempt < maxPerTick; ++attempt) {
         if (attempt != 0) {
+            if (trackNativeIdentity
+                && static_cast<std::uint64_t>(player->getLevel().getCurrentTick().tickID)
+                    != burstTickId) return;
             // Packet sending can dispatch callbacks/reentrant state changes.
             // Never continue after the session/mode/input has been retired.
             if (!placementState().enabled() || placementState().manualMode()
-                || placementState().rangeEnabled() || !client->isInGameInputEnabled()
-                || structure::isGuiVisible() || client->getLocalPlayer() != player) return;
+                || placementState().rangeEnabled()
+                || (multiPlacement && !placementState().easyMultiMode())
+                || !client->isInGameInputEnabled()
+                || structure::isGuiVisible() || client->getLocalPlayer() != player
+                || placementState().placementSessionEpoch() != burstSession
+                || placementState().manualInputEpoch() != burstInput
+                || &player->getLevel() != burstLevel
+                || player->getDimensionId() != burstDimension
+                || static_cast<std::uint64_t>(player->getRuntimeID()) != burstRuntime) return;
+            if (detail::rotationPlacementBusy(*player)
+                || detail::nativeBuildBusy(*player)) return;
+            for (auto const& proof : submittedCells)
+                if (proof.proven && player->getDimensionBlockSource().getBlock(proof.cell).mNetworkId
+                    != proof.networkId) return; // local correction invalidates the chain
             if (sentInTick == 0 && skippedFloorCells.empty()) return;
             // A legacy connection-block burst cannot interleave hotbar items
             // or transaction families. Native full cubes can, after explicit
             // selected-equipment notifications and per-slot budgeting.
             if (sentInTick > 0 && !nativeBurst && player->getSelectedItemSlot() != burstSlot) return;
+            // A successful local submission permits exactly one more attempt
+            // against the CURRENT view. Do not reuse the first ray, eye, range
+            // or placement context after callbacks and native prediction.
+            origin = player->getEyePos();
+            Vec3 const liveView = player->getViewVector(1.0f);
+            float const liveLength = std::sqrt(liveView.x * liveView.x
+                + liveView.y * liveView.y + liveView.z * liveView.z);
+            pickRange = player->getPickRange();
+            if (!std::isfinite(liveLength) || liveLength <= 0.0f) return;
+            dir = {liveView.x / liveLength, liveView.y / liveLength,
+                liveView.z / liveLength};
+            if (!projection::detail::checkedVoxelRayOrigin(
+                    {origin.x, origin.y, origin.z},
+                    {dir.x, dir.y, dir.z}, pickRange)) return;
+            placementContext = makePlacementContext(origin, dir, pickRange);
             target = findProjectionTarget(*player, origin, dir, pickRange,
                 columnDepth, floorBandEnabled, &skippedFloorCells);
             if (!target) return;
@@ -1798,13 +3075,24 @@ void tickEasyPlaceImpl(LocalPlayer& activePlayer) {
         return;
     }
 
-    auto const found = findItemSlot(*player, *target->block);
+    auto found = findItemSlot(*player, *target->block);
     if(found.slot>=0 && found.slot<kHotbarSlots)
         telemetry::count(telemetry::Event::InventorySwapResolved);
     if (found.slot < 0) {
         telemetry::count(telemetry::Event::NoMaterial);
         if (target->floorBand) { skippedFloorCells.push_back(target->cell); continue; }
         return;
+    }
+    // Only ordinary Easy Place uses the round-8 aim pre-selection, its round-7
+    // full-bar exchange policy and the target-only exchange confirmation.
+    bool const ordinaryEasy = !manualPlacement && !multiPlacement;
+    // Round 8: the player deliberately changed the held slot after LHolo had
+    // preselected the material for this same aimed cell. Never override that
+    // input (and never swap inventory against it); a new aim target resumes
+    // automatic selection.
+    if (ordinaryEasy) {
+        auto const aim = placementState().aimSelection();
+        if (sameAimTarget(aim, *target) && aim.userOwned) return;
     }
     // A previous *native* full-block send permits a new hotbar material; a
     // legacy connection/shape send retains the original single-stack rule.
@@ -1813,13 +3101,139 @@ void tickEasyPlaceImpl(LocalPlayer& activePlayer) {
     // Floor deepslate is allowed only when its resolved placement is a
     // validated Y-axis use from the support directly below. Defer the
     // eligibility decision until AFTER resolveOrientedPlacement.
-    if (sentInTick>0 && nativeBurst
+    // A native continuation can only test an already hotbar-held slab/pillar
+    // or the established cube/deepslate path. Do not initiate a backpack
+    // exchange or select a rotation family in the middle of this burst; final
+    // permission still depends on a fresh exact predictor and native policy.
+    if (sentInTick > 0 && nativeBurst
         && !isFastOpaquePlacementCandidate(*target->block)
+        && !target->block->getBlockType().isSlabBlock()
+        && serializedState(*target->block, "pillar_axis").empty()
         && !(target->floorBand && target->block->getTypeName() == "minecraft:deepslate")) return;
+    // No conventional exchange may occur inside an already submitted burst.
+    // The opt-in native route below has separate ownership and after-image proof.
     if (sentInTick>0 && !nativeBurst
         && !detail::burstCanContinue(
             sentInTick, found.slot==burstSlot,
             found.item->getIdAux()==burstAux, simpleBurstTarget, false)) return;
+    bool nativeExchangeThisAction = false;
+    // Set when this call performed a completed native exchange; the checks
+    // outside the 1..4 burst then belong to the arriving stack instead.
+    bool nativeExchangeThisCall = false;
+    if (trackNativeIdentity && found.slot >= kHotbarSlots) {
+        // Only a locally verifiable native candidate can spend a zero-tick
+        // exchange. A failed/ambiguous native attempt must never fall through
+        // to the conventional NormalTransaction path.
+        if (exchangeCount >= maxPerTick || exchangedSource[found.slot]
+            || !found.item || swapCount(*found.item) <= 0
+            || (sentInTick > 0 && !nativeBurst)
+            || (!isFastOpaquePlacementCandidate(*target->block)
+                && !target->block->getBlockType().isSlabBlock()
+                && serializedState(*target->block, "pillar_axis").empty()
+                && !(target->floorBand && target->block->getTypeName() == "minecraft:deepslate"))) return;
+        if (gGameTickThread.load(std::memory_order_acquire) != GetCurrentThreadId()
+            || !canSendAnotherInventorySwap(*player, now, false)
+            || !gPendingBdsStops.empty() // unresolved legacy use owns its stack
+            || detail::rotationPlacementBusy(*player)
+            || detail::nativeBuildBusy(*player)) return;
+        // Prefer a free slot; otherwise use an untouched occupied slot. Never
+        // evict an unresolved stack use, even if the hotbar is completely full.
+        int destination = -1;
+        if (sentInTick == 0) destination = chooseHotbarSwapTarget(*player, false);
+        else {
+            auto& inv = player->getInventory();
+            for (int slot = 0; slot < kHotbarSlots; ++slot)
+                if (!sentPerSlot[slot] && inv.getItem(slot).isNull()) { destination = slot; break; }
+            if (destination < 0)
+                for (int slot = 0; slot < kHotbarSlots; ++slot)
+                    if (!sentPerSlot[slot] && slot != player->getSelectedItemSlot()) {
+                        destination = slot; break;
+                    }
+        }
+        if (destination < 0 || destination >= kHotbarSlots
+            || sentPerSlot[destination]) return;
+        auto const cellBefore = target->cell;
+        auto const blockBefore = target->block->mNetworkId;
+        auto const source = found.slot;
+        // The exchanged stack is named by its actual pre-mutation identity.
+        // The source slot's image after the exchange belongs to the outgoing
+        // stack, so it can never describe the arriving material.
+        int const sourceId = found.item->getId();
+        int const sourceAux = found.item->getAuxValue();
+        int const sourceCount = swapCount(*found.item);
+        auto const sourceData = swapUserData(*found.item);
+        auto const selectedBefore = player->getSelectedItemSlot();
+        if (!tryNativePredictedSwap(*player, source, destination)) return;
+        ++exchangeCount;
+        exchangedSource[source] = true;
+        // No references into the inventory or a previous ray survive the
+        // native legacy scope or any of its reentrant packet callbacks.
+        if (client->getLocalPlayer() != player || !client->isInGameInputEnabled()
+            || player->getSelectedItemSlot() != selectedBefore
+            || structure::isGuiVisible() || !placementState().enabled()
+            || !placementState().easyMultiMode() || placementState().manualMode()
+            || placementState().rangeEnabled()
+            || placementState().placementSessionEpoch() != burstSession
+            || placementState().manualInputEpoch() != burstInput
+            || &player->getLevel() != burstLevel
+            || player->getDimensionId() != burstDimension
+            || static_cast<std::uint64_t>(player->getRuntimeID()) != burstRuntime
+            || detail::rotationPlacementBusy(*player)
+            || detail::nativeBuildBusy(*player)) {
+            detail::native_inventory_swap::failed = true;
+            return;
+        }
+        // The completed native Legacy exchange reassigns the real slot
+        // identity, including its net ID and block runtime ID; those are
+        // adopted, never required to be unchanged. The arriving item type,
+        // variant, count and user data must be the ones that were exchanged.
+        auto const arrival = findItemSlot(*player, *target->block);
+        if (arrival.slot != destination || !arrival.item
+            || arrival.item->getId() != sourceId
+            || arrival.item->getAuxValue() != sourceAux
+            || swapCount(*arrival.item) <= 0
+            || swapCount(*arrival.item) > sourceCount
+            || swapUserData(*arrival.item) != sourceData) {
+            detail::native_inventory_swap::failed = true;
+            return;
+        }
+        // The burst may continue to spend the arriving stack under its own
+        // budget, but a new material in this slot must not restart it.
+        touchedNativeSlots[destination] = true;
+        countAtStart[destination] = swapCount(*arrival.item);
+        auxAtStart[destination] = arrival.item->getIdAux();
+        idAtStart[destination] = arrival.item->getId();
+        dataAtStart[destination] = swapUserData(*arrival.item);
+        auto const freshEye = player->getEyePos();
+        auto const freshView = player->getViewVector(1.0f);
+        auto const freshRange = player->getPickRange();
+        float const freshLength = std::sqrt(freshView.x * freshView.x
+            + freshView.y * freshView.y + freshView.z * freshView.z);
+        if (!std::isfinite(freshLength) || freshLength <= 0.0f) return;
+        Vec3 const freshDir{freshView.x / freshLength, freshView.y / freshLength,
+            freshView.z / freshLength};
+        if (!projection::detail::checkedVoxelRayOrigin(
+                {freshEye.x, freshEye.y, freshEye.z},
+                {freshDir.x, freshDir.y, freshDir.z}, freshRange)) return;
+        origin = freshEye;
+        dir = freshDir;
+        pickRange = freshRange;
+        placementContext = makePlacementContext(origin, dir, pickRange);
+        target = findProjectionTarget(*player, origin, dir, pickRange,
+            columnDepth, floorBandEnabled, &skippedFloorCells);
+        if (!target || target->cell != cellBefore
+            || target->block->mNetworkId != blockBefore) return;
+        // The plan and packet must name the arriving stack that actually sits
+        // in the destination hotbar slot now: a hotbar result from the real
+        // post-exchange inventory, exactly as the ordinary path derives it.
+        found = findItemSlot(*player, *target->block);
+        if (found.slot != destination || !found.item) {
+            detail::native_inventory_swap::failed = true;
+            return;
+        }
+        nativeExchangeThisAction = true;
+        nativeExchangeThisCall = true;
+    }
     // R19: start the server-synchronized inventory exchange at the FIRST
     // eligible aimed game tick. The old path spent time on full native-facing
     // planning first, then swapped, discarded the plan and waited another
@@ -1827,44 +3241,37 @@ void tickEasyPlaceImpl(LocalPlayer& activePlayer) {
     // net-ID exchange is visible locally, so initiate it before orientation
     // probes. Never double-use/shortcut server inventory authority.
     if (found.slot >= kHotbarSlots) {
+        if (sentInTick > 0) return; // never start a conventional swap mid-burst
         // Back off a rejected swap so it never retries more often than
         // kSwapRetryMs.
-        if (!canSendAnotherInventorySwap(*player,now)) {
+        if (!canSendAnotherInventorySwap(*player,now,ordinaryEasy)) {
             telemetry::count(telemetry::Event::InventorySwapBlocked);
             return;
         }
-        // The server only accepts placements from the selected hotbar slot.
-        // Swap the backpack item into the currently selected slot through a
-        // server-synced NormalTransaction. Do not place in the same tick: the
-        // server's item-stack-net bookkeeping lags the legacy swap, so an
-        // immediate placement can be rejected and then re-throttled by the cell
-        // lock. The next tick finds the item in the hotbar and places via the
+        // The server only accepts placements from a selected hotbar slot.
+        // Swap the backpack item into a safe hotbar slot through a server-synced
+        // NormalTransaction. Do not place in the same tick: the server's
+        // item-stack-net bookkeeping lags the legacy swap, so an immediate
+        // placement can be rejected and then re-throttled by the cell lock. The
+        // next tick finds the item in the hotbar and places via the
         // single-packet fast path.
         auto& inventory = player->getInventory();
-        int const hotbarSlot = chooseHotbarSwapTarget(*player);
+        int const hotbarSlot = chooseHotbarSwapTarget(*player,ordinaryEasy);
         auto const& toItem = inventory.getItem(hotbarSlot);
         auto const receipt=makeSwapReceipt(found.slot,hotbarSlot,*found.item,toItem,now);
         if (!sendInventorySwap(found.slot, hotbarSlot, *found.item, toItem)) return;
-        placementState().recordInventorySwap(receipt);
+        auto const recorded=placementState().recordInventorySwap(receipt);
+        armInventoryResume(*player,*target,recorded,ordinaryEasy);
         placementState().setNextSwapAt(now + kSwapRetryMs);
+        // Protect the destination slot from being the next eviction while the
+        // exchange is in flight.
+        placementState().noteHotbarSlotUsed(hotbarSlot,now);
         preselectPendingEmptyHotbarSlot(*player,hotbarSlot);
         telemetry::count(telemetry::Event::SwapRequested);
         return;
     }
-    // R16: retry a failed heavy orientation prediction only once per 100ms
-    // while aim/eye/item are unchanged. Plain full blocks never enter this
-    // cache. Changing the view or aiming at another block retries immediately.
-    bool const expensivePlan = isViewSensitivePlan(*target->block);
-    FailedPlanKey const failedKey = makeFailedPlanKey(
-        placementContext,target->cell,*target->block,
-        found.item->getAuxValue(),expensivePlan
-    );
-    if (expensivePlan && isFailedPlanCached(failedKey,now)) {
-        telemetry::count(telemetry::Event::FailedPlanCached);
-        if (target->floorBand) { skippedFloorCells.push_back(target->cell); continue; }
-        return;
-    }
-
+    // Re-evaluate orientation and changed support state on every eligible
+    // action; prediction failures never create a time-based retry gate.
     // Directional native prediction may inspect the player's REAL selected
     // item, not just the passed aux. Predict with the projected material held;
     // otherwise an observer in a different hotbar slot can be rejected before
@@ -1879,7 +3286,12 @@ void tickEasyPlaceImpl(LocalPlayer& activePlayer) {
         return;
     }
     // Only send a placement whose full predicted state and official placement
-    // checks match the projection, using the real stack's aux value.
+    // checks match the projection, using the real stack's aux value. Capture
+    // the aux used by the plan: a later same-slot replacement must not be sent
+    // against a plan built for a different material variant.
+    int const plannedAux = found.item->getAuxValue();
+    int const plannedItemIdAux = found.item->getIdAux();
+    int const plannedItemId = found.item->getId();
     auto& region = player->getDimensionBlockSource();
     ProjectionTarget placement;
     if (!resolveOrientedPlacement(
@@ -1888,7 +3300,8 @@ void tickEasyPlaceImpl(LocalPlayer& activePlayer) {
             placementContext,
             target->cell,
             *target->block,
-            found.item->getAuxValue(),
+            plannedAux,
+            stackBlock(*found.item),
             placement
         )) {
         // No placement was accepted; do not leave the user's item changed by
@@ -1899,33 +3312,59 @@ void tickEasyPlaceImpl(LocalPlayer& activePlayer) {
             telemetry::count(telemetry::Event::SelectedSlotMismatch);
             return;
         }
-        if (expensivePlan) {
-            placementState().cacheFailedPlan(
-                failedKey, now, now + kAimedOrientedFailureCacheMs);
-        }
         telemetry::count(telemetry::Event::PlanRejected);
         if(target->block->getTypeName().ends_with("_stairs"))
             telemetry::count(telemetry::Event::StairPlanRejected);
         if(detail::isVanillaConnectivityPlacementBlock(target->block->getTypeName()))
             telemetry::count(telemetry::Event::ConnectivityRejected);
+        if (detail::qaNativeOnly() && !detail::qaLegacyComparator()) {
+            if (placement.orientationClass == detail::NativeOrientationClass::MissingPredictor) {
+                telemetry::count(telemetry::Event::OrientationMissingPredictor);
+                if (telemetry::counters().allowPlanFailureLog(now)) {
+                    LHolo::getInstance().getSelf().getLogger().info(
+                        "NATIVE_QA_PLAN_FAIL cell=({},{},{}) block={} reason=missing-predictor",
+                        target->cell.x, target->cell.y, target->cell.z,
+                        target->block->getTypeName());
+                }
+            } else if (placement.orientationClass
+                == detail::NativeOrientationClass::NoLegalCandidate) {
+                telemetry::count(telemetry::Event::OrientationNoCandidate);
+                if (telemetry::counters().allowPlanFailureLog(now)) {
+                    LHolo::getInstance().getSelf().getLogger().info(
+                        "NATIVE_QA_PLAN_FAIL cell=({},{},{}) block={} reason=no-legal-candidate",
+                        target->cell.x, target->cell.y, target->cell.z,
+                        target->block->getTypeName());
+                }
+            }
+        }
         if (target->floorBand) { skippedFloorCells.push_back(target->cell); continue; }
         return;
     }
     // Resolve builds a fresh ProjectionTarget; preserve the floor context
     // only after its full native placement-state prediction has succeeded.
     placement.floorBand = target->floorBand;
+    // Resolve has rerun ordinary legality on the real local support. A prior
+    // cell can support this action only if its native result and exact local
+    // state were proven; independent existing supports remain unaffected.
+    for (auto const& proof : submittedCells)
+        if (proof.cell == placement.at
+            && (!proof.proven || region.getBlock(placement.at).mNetworkId != proof.networkId)) return;
     if(detail::isVanillaConnectivityPlacementBlock(target->block->getTypeName()))
         telemetry::count(telemetry::Event::ConnectivityAccepted);
     telemetry::count(telemetry::Event::PlanAccepted);
 
-    // Resolve the EXACT native-eligible path before changing the held item.
-    // Never mix native builds with synthetic inventory transactions in a tick.
-    bool const nativeCandidate = placementState().enabled()
-        && !placementState().manualMode() && !placementState().rangeEnabled()
-        && maxPerTick>1 && !placement.interactionRotation
-        && placement.at!=placement.cell
-        && !region.getBlock(placement.at).isAir()
-        && canNativeBurstPlace(placement);
+    // One native build route for every assisted mode. placeBlock() makes the
+    // same decision again immediately before dispatch; using the shared policy
+    // here keeps the burst/slot bookkeeping aligned with the actual route.
+    // A target that needs an exact click/rotation or an air mPos is an explicit
+    // native use, not a buildBlock candidate.
+    bool const qaNativeDispatch = detail::qaNativeOnly()
+        && !detail::qaLegacyComparator();
+    bool const nativeCandidate = qaNativeDispatch
+        ? true
+        : canNativeBuildBlock(
+            *player, placement, found.slot, *found.item,
+            found.slot >= 0 && found.slot < kHotbarSlots);
     // Keep legacy non-opaque sends at one per tick; only proven native
     // floor deepslate joins the multi-placement burst.
     if (nativeCandidate) simpleBurstTarget = true;
@@ -1938,9 +3377,12 @@ void tickEasyPlaceImpl(LocalPlayer& activePlayer) {
             telemetry::count(telemetry::Event::CandidateNonOpaque);
         }
     }
+    if (nativeExchangeThisAction && !nativeCandidate) return;
     if (sentInTick>0 && nativeBurst!=nativeCandidate) return;
     if (sentInTick>0 && !nativeCandidate
         && (found.slot!=burstSlot || found.item->getIdAux()!=burstAux)) return;
+    auto const plannedSupportId = region.getBlock(placement.at).mNetworkId;
+    auto const plannedGhostId = placement.block->mNetworkId;
 
     // Observe a starting quantity/identity for EACH hotbar stack. A stone ->
     // deepslate -> stone batch cannot spend the same 1-item stack twice.
@@ -1948,12 +3390,23 @@ void tickEasyPlaceImpl(LocalPlayer& activePlayer) {
     if (countAtStart[found.slot]<0) {
         countAtStart[found.slot]=swapCount(*found.item);
         auxAtStart[found.slot]=found.item->getIdAux();
+        if (trackNativeIdentity) {
+            idAtStart[found.slot]=found.item->getId();
+            dataAtStart[found.slot]=swapUserData(*found.item);
+        }
     }
-    if (auxAtStart[found.slot]!=found.item->getIdAux()) {
+    // Item type, variant and serialized data are the identity a placement
+    // can name. Net IDs are reassigned by a legitimate native exchange and
+    // by the engine, so they are never compared across a swap; these two
+    // checks only apply to slots the burst has already looked at.
+    if (auxAtStart[found.slot]!=found.item->getIdAux()
+        || (trackNativeIdentity && touchedNativeSlots[found.slot]
+            && (idAtStart[found.slot]!=found.item->getId()
+                || dataAtStart[found.slot]!=swapUserData(*found.item)))) {
         telemetry::count(telemetry::Event::AuxChanged);
         return;
     }
-    int const predictedCount=detail::burstPacketStackCount(
+    int predictedCount=detail::burstPacketStackCount(
         countAtStart[found.slot],swapCount(*found.item),
         sentPerSlot[found.slot]);
     if (predictedCount==0) {
@@ -1961,7 +3414,13 @@ void tickEasyPlaceImpl(LocalPlayer& activePlayer) {
         return;
     }
 
-    if (player->getSelectedItemSlot()!=found.slot || selectedForPrediction) {
+    auto const aimState = ordinaryEasy
+        ? placementState().aimSelection() : detail::AimSelectionState{};
+    bool const aimEquipmentPending = ordinaryEasy && aimState.equipmentPending
+        && aimState.selectedSlot == found.slot
+        && aimState.selectedAux == found.item->getAuxValue();
+    if (player->getSelectedItemSlot()!=found.slot || selectedForPrediction
+        || aimEquipmentPending || nativeExchangeThisAction) {
         // An oriented prediction may have selected the right stack already.
         // Still announce that pre-selection to BDS before any use packet.
         telemetry::count(telemetry::Event::SelectedSlotChanged);
@@ -1982,27 +3441,189 @@ void tickEasyPlaceImpl(LocalPlayer& activePlayer) {
             telemetry::count(telemetry::Event::SelectedSlotMismatch);
             return;
         }
-        if (!nativeCandidate && (!manualPlacement
-            || placement.requireNativeRotationSync)) {
+        if (ordinaryEasy) {
+            // The dispatch path may have performed the selection when the aim
+            // phase could not. Record it, so the next tick does not mistake
+            // LHolo's own selection for deliberate player input.
+            auto aim = placementState().aimSelection();
+            if (sameAimTarget(aim, *target)) {
+                aim.lastSelectedSlot = found.slot;
+                placementState().setAimSelection(aim);
+            }
+            if (aimEquipmentPending) {
+                // The local pre-selection is now announced to the server and
+                // the selected-slot check above passed. The placement below
+                // still carries the same slot and real item.
+                auto announced = placementState().aimSelection();
+                announced.equipmentPending = false;
+                placementState().setAimSelection(announced);
+                telemetry::count(telemetry::Event::AimEquipmentSynced);
+            }
+        }
+        // Fast Easy keeps its existing one-tick equipment settle for the
+        // nonnative fallback. Ordinary Easy Place must send in the SAME tick:
+        // its transaction carries the slot/item and round 4's deferral only
+        // added latency to every material switch.
+        bool const deferLegacySlot = placement.requireNativeRotationSync
+            || (!manualPlacement && placementState().easyMultiMode());
+        if (!nativeCandidate && deferLegacySlot) {
             telemetry::count(telemetry::Event::LegacySlotDeferred);
             return;
         }
     }
     if (sentInTick>0 && placement.requireNativeRotationSync) return;
 
+    // Round 8: a pre-selected slot may now span several ticks (send floor,
+    // plan retry, equipment sync). Re-read the real inventory immediately
+    // before dispatch, so a moved/replaced/consumed stack can never be named
+    // by the placement packet.
+    if (ordinaryEasy) {
+        ItemFind const verified = findItemSlot(*player, *target->block);
+        if (verified.slot != found.slot || !verified.item
+            || verified.item->getAuxValue() != plannedAux
+            || player->getSelectedItemSlot() != found.slot) {
+            telemetry::count(telemetry::Event::AimStackStale);
+            placementState().clearAimSelection();
+            return;
+        }
+    }
+
+    // Planning and equipment notification may invoke other inventory owners.
+    // An event continuation must still hold the exact proven request stack.
+    if (resumeTicket && (found.slot != resumeTicket->targetSlot
+        || !exactResumeTarget(*player, resumeTicket->proof, GetTickCount64()))) {
+        telemetry::count(telemetry::Event::AimStackStale);
+        return;
+    }
+    if (!resumeTicket && tSwapTraceSerial && traceCandidate
+        && (found.slot != traceCandidate->targetSlot
+            || !exactResumeTarget(*player, traceCandidate->proof, GetTickCount64())))
+        tSwapTraceSerial = 0; // Changed ordinary stack cannot inherit exact-proof timing.
+    // Equipment notification can itself invoke callbacks that retire the
+    // world, input or owner. Do not dispatch a second burst action against a
+    // plan from before that callback (ordinary modes keep their old route).
+    if ((sentInTick > 0 || nativeExchangeThisAction) && (client->getLocalPlayer() != player
+        || !client->isInGameInputEnabled() || structure::isGuiVisible()
+        || !placementState().enabled() || !placementState().easyMultiMode()
+        || placementState().manualMode() || placementState().rangeEnabled()
+        || placementState().placementSessionEpoch() != burstSession
+        || placementState().manualInputEpoch() != burstInput
+        || &player->getLevel() != burstLevel
+        || player->getDimensionId() != burstDimension
+        || static_cast<std::uint64_t>(player->getRuntimeID()) != burstRuntime)) return;
+    if (sentInTick > 0 || nativeExchangeThisAction) {
+        // A reentrant equipment callback may register another native or
+        // rotation owner after the earlier admission check.
+        if (detail::rotationPlacementBusy(*player)
+            || detail::nativeBuildBusy(*player)) return;
+        // Equipment delivery may turn or move the player without retiring the
+        // session. A plan made for the preceding ray must not be dispatched
+        // after that callback; the next tick can acquire a fresh target.
+        auto const liveEye = player->getEyePos();
+        auto const liveView = player->getViewVector(1.0f);
+        auto const liveRange = player->getPickRange();
+        float const liveLength = std::sqrt(liveView.x * liveView.x
+            + liveView.y * liveView.y + liveView.z * liveView.z);
+        if (!std::isfinite(liveLength) || liveLength <= 0.0f
+            || liveEye.x != origin.x || liveEye.y != origin.y || liveEye.z != origin.z
+            || liveRange != pickRange
+            || liveView.x / liveLength != dir.x
+            || liveView.y / liveLength != dir.y
+            || liveView.z / liveLength != dir.z) return;
+        // The equipment callback can also replace or consume the selected
+        // stack without changing its slot or owner. Re-read the actual item;
+        // a pointer captured before that callback is not material proof.
+        auto const verified = findItemSlot(*player, *target->block);
+        auto liveGhost = projection::queryPlacementProjection(*player, placement.cell);
+        if (!liveGhost.block && columnDepth > 1 && !placement.floorBand)
+            liveGhost = projection::queryEasyPlaceColumnCell(*player, placement.cell);
+        auto const& held = player->getInventory().getItem(found.slot);
+        predictedCount = detail::burstPacketStackCount(countAtStart[found.slot],
+            swapCount(held), sentPerSlot[found.slot]);
+        for (auto const& proof : submittedCells)
+            if (proof.proven && region.getBlock(proof.cell).mNetworkId != proof.networkId) return;
+        // Item type, variant and user data are the observable identity of
+        // the held stack. A net/block runtime ID the engine reassigned is
+        // adopted; requiring it unchanged rejected legitimate exchanges.
+        if (!liveGhost.block || !liveGhost.missing
+            || liveGhost.block->mNetworkId != plannedGhostId
+            || !region.getBlock(placement.cell).isAir()
+            || region.getBlock(placement.at).mNetworkId != plannedSupportId
+            || verified.slot != found.slot || !verified.item
+            || player->getSelectedItemSlot() != found.slot
+            || held.isNull() || held.getId() != plannedItemId
+            || held.getAuxValue() != plannedAux
+            || (trackNativeIdentity && touchedNativeSlots[found.slot]
+                && (held.getId() != idAtStart[found.slot]
+                    || swapUserData(held) != dataAtStart[found.slot]))
+            || predictedCount == 0) return;
+        found = verified;
+        // The live stack is this action's material; a later action in the
+        // same burst budgets against that same actual stack.
+        if (touchedNativeSlots[found.slot]) {
+            countAtStart[found.slot] = swapCount(held);
+            sentPerSlot[found.slot] = 0;
+        }
+    }
+    if (trackNativeIdentity
+        && static_cast<std::uint64_t>(player->getLevel().getCurrentTick().tickID)
+            != burstTickId) return;
     ItemStack packetItem=*found.item;
     if (!nativeCandidate && sentPerSlot[found.slot]>0)
         setBurstPacketItemCount(packetItem,predictedCount);
     telemetry::count(telemetry::Event::BeforeDispatch);
+    telemetry::swapPhases().mark(tSwapTraceSerial, telemetry::SwapPhase::Dispatch, GetTickCount64());
     auto const submit = placeBlock(*player, placement, found.slot, packetItem);
+    if (ordinaryEasy) {
+        auto aim = placementState().aimSelection();
+        aim.swapTrace.reset();
+        placementState().setAimSelection(aim);
+    }
+    if (submit == detail::PlacementDispatchResult::Queued)
+        telemetry::swapPhases().mark(tSwapTraceSerial, telemetry::SwapPhase::Queued, GetTickCount64());
+    else if (submit == detail::PlacementDispatchResult::Rejected)
+        telemetry::swapPhases().mark(tSwapTraceSerial, telemetry::SwapPhase::Rejected, GetTickCount64());
+    if (resumeTicket) {
+        // Sent is the existing pipeline result (native return/local apply/send
+        // evidence or legacy sender submission), never server acceptance.
+        telemetry::count(detail::isPlacementSent(submit)
+            ? telemetry::Event::ResumeDispatchSent
+            : submit == detail::PlacementDispatchResult::Queued
+                ? telemetry::Event::ResumeDispatchQueued
+                : telemetry::Event::ResumeDispatchRejected);
+    }
     // Queued rotations will mark the cell only in the actual native
     // forwarding hook; the pending manual press remains open meanwhile.
     if (!detail::isPlacementSent(submit)) return;
     markPlaced(placement.cell, now);
+    // Reentrant native callbacks can change the world/owner before return.
+    // Do not use the resulting local prediction unless the result was genuinely
+    // successful AND the exact projected block is still present in this world.
+    bool const chainProof = submit == detail::PlacementDispatchResult::NativeApplied
+        && client->getLocalPlayer() == player
+        && placementState().placementSessionEpoch() == burstSession
+        && placementState().manualInputEpoch() == burstInput
+        && &player->getLevel() == burstLevel
+        && player->getDimensionId() == burstDimension
+        && static_cast<std::uint64_t>(player->getRuntimeID()) == burstRuntime
+        && region.getBlock(placement.cell).mNetworkId == plannedGhostId;
+    submittedCells.push_back({placement.cell, plannedGhostId, chainProof});
+    placementState().noteHotbarSlotUsed(found.slot,now);
     if (sentInTick==0) nativeBurst=nativeCandidate;
     burstSlot=found.slot;
-    burstAux=found.item->getIdAux();
+    burstAux=plannedItemIdAux;
+    // A native exchange only moves the count baseline to the arriving stack
+    // it spent from; the burst never mixes budgets across a foreign stack.
     ++sentPerSlot[found.slot];
+    if (nativeExchangeThisCall) {
+        using namespace ::lholo::place::detail::native_inventory_swap;
+        tNativeArrivalSlot = found.slot;
+        tNativeArrivalCount = predictedCount;
+        ++tNativePlaceCount;
+        countAtStart[found.slot] = predictedCount;
+        sentPerSlot[found.slot] = 0;
+        touchedNativeSlots[found.slot] = true;
+    }
     ++sentInTick;
     if (sentInTick == 2) telemetry::count(telemetry::Event::BurstSecond);
     else if (sentInTick == 3) telemetry::count(telemetry::Event::BurstThird);
@@ -2018,9 +3639,178 @@ void tickEasyPlaceImpl(LocalPlayer& activePlayer) {
     if (placement.requireNativeRotationSync || !simpleBurstTarget) return;
     }
 }
+
+// Called by the existing post-origin InventorySlot/InventoryContent hooks.
+// Only the player's own inventory can continue an ordinary-Easy exchange.
+[[maybe_unused]] void handleInventoryResumeEvent(Player& player, int containerId, int slot) {
+    if (containerId != static_cast<int>(ContainerID::Inventory)) return;
+    // Disable/unload quiesces hooks before state is released. A callback already
+    // inside origin() must not revive placement after that boundary.
+    if (!placementRuntimeReady()) return;
+    if (tEventResumeActive) return;
+    auto const ticket = placementState().inventoryResumeTicket();
+    if (!ticket || !ticket->ordinaryEasy) return;
+    if (slot >= 0 && slot != ticket->sourceSlot && slot != ticket->targetSlot) return;
+    telemetry::count(telemetry::Event::InventoryResumeAttempted);
+    // Test the thread/reentrancy boundary BEFORE reading any client, player or
+    // inventory state. A foreign callback may only publish copied request data.
+    if (gTickActive.load(std::memory_order_acquire)
+        || gGameTickThread.load(std::memory_order_acquire) != GetCurrentThreadId()) {
+        (void)placementState().requestInventoryResume(ticket->serial);
+        // An already coalesced duplicate must not retire the original ticket.
+        telemetry::count(telemetry::Event::InventoryResumeFallback);
+        return;
+    }
+    auto const now = GetTickCount64();
+    auto const confirmed = confirmInventoryResume(player, now, ticket->serial);
+    if (!confirmed) {
+        telemetry::count(telemetry::Event::InventoryResumeFallback);
+        return;
+    }
+    // The real after-image is present and the owner/mode/world still match.
+    // Clear the receipt and its retry floor, then run the same ordinary-Easy
+    // dispatch pipeline. It revalidates the current aim and every send gate.
+    placementState().clearInventorySwap();
+    tickEasyPlaceImpl(static_cast<LocalPlayer&>(player), &*confirmed);
+    telemetry::observeInventoryResume(
+        now >= confirmed->issuedAt ? now - confirmed->issuedAt : 0);
+}
+
+[[maybe_unused]] detail::NativeBuildResult executeNativeBuildRequestImpl(
+    LocalPlayer& player,
+    detail::NativeBuildRequest const& request
+) {
+    detail::NativeBuildResult rejected{};
+    auto reject = [&](char const* reason) {
+        telemetry::swapPhases().mark(request.inventorySwapSerial, telemetry::SwapPhase::Rejected, GetTickCount64());
+        LHolo::getInstance().getSelf().getLogger().info(
+            "NATIVE_QA_REJECT cell=({},{},{}) orientation={} reason={}",
+            request.cellX, request.cellY, request.cellZ,
+            detail::nativeOrientationClassName(request.orientation), reason);
+        return rejected;
+    };
+    auto client = ll::service::getClientInstance();
+    if (!client || client->getLocalPlayer() != &player
+        || !client->isInGameInputEnabled() || structure::isGuiVisible()) {
+        return reject("client-input");
+    }
+    auto& state = placementState();
+    auto const now = GetTickCount64();
+    if (request.inputEpoch != state.manualInputEpoch()
+        || request.mode != static_cast<std::uint8_t>(state.placementMode())
+        || request.dimension != static_cast<int>(player.getDimensionId())
+        || (request.expiresAt && now > request.expiresAt)) {
+        return reject("owner-epoch-cooldown");
+    }
+    if (request.face >= 6 || request.slot < 0 || request.slot >= kHotbarSlots)
+        return reject("face-slot");
+    if (player.getSelectedItemSlot() != request.slot) return reject("selected-slot");
+    auto const& live = player.getInventory().getItem(request.slot);
+    if (live.isNull() || live.getId() != request.itemId
+        || live.getAuxValue() != request.itemAux || swapCount(live) <= 0) {
+        return reject("selected-item");
+    }
+    BlockPos const cell{request.cellX, request.cellY, request.cellZ};
+    BlockPos const support{request.supportX, request.supportY, request.supportZ};
+    auto& region = player.getDimensionBlockSource();
+    if (!region.getBlock(cell).isAir() || recentlyPlaced(cell, now)
+        || region.getBlock(support).isAir()
+        || region.getBlock(support).getBlockType().isInteractiveBlock()
+        || neighborOf(support, request.face) != cell
+        || region.getBlock(support).mNetworkId != request.supportNetworkId) {
+        return reject("target-support");
+    }
+    auto const ghost = projection::queryPlacementProjection(player, cell);
+    if (!ghost.block || !ghost.missing
+        || ghost.block->mNetworkId != request.ghostRuntimeId) {
+        return reject("projection-ghost");
+    }
+    auto const eye = player.getEyePos();
+    float const dx = request.clickX - eye.x;
+    float const dy = request.clickY - eye.y;
+    float const dz = request.clickZ - eye.z;
+    float const pickRange = player.getPickRange();
+    if (!std::isfinite(pickRange) || pickRange <= 0.0f
+        || dx * dx + dy * dy + dz * dz > pickRange * pickRange) {
+        return reject("reach");
+    }
+    Vec3 const click{request.clickX, request.clickY, request.clickZ};
+    if (!placementPathVisible(region, eye, click, cell, support))
+        return reject("visibility");
+    if (request.rotationRequired
+        && (request.orientation == detail::NativeOrientationClass::Unknown
+            || request.orientation == detail::NativeOrientationClass::NoLegalCandidate
+            || request.orientation == detail::NativeOrientationClass::MissingPredictor)) {
+        return reject("rotation-class");
+    }
+
+    // One native action owns the engine at a time. A queued request that
+    // arrives while another native call is executing is dropped, never
+    // converted into a legacy use.
+    static std::atomic_bool executing{};
+    if (executing.exchange(true, std::memory_order_acq_rel)) return reject("native-busy");
+    if (!claimOrdinaryPlacementAction(player)) {
+        executing.store(false, std::memory_order_release);
+        return reject("placement-tick-budget");
+    }
+    detail::NativeBuildResult result{};
+    telemetry::swapPhases().mark(request.inventorySwapSerial, telemetry::SwapPhase::NativeAttempt, GetTickCount64());
+    try {
+        result = detail::nativeBuildWithContext(player, request,
+            request.rotationRequired);
+    } catch (...) {
+        // A native call may have serialized a Place before throwing; the
+        // result object is unavailable. Drop the execution guard first, even
+        // if recording the uncertain-cell lock itself cannot allocate.
+        executing.store(false, std::memory_order_release);
+        markPlaced(cell,GetTickCount64());
+        throw;
+    }
+    executing.store(false, std::memory_order_release);
+    telemetry::recordNativeSwapResult(request.inventorySwapSerial, result.submitted,
+        result.localApplied, result.sendObserved, GetTickCount64());
+
+    telemetry::count(telemetry::Event::NativeAttempt);
+    telemetry::count(result.submitted ? telemetry::Event::NativeReturnedTrue
+                                      : telemetry::Event::NativeReturnedFalse);
+    if (result.sendObserved) {
+        telemetry::count(telemetry::Event::NativeSendObserved);
+        telemetry::swapPhases().mark(request.inventorySwapSerial, telemetry::SwapPhase::Send, GetTickCount64());
+    }
+    if (result.localApplied && !result.submitted)
+        telemetry::count(telemetry::Event::NativeLocalConfirm);
+    if (!nativeBuildSucceeded(result)) {
+        telemetry::count(telemetry::Event::NativeRejected);
+        LHolo::getInstance().getSelf().getLogger().info(
+            "NATIVE_QA_REJECT cell=({},{},{}) orientation={} reason=native-no-send",
+            request.cellX, request.cellY, request.cellZ,
+            detail::nativeOrientationClassName(request.orientation));
+        return result;
+    }
+    markPlaced(cell, now);
+    state.noteHotbarSlotUsed(request.slot, now);
+    if (state.manualMode() && request.inputEpoch == state.manualInputEpoch()) {
+        state.setLastManualPlaceAt(now);
+        state.setManualPlaceRequested(false);
+    }
+    return result;
+}
+
 } // namespace
 
 namespace detail {
+namespace native_inventory_swap {
+// Production native Legacy exchange is restricted to the local player,
+// supported game modes and an installed send-observation hook. No QA file
+// or environment setting is required. Unsupported contexts keep the normal path.
+bool nativeSwapEnabled(Player& player) {
+    auto client = ll::service::getClientInstance();
+    return eligible(client && client->getLocalPlayer() == &player,
+        player.getPlayerGameType() == GameType::Survival || player.getPlayerGameType() == GameType::Creative,
+        nativeSwapSenderReady(),
+        gGameTickThread.load(std::memory_order_acquire) == GetCurrentThreadId());
+}
+} // namespace native_inventory_swap
 
 ManualTargetStatus manualTargetStatusUnderCrosshair(Player& localPlayer) {
     // Called only after isLocalManualBuild verifies the GameMode's receiver.
@@ -2043,6 +3833,114 @@ void tickEasyPlace(LocalPlayer& player) {
     tickEasyPlaceImpl(player);
 }
 
+void notifyInventorySlotApplied(int containerId, int slot) noexcept {
+    try {
+        app::hook_lifecycle::DetourGuard guard;
+        if (containerId != static_cast<int>(ContainerID::Inventory)) return;
+        if (!guard || !app::hook_lifecycle::isRunning()) {
+            telemetry::count(telemetry::Event::ResumeLifecycleStopped);
+            return;
+        }
+        if (!placementRuntimeReady()) {
+            telemetry::count(telemetry::Event::ResumeRuntimeUnavailable);
+            return;
+        }
+        if (tEventResumeActive) {
+            telemetry::count(telemetry::Event::ResumeReentrant);
+            return;
+        }
+        auto const ticket = placementState().inventoryResumeTicket();
+        if (!ticket || !ticket->ordinaryEasy
+            || (slot >= 0 && slot != ticket->sourceSlot && slot != ticket->targetSlot)) return;
+        telemetry::swapPhases().mark(ticket->serial, telemetry::SwapPhase::Notification, GetTickCount64());
+        bool const tickActive = gTickActive.load(std::memory_order_acquire);
+        bool const foreignThread = gGameTickThread.load(std::memory_order_acquire)
+            != GetCurrentThreadId();
+        if (tickActive || foreignThread) {
+            telemetry::count(telemetry::Event::InventoryResumeAttempted);
+            if (tickActive) telemetry::count(telemetry::Event::ResumeReentrant);
+            if (foreignThread) telemetry::count(telemetry::Event::ResumeForeignThread);
+            if (!placementState().requestInventoryResume(ticket->serial))
+                telemetry::count(telemetry::Event::ResumeDuplicate);
+            telemetry::count(telemetry::Event::InventoryResumeFallback);
+            return;
+        }
+        // Packet origin has returned, but it supplies no borrowed Player lifetime
+        // or projection-resource lease. Acquire both here on the observed game
+        // thread; never retain an engine pointer across a deferred callback.
+        auto resourceLease = resourcepacks::state().enter(resourcepacks::Role::Projection);
+        if (!resourceLease) {
+            telemetry::count(telemetry::Event::ResumeResourceUnavailable);
+            return;
+        }
+        if (!placementRuntimeReady()) {
+            telemetry::count(telemetry::Event::ResumeRuntimeUnavailable);
+            return;
+        }
+        auto client = ll::service::getClientInstance();
+        auto* player = client ? client->getLocalPlayer() : nullptr;
+        if (player) handleInventoryResumeEvent(*player, containerId, slot);
+    } catch (...) {
+        // Packet callbacks must never propagate into the engine. The receipt
+        // remains for the normal bounded tick reconciliation.
+    }
+}
+
+// Read-only observation of what the burst produced. It never reports server
+// acceptance; it only lets an offline fixture confirm which stack an
+// accepted native write was authorized with.
+int nativeBurstArrivalSlot() noexcept
+{ return native_inventory_swap::tNativeArrivalSlot; }
+int nativeBurstArrivalCount() noexcept
+{ return native_inventory_swap::tNativeArrivalCount; }
+int nativeBurstPlaceCount() noexcept
+{ return native_inventory_swap::tNativePlaceCount; }
+
+NativeBuildResult executeNativeBuildRequest(
+    Player& player,
+    NativeBuildRequest const& request
+) noexcept {
+    try {
+        return executeNativeBuildRequestImpl(
+            static_cast<LocalPlayer&>(player), request);
+    } catch (...) {
+        return {};
+    }
+}
+
+// Read-only observation of what the burst produced. It never reports
+// server acceptance; it only lets an offline fixture confirm which
+// stack each accepted native write was authorized with.
+
 } // namespace lholo::place::detail
+
+std::optional<ProjectionPickTarget> visibleProjectionPickTarget(LocalPlayer& player) {
+    auto client = ll::service::getClientInstance();
+    if (!client || client->getLocalPlayer() != &player) return std::nullopt;
+    // Creative is the only mode that may create/select an item from a ghost.
+    // Survival/adventure must keep vanilla's real-block/inventory behavior.
+    if (player.getPlayerGameType() != GameType::Creative) return std::nullopt;
+    if (!client->isInGameInputEnabled()) return std::nullopt;
+
+    Vec3 const origin = player.getEyePos();
+    Vec3 const rawDir = player.getViewVector(1.0f);
+    float const length = std::sqrt(
+        rawDir.x * rawDir.x + rawDir.y * rawDir.y + rawDir.z * rawDir.z);
+    if (length <= 0.0f) return std::nullopt;
+    Vec3 const dir{rawDir.x / length, rawDir.y / length, rawDir.z / length};
+    float const pickRange = player.getPickRange();
+    if (!projection::detail::checkedVoxelRayOrigin(
+            {origin.x, origin.y, origin.z}, {dir.x, dir.y, dir.z}, pickRange)) {
+        return std::nullopt;
+    }
+    // Pick mode fixes depth at one and disables the floor band: the result is
+    // the first visible ghost under the ordinary crosshair, never a scanned
+    // candidate. The ray itself enforces reach and real-block occlusion.
+    auto const target = findProjectionTarget(
+        player, origin, dir, pickRange, 1, false, nullptr, true);
+    if (!target || !target->block) return std::nullopt;
+    return ProjectionPickTarget{
+        target->cell, target->face, target->clickPos, target->block};
+}
 
 } // namespace lholo::place

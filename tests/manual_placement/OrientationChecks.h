@@ -61,7 +61,7 @@ inline void runOrientationChecks(Player& player) {
             } else {
                 check(wasSent==detail::PlacementDispatchResult::Queued&&sent.empty()&&detail::rotatedQueueCalls==1,
                     "off-axis six-way placement queues one native interaction, no fake ack");
-                float const expectedPitch=direction==1?-80.F:direction==0?80.F:0.F;
+                float const expectedPitch=direction==1?-89.F:direction==0?89.F:0.F;
                 check(detail::rotatedQueuePitch==expectedPitch,
                     "vertical six-way family carries the exact selected native-predictor pitch");
                 if(direction>=2) {
