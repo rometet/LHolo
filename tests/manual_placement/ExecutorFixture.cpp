@@ -602,6 +602,8 @@ std::vector<ProjectionTarget> aimedSequence;
 std::size_t aimedSequenceIndex{};
 std::vector<Vec3> fixtureRayDirections;
 bool useActualRay{};
+// The existing geometry regression cases explicitly retain the legacy strategy.
+bool fixtureFarRay = false;
 int lastRayDepth{-1};
 bool lastRayFloorBand{};
 [[maybe_unused]] bool lastRayPick{};
@@ -726,10 +728,10 @@ void consumeBrokenProjectionCells(Player&,std::uint64_t) {}
 void updateAimedProjectedBlockName(Block const*) {}
 std::optional<ProjectionTarget> findProjectionTarget(Player& player,Vec3 const& origin,Vec3 const& dir,float distance,int depth = 1,
     bool floorBandEnabled = false, std::vector<BlockPos> const* skippedFloorCells = nullptr,
-    bool pickMode = false) {
+    bool pickMode = false, bool farRayEnabled = false) {
     lastRayDepth=depth;lastRayFloorBand=floorBandEnabled;lastRayPick=pickMode;
     fixtureRayDirections.push_back(dir);
-    if (useActualRay) return findProjectionTargetActual(player,origin,dir,distance,depth,floorBandEnabled,skippedFloorCells,pickMode);
+    if (useActualRay) return findProjectionTargetActual(player,origin,dir,distance,depth,floorBandEnabled,skippedFloorCells,pickMode,farRayEnabled && fixtureFarRay);
     if (!aimedSequence.empty()) {
         auto const result=aimedSequenceIndex >= aimedSequence.size()
             ? aimedSequence.back() : aimedSequence[aimedSequenceIndex++];
@@ -782,7 +784,7 @@ void reset(Player& p) {
     fixtureTime=1000;fixtureGameTick.reset();factoryAvailable=true;clientAvailable=true;fixtureGui=false;heldExempt=false;
     fixtureThreadId=1;fixtureLifecycleRunning=true;fixtureRuntimeReady=true;fixtureClientReads=0;
     gGameTickThread.store(0);gTickActive.store(false);tEventResumeActive=false;
-    sent.clear();sentActions.clear();nativeSent.clear();nativeBuildSucceeds=true;gPendingBdsStops.clear();swaps=0;planned=0;plannedCells.clear();planOutcomes.clear();projection::candidates.clear();projection::columnBlocks.clear();projection::rangeQueries=0;aimed.reset();aimedSequence.clear();aimedSequenceIndex=0;fixtureRayDirections.clear();fixtureAimedGhosts.clear();useActualRay=false;lastRayDepth=-1;lastRayFloorBand=false;lastRayPick=false;
+    sent.clear();sentActions.clear();nativeSent.clear();nativeBuildSucceeds=true;gPendingBdsStops.clear();swaps=0;planned=0;plannedCells.clear();planOutcomes.clear();projection::candidates.clear();projection::columnBlocks.clear();projection::rangeQueries=0;aimed.reset();aimedSequence.clear();aimedSequenceIndex=0;fixtureRayDirections.clear();fixtureAimedGhosts.clear();useActualRay=false;fixtureFarRay=false;lastRayDepth=-1;lastRayFloorBand=false;lastRayPick=false;
     predictionInputs.clear();suppliedPrediction=nullptr;lastPredictionSource=nullptr;
     nativeBuildAppliesLocally=false;nativeBuildPlacedBlock=nullptr;fixtureNativePlayer=&p;fixtureNativeDispatchSeen=false;nativeBuildEmitsPacket=false;fixtureThrowAfterNativeBuild=false;fixtureAfterNativeBuild=nullptr;
     detail::setQaPlacementSettingsForTest({});
@@ -1170,6 +1172,58 @@ int main() {
         pick=findProjectionTargetActual(player,player.eye,player.view,5,4,true,nullptr,true);
         check(pick.has_value() && pick->cell==BlockPos{2,67,3},
             "creative pick never opens the floor band");
+    }
+
+    // Exact production far-ray body: nearest solid is an occluder, and a
+    // successful local placement advances the target toward the eye.
+    {
+        reset(player);
+        player.eye={2.5f,67.5f,0.5f};player.view={0,0,1};player.reach=6;
+        for(int z=1;z<=5;++z) projection::candidates.push_back({2,67,z,&stone});
+        player.region.cells[{2,67,5}]=stone;
+        for(int z=4;z>=1;--z) {
+            auto target=findProjectionTargetActual(player,player.eye,player.view,6,4,true,nullptr,false,true);
+            check(target && target->cell==BlockPos{2,67,z},"far ray advances toward eye after local apply");
+            if(target) player.region.cells[target->cell]=stone;
+        }
+        check(!findProjectionTargetActual(player,player.eye,player.view,6,4,true,nullptr,false,true),
+            "far ray cannot select through the nearest placed block");
+        reset(player);
+        player.eye={2.5f,67.5f,0.5f};player.view={0,0,1};player.reach=6;
+        projection::candidates={{2,67,1,&stone},{2,67,4,&stone}};
+        player.region.cells[{2,67,2}]=stone;
+        auto target=findProjectionTargetActual(player,player.eye,player.view,6,4,true,nullptr,false,true);
+        check(target && target->cell==BlockPos{2,67,1},"far ray stops at unrelated real block");
+        auto pick=findProjectionTargetActual(player,player.eye,player.view,6,4,true,nullptr,true,true);
+        check(pick && pick->cell==BlockPos{2,67,1},"pick remains nearest even with far flag");
+    }
+
+    // Trial scheduler: the actual DDA ray and actual tick loop run together.
+    // The boundary double locally applies each native placement; no BDS ACK.
+    {
+        reset(player);state.setPlacementMode(PlacementMode::EasyMulti);
+        state.setEasyPlaceMaxPerTick(4);state.setEasyPlaceColumnDepth(4);
+        useActualRay=true;fixtureFarRay=true;fixtureRealSupportForNative=true;
+        nativeBuildAppliesLocally=true;nativeBuildEmitsPacket=true;
+        nativeBuildPlacedBlock=&stone;
+        player.inventory.items[0]={1,0,4};
+        player.eye={2.5f,67.5f,0.5f};player.view={0,0,1};player.reach=6;
+        for(int z=1;z<=4;++z) projection::candidates.push_back({2,67,z,&stone});
+        player.region.cells[{2,67,5}]=stone;
+        planOutcomes[2]=true;
+        tickEasyPlaceImpl(player);
+        check(nativeSent.size()==4 && sent.empty(),"far ray tick dispatches four native placements");
+        if(nativeSent.size()==4) {
+            bool correct=true;
+            for(int i=0;i<4;++i)
+                correct=correct && nativeSent[i].pos==BlockPos{2,67,5-i}
+                    && nativeSent[i].time==1000 && nativeSent[i].face==2;
+            check(correct,"far ray native support progresses 5,4,3,2 in one tick");
+        }
+        for(int z=1;z<=4;++z)
+            check(player.region.getBlock({2,67,z}).mNetworkId==stone.mNetworkId,
+                "far ray locally applied target matches stone");
+        reset(player);
     }
 
     // End-to-end offline scheduler: production ray returns lower Y each time,

@@ -972,7 +972,8 @@ std::optional<ProjectionTarget> findProjectionTarget(
     int          columnDepth = 1,
     bool         floorBandEnabled = false,
     std::vector<BlockPos> const* skippedFloorCells = nullptr,
-    bool         pickMode = false
+    bool         pickMode = false,
+    bool         farRayEnabled = false
 ) {
     auto const rayOrigin = projection::detail::checkedVoxelRayOrigin(
         {origin.x, origin.y, origin.z}, {dir.x, dir.y, dir.z}, maxDist);
@@ -1069,6 +1070,11 @@ std::optional<ProjectionTarget> findProjectionTarget(
     int z = (*rayOrigin)[2];
     BlockPos const originCell{x, y, z};
     auto tMaxX = axisX.nextBoundary, tMaxY = axisY.nextBoundary, tMaxZ = axisZ.nextBoundary;
+    // Trial: retain the last missing cell strictly before the first real block.
+    // Recast after every accepted placement; no off-ray floor/column expansion.
+    std::optional<BlockPos> farCell;
+    Block const* farBlock = nullptr;
+    bool const farRay = farRayEnabled && !pickMode;
 
     for (int step = 0; step < 512; ++step) {
         double tEnter;
@@ -1093,6 +1099,7 @@ std::optional<ProjectionTarget> findProjectionTarget(
 
         BlockPos const cell{x, y, z};
         if (!region.getBlock(cell).isAir()) {
+            if (farRay) break;
             // A real block blocks the ray. Placing into the camera-side cell
             // (the vanilla placement position) fills an adjacent ghost. Never
             // target the cell the camera itself is standing in.
@@ -1148,6 +1155,15 @@ std::optional<ProjectionTarget> findProjectionTarget(
         }
         auto const query = projection::queryPlacementProjection(player, cell);
         if (!query.block || !query.missing) continue;
+        if (farRay) {
+            if (cell != originCell && !recentlyPlaced(cell, GetTickCount64())
+                && (!skippedFloorCells || std::find(skippedFloorCells->begin(),
+                    skippedFloorCells->end(), cell) == skippedFloorCells->end())) {
+                farCell = cell;
+                farBlock = query.block;
+            }
+            continue;
+        }
         if (pickMode) {
             // The camera's own cell is never a pick target; the first visible
             // ghost beyond it is. No floor band or column scan is allowed.
@@ -1173,6 +1189,7 @@ std::optional<ProjectionTarget> findProjectionTarget(
         if (!recentlyPlaced(cell, GetTickCount64()))
             return selectPlacementTarget(region, cell, dir, query.block);
     }
+    if (farCell && farBlock) return selectPlacementTarget(region, *farCell, dir, farBlock);
     return std::nullopt;
 }
 
@@ -2812,7 +2829,7 @@ void tickEasyPlaceImpl(
     {
         telemetry::ScopedTimer rayTimer(telemetry::Stage::Ray);
         target = findProjectionTarget(*player, origin, dir, pickRange,
-            columnDepth, floorBandEnabled, &skippedFloorCells);
+            columnDepth, floorBandEnabled, &skippedFloorCells, false, multiPlacement);
     }
     updateAimedProjectedBlockName(
         showProjectedBlockName && target ? target->block : nullptr
@@ -3057,7 +3074,7 @@ void tickEasyPlaceImpl(
                     {dir.x, dir.y, dir.z}, pickRange)) return;
             placementContext = makePlacementContext(origin, dir, pickRange);
             target = findProjectionTarget(*player, origin, dir, pickRange,
-                columnDepth, floorBandEnabled, &skippedFloorCells);
+                columnDepth, floorBandEnabled, &skippedFloorCells, false, multiPlacement);
             if (!target) return;
         }
 
@@ -3220,7 +3237,7 @@ void tickEasyPlaceImpl(
         pickRange = freshRange;
         placementContext = makePlacementContext(origin, dir, pickRange);
         target = findProjectionTarget(*player, origin, dir, pickRange,
-            columnDepth, floorBandEnabled, &skippedFloorCells);
+            columnDepth, floorBandEnabled, &skippedFloorCells, false, multiPlacement);
         if (!target || target->cell != cellBefore
             || target->block->mNetworkId != blockBefore) return;
         // The plan and packet must name the arriving stack that actually sits
