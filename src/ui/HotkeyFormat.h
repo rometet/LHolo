@@ -18,7 +18,13 @@ inline constexpr unsigned int kHotkeyModifierShift   = 4u;
 
 bool isModifierKey(unsigned int key);
 
+// Human-readable key name from the active keyboard layout. Never returns a raw
+// VK number: an unmappable key falls back to a localized "unknown key" label.
 std::string hotkeyName(unsigned int key);
+
+// "Ctrl + Alt" style prefix for a modifier mask. Returns an empty string for a
+// zero mask. Uses the same modifier order as hotkeyChordName.
+std::string modifierChordName(unsigned int modifiers);
 
 std::string hotkeyChordName(unsigned int modifiers, unsigned int key);
 

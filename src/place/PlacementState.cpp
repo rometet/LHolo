@@ -18,10 +18,19 @@ PlacementState& PlacementState::getInstance() {
 bool PlacementState::enabled() const { return mEnabled.load(std::memory_order_acquire); }
 void PlacementState::setEnabled(bool enabled) {
     std::lock_guard lock(mManualInputMutex);
-    if (mEnabled.load(std::memory_order_relaxed) == enabled) return;
+    bool const changed = mEnabled.load(std::memory_order_relaxed) != enabled
+        || (!enabled && mEasyMultiMode.load(std::memory_order_relaxed));
+    if (!changed) return;
     mEnabled.store(enabled, std::memory_order_release);
+    // Disabling the easy route must also disable its explicit high-speed
+    // variant; enabling the ordinary flag never turns multi on by itself.
+    if (!enabled) mEasyMultiMode.store(false, std::memory_order_release);
     invalidateManualInputLocked(true);
     ++mModesRevision;
+}
+
+bool PlacementState::easyMultiMode() const {
+    return mEasyMultiMode.load(std::memory_order_acquire);
 }
 
 bool PlacementState::rangeEnabled() const { return mRangeEnabled.load(std::memory_order_acquire); }
@@ -45,22 +54,108 @@ void PlacementState::setManualMode(bool manual) {
 PlacementModes PlacementState::modes() const {
     std::lock_guard lock(mManualInputMutex);
     return {mEnabled.load(std::memory_order_relaxed), mManualMode.load(std::memory_order_relaxed),
-        mRangeEnabled.load(std::memory_order_relaxed), mModesRevision};
+        mRangeEnabled.load(std::memory_order_relaxed), mEasyMultiMode.load(std::memory_order_relaxed),
+        mModesRevision};
+}
+
+PlacementMode PlacementState::placementMode() const {
+    std::lock_guard lock(mManualInputMutex);
+    return modeFromFlags(
+        mEnabled.load(std::memory_order_relaxed),
+        mRangeEnabled.load(std::memory_order_relaxed),
+        mManualMode.load(std::memory_order_relaxed),
+        mEasyMultiMode.load(std::memory_order_relaxed)
+    );
+}
+
+PlacementMode PlacementState::desiredMode() const {
+    return static_cast<PlacementMode>(mDesiredMode.load(std::memory_order_acquire));
+}
+
+bool PlacementState::applyModeLocked(PlacementMode mode) {
+    auto const enabled = isEasyPlacementMode(mode);
+    auto const multi = mode == PlacementMode::EasyMulti;
+    auto const range = mode == PlacementMode::Range;
+    auto const manual = mode == PlacementMode::Manual;
+    if (mEnabled.load(std::memory_order_relaxed) == enabled
+        && mEasyMultiMode.load(std::memory_order_relaxed) == multi
+        && mRangeEnabled.load(std::memory_order_relaxed) == range
+        && mManualMode.load(std::memory_order_relaxed) == manual) {
+        return false;
+    }
+    mEnabled.store(enabled, std::memory_order_release);
+    mEasyMultiMode.store(multi, std::memory_order_release);
+    mRangeEnabled.store(range, std::memory_order_release);
+    mManualMode.store(manual, std::memory_order_release);
+    // Any effective mode change retires the old input, even if the manual flag
+    // stays set while Range or Easy becomes the active executor route.
+    invalidateManualInputLocked(true);
+    // Round 8: a mode change also retires the previous aim decision, including
+    // a manual override, so re-enabling Easy Place can select the aimed
+    // material again at the current crosshair.
+    clearAimSelection();
+    ++mModesRevision;
+    return true;
+}
+
+bool PlacementState::setPlacementMode(PlacementMode mode) {
+    if (!isValidPlacementMode(static_cast<int>(mode))) mode = PlacementMode::Off;
+    std::lock_guard lock(mManualInputMutex);
+    mDesiredMode.store(static_cast<int>(mode), std::memory_order_release);
+    return applyModeLocked(mode);
+}
+
+std::optional<PlacementMode> PlacementState::toggleMode(PlacementMode target) {
+    if (target == PlacementMode::Off
+        || !isValidPlacementMode(static_cast<int>(target))) {
+        return std::nullopt;
+    }
+    std::lock_guard lock(mManualInputMutex);
+    auto const current = modeFromFlags(
+        mEnabled.load(std::memory_order_relaxed),
+        mRangeEnabled.load(std::memory_order_relaxed),
+        mManualMode.load(std::memory_order_relaxed),
+        mEasyMultiMode.load(std::memory_order_relaxed)
+    );
+    // The high-speed key is a variant toggle, not an assisted-placement off
+    // switch: pressing it again returns to ordinary Easy Place. Every other
+    // route keeps the established on/off toggle semantics.
+    auto const next = target == PlacementMode::EasyMulti
+        ? (current == PlacementMode::EasyMulti ? PlacementMode::Easy
+                                               : PlacementMode::EasyMulti)
+        : (current == target ? PlacementMode::Off : target);
+    if (!applyModeLocked(next)) return std::nullopt;
+    mDesiredMode.store(static_cast<int>(next), std::memory_order_release);
+    return next;
 }
 
 bool PlacementState::applyModes(PlacementModes const& modes) {
     std::lock_guard lock(mManualInputMutex);
     if (modes.revision != mModesRevision) return false;
-    auto const manualChanged = mManualMode.load(std::memory_order_relaxed) != modes.manual;
-    if (mEnabled.load(std::memory_order_relaxed) == modes.enabled
-        && mRangeEnabled.load(std::memory_order_relaxed) == modes.range && !manualChanged) return true;
-    mEnabled.store(modes.enabled, std::memory_order_release);
-    mRangeEnabled.store(modes.range, std::memory_order_release);
-    mManualMode.store(modes.manual, std::memory_order_release);
-    // Any effective mode change retires the old input, even if the manual flag
-    // stays set while Range or Easy becomes the active executor route.
-    invalidateManualInputLocked(true);
-    ++mModesRevision;
+    // A malformed snapshot can carry more than one flag. Persist and apply the
+    // one mode the runtime actually uses instead of leaving two routes armed.
+    auto const requested = modeFromFlags(
+        modes.enabled, modes.range, modes.manual, modes.multi);
+    // Only an effective change records the new intent. A no-op frame (for
+    // example the all-off model built before a re-enable restore) must not
+    // overwrite a desired mode that is waiting to be restored.
+    if (applyModeLocked(requested)) {
+        mDesiredMode.store(static_cast<int>(requested), std::memory_order_release);
+    } else {
+        // A malformed snapshot can request a second flag while the effective
+        // mode stays the same (for example manual plus range). The route is
+        // still Manual, but the stale press must not survive the rejected
+        // transition; invalidate it without changing the persisted intent.
+        bool const snapshotFlagsChanged =
+            modes.enabled != mEnabled.load(std::memory_order_relaxed)
+            || modes.range != mRangeEnabled.load(std::memory_order_relaxed)
+            || modes.manual != mManualMode.load(std::memory_order_relaxed)
+            || modes.multi != mEasyMultiMode.load(std::memory_order_relaxed);
+        if (snapshotFlagsChanged) {
+            invalidateManualInputLocked(true);
+            ++mModesRevision;
+        }
+    }
     return true;
 }
 
@@ -179,15 +274,32 @@ void PlacementState::setNextPlaceAt(std::uint64_t time) {
     mNextPlaceAt.store(time, std::memory_order_release);
 }
 
+bool PlacementState::claimOrdinaryPlacementTick(std::uint64_t tick) {
+    std::lock_guard lock(mSessionCacheMutex);
+    if (mOrdinaryPlacementTickClaimed && tick <= mOrdinaryPlacementTick) return false;
+    mOrdinaryPlacementTickClaimed = true;
+    mOrdinaryPlacementTick = tick;
+    return true;
+}
+
 std::uint64_t PlacementState::nextSwapAt() const {
     return mNextSwapAt.load(std::memory_order_acquire);
 }
 void PlacementState::setNextSwapAt(std::uint64_t time) {
     mNextSwapAt.store(time, std::memory_order_release);
 }
-void PlacementState::recordInventorySwap(InventorySwapReceipt receipt) {
+InventorySwapReceipt PlacementState::recordInventorySwap(InventorySwapReceipt receipt) {
     std::lock_guard lock(mSessionCacheMutex);
-    mPendingInventorySwap=receipt;
+    if (receipt.serial == 0) {
+        ++mInventorySwapSerial;
+        if (mInventorySwapSerial == 0) ++mInventorySwapSerial;
+        receipt.serial = mInventorySwapSerial;
+    }
+    mPendingInventorySwap = receipt;
+    // A new exchange supersedes every continuation captured for the old one.
+    mInventoryResume.reset();
+    mInventoryResumeRequested.store(0, std::memory_order_release);
+    return receipt;
 }
 std::optional<InventorySwapReceipt> PlacementState::pendingInventorySwap() const {
     std::lock_guard lock(mSessionCacheMutex);
@@ -196,6 +308,74 @@ std::optional<InventorySwapReceipt> PlacementState::pendingInventorySwap() const
 void PlacementState::clearInventorySwap() {
     std::lock_guard lock(mSessionCacheMutex);
     mPendingInventorySwap.reset();
+    mInventoryResume.reset();
+    mInventoryResumeRequested.store(0, std::memory_order_release);
+    // The 200 ms retry floor belongs to an unconfirmed receipt. Never let it
+    // outlive the receipt: a completed exchange must resume immediately.
+    mNextSwapAt.store(0, std::memory_order_release);
+}
+
+void PlacementState::armInventoryResume(InventoryResumeTicket ticket) {
+    std::lock_guard lock(mSessionCacheMutex);
+    if (!mPendingInventorySwap || ticket.serial == 0
+        || mPendingInventorySwap->serial != ticket.serial) return;
+    mInventoryResume = ticket;
+    mInventoryResumeRequested.store(0, std::memory_order_release);
+}
+
+std::optional<InventoryResumeTicket> PlacementState::inventoryResumeTicket() const {
+    std::lock_guard lock(mSessionCacheMutex);
+    return mInventoryResume;
+}
+
+void PlacementState::clearInventoryResume() {
+    std::lock_guard lock(mSessionCacheMutex);
+    mInventoryResume.reset();
+    mInventoryResumeRequested.store(0, std::memory_order_release);
+}
+
+bool PlacementState::requestInventoryResume(std::uint64_t serial) {
+    std::lock_guard lock(mSessionCacheMutex);
+    if (!mInventoryResume || mInventoryResume->serial != serial) return false;
+    std::uint64_t expected = 0;
+    return mInventoryResumeRequested.compare_exchange_strong(
+        expected, serial, std::memory_order_acq_rel, std::memory_order_acquire);
+}
+
+std::uint64_t PlacementState::takeInventoryResumeRequest() {
+    return mInventoryResumeRequested.exchange(0, std::memory_order_acq_rel);
+}
+
+AimSelectionState PlacementState::aimSelection() const {
+    std::lock_guard lock(mSessionCacheMutex);
+    auto result = mAimSelection;
+    result.generation = mAimGeneration;
+    return result;
+}
+
+void PlacementState::setAimSelection(AimSelectionState state) {
+    std::lock_guard lock(mSessionCacheMutex);
+    // A mode/world reset that happened after the caller's read must win.
+    if (state.generation != mAimGeneration) return;
+    mAimSelection = state;
+}
+
+void PlacementState::clearAimSelection() {
+    std::lock_guard lock(mSessionCacheMutex);
+    ++mAimGeneration;
+    mAimSelection = {};
+}
+
+std::uint64_t PlacementState::hotbarSlotUsedAt(int slot) const {
+    if (slot < 0 || slot >= kTrackedHotbarSlots) return 0;
+    return mHotbarSlotUsedAt[static_cast<std::size_t>(slot)].load(
+        std::memory_order_acquire);
+}
+
+void PlacementState::noteHotbarSlotUsed(int slot, std::uint64_t time) {
+    if (slot < 0 || slot >= kTrackedHotbarSlots) return;
+    mHotbarSlotUsedAt[static_cast<std::size_t>(slot)].store(
+        time, std::memory_order_release);
 }
 
 bool PlacementState::recentPlacementActive(std::int64_t cell, std::uint64_t now) const {
@@ -293,25 +473,43 @@ void PlacementState::setAimedProjectedBlockName(std::string name) {
 }
 
 void PlacementState::resetDimensionSession() {
+    // Retire pending use-on lifecycle actions even if the engine reuses the
+    // same player/Level pointers and dimension when a world session changes.
+    mPlacementSessionEpoch.fetch_add(1, std::memory_order_acq_rel);
     resetManualInput();
     mNextPlaceAt.store(0, std::memory_order_release);
     mNextSwapAt.store(0, std::memory_order_release);
+    for (auto& usedAt : mHotbarSlotUsedAt) {
+        usedAt.store(0, std::memory_order_release);
+    }
     mRangePlanCursor.store(0, std::memory_order_release);
     mNextAutoPlacementSuppressionExpiry.store(0, std::memory_order_release);
     {
         std::lock_guard lock(mSessionCacheMutex);
         mRecentPlacements.clear();
+        mOrdinaryPlacementTickClaimed = false;
+        mOrdinaryPlacementTick = 0;
         mPendingInventorySwap.reset();
+        mInventoryResume.reset();
+        mInventoryResumeRequested.store(0, std::memory_order_release);
+        ++mAimGeneration;
+        mAimSelection = {};
         mAutoPlacementSuppressions.clear();
         mFailedRangePlans.clear();
     }
     setAimedProjectedBlockName({});
 }
 
+bool PlacementState::restoreDesiredMode() {
+    std::lock_guard lock(mManualInputMutex);
+    return applyModeLocked(desiredMode());
+}
+
 void PlacementState::resetWorldSession() {
     {
         std::lock_guard lock(mManualInputMutex);
         mEnabled.store(false, std::memory_order_release);
+        mEasyMultiMode.store(false, std::memory_order_release);
         mRangeEnabled.store(false, std::memory_order_release);
         mManualMode.store(false, std::memory_order_release);
         invalidateManualInputLocked(true);
@@ -319,6 +517,10 @@ void PlacementState::resetWorldSession() {
         // Retirement must reject it rather than enabling the next session.
         ++mModesRevision;
     }
+    // Clear everything that points at the previous world. The desired mode is
+    // deliberately left untouched: the world-exit caller restores it with
+    // restoreDesiredMode() only after this transient state is gone, so a stale
+    // placement queue can never be revived together with the preference.
     resetDimensionSession();
 }
 

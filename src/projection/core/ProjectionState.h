@@ -244,6 +244,14 @@ struct ProjectionState {
     // bit 1: liquid layer has expected type. Completeness still uses
     // progressCorrect. This separate mask is only for material quantity.
     std::vector<uchar>              progressMaterialTypePresent;
+    // False while a transform/move/structure change has invalidated the mask
+    // and the correction scan is rebuilding it. Capture must not publish a
+    // partially rebuilt mask during that window.
+    bool                            progressMaterialBaselineValid{true};
+    // Bounded material changes since progressMaterialHistoryBaseRevision. A
+    // consumer older than that revision must capture a full baseline.
+    std::vector<MaterialProgressChange> progressMaterialChanges;
+    std::uint64_t                   progressMaterialHistoryBaseRevision{};
     // Changes whenever the per-cell correctness snapshot changes. Consumers
     // can use this to rebuild derived data (such as material HUD rows) only
     // when necessary instead of rescanning the structure every frame.

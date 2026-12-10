@@ -103,7 +103,7 @@ constexpr std::uintmax_t kMaximumStructureFileSize = 512ull * 1024ull * 1024ull;
 constexpr std::size_t    kMaximumInflatedFileSize  = 1024ull * 1024ull * 1024ull;
 std::atomic_uint64_t     gGeneration{0};
 
-void assignMaterialIndices(LoadedStructure& loaded) {
+void assignMaterialIndicesImpl(LoadedStructure& loaded) {
     std::map<std::string, std::uint64_t> bodyCounts;
     std::map<std::string, std::uint64_t> liquidCounts;
     std::unordered_map<Block const*, std::string> cachedKeys;
@@ -856,7 +856,7 @@ std::shared_ptr<LoadedStructure> finalizeMcstructure(
             }
 
             if (!loaded->renderBlocks.empty()) {
-                assignMaterialIndices(*loaded);
+                assignMaterialIndicesImpl(*loaded);
                 loaded->generation =
                     gGeneration.fetch_add(1, std::memory_order_acq_rel) + 1;
                 loaded->sourcePath = prepared->path;
@@ -1001,7 +1001,7 @@ std::shared_ptr<LoadedStructure> finalizeMcstructure(
         });
     }
 
-    assignMaterialIndices(*loaded);
+    assignMaterialIndicesImpl(*loaded);
     loaded->renderBlocks.packFromValues(loaded->sizeX,loaded->sizeY,loaded->sizeZ);
     loaded->generation = gGeneration.fetch_add(1, std::memory_order_acq_rel) + 1;
     loaded->sourcePath = prepared->path;
@@ -1196,7 +1196,7 @@ std::shared_ptr<LoadedStructure> loadMcstructure(std::filesystem::path const& pa
             std::move(blockEntityNbt)
         });
     }
-    assignMaterialIndices(*loaded);
+    assignMaterialIndicesImpl(*loaded);
     loaded->renderBlocks.packFromValues(loaded->sizeX,loaded->sizeY,loaded->sizeZ);
     loaded->generation = gGeneration.fetch_add(1, std::memory_order_acq_rel) + 1;
     loaded->sourcePath = path;
@@ -1473,7 +1473,7 @@ std::shared_ptr<LoadedStructure> loadLitematic(std::filesystem::path const& path
         return std::tie(left.x, left.y, left.z) < std::tie(right.x, right.y, right.z);
     });
     loaded->primaryBlocks = loaded->renderBlocks.size();
-    assignMaterialIndices(*loaded);
+    assignMaterialIndicesImpl(*loaded);
     loaded->renderBlocks.packFromValues(loaded->sizeX,loaded->sizeY,loaded->sizeZ);
     loaded->generation = gGeneration.fetch_add(1, std::memory_order_acq_rel) + 1;
     loaded->sourcePath = path;
@@ -1484,6 +1484,14 @@ std::shared_ptr<LoadedStructure> loadLitematic(std::filesystem::path const& path
 }
 
 } // namespace
+
+std::uint64_t nextStructureGeneration() {
+    return gGeneration.fetch_add(1, std::memory_order_acq_rel) + 1;
+}
+
+void assignMaterialIndices(LoadedStructure& loaded) {
+    assignMaterialIndicesImpl(loaded);
+}
 
 std::shared_ptr<LoadedStructure> makeCachedRegionView(
     std::shared_ptr<LoadedStructure const> source) {
@@ -1582,7 +1590,7 @@ void filterLoadedRegions(LoadedStructure& loaded,std::vector<RegionSetting> cons
             return !enabled(ownerAt(b.x,b.y,b.z));
         });
         loaded.primaryBlocks=loaded.renderBlocks.size();
-        assignMaterialIndices(loaded);
+        assignMaterialIndicesImpl(loaded);
         loaded.renderBlocks.packFromValues(loaded.sizeX,loaded.sizeY,loaded.sizeZ);
         return;
     }
@@ -1620,7 +1628,7 @@ void filterLoadedRegions(LoadedStructure& loaded,std::vector<RegionSetting> cons
             if(owners[i]<activeMask.size() && activeMask[owners[i]])
                 loaded.renderBlocks.push_back(source.renderBlocks[i]);
         loaded.primaryBlocks=loaded.renderBlocks.size();
-        assignMaterialIndices(loaded);
+        assignMaterialIndicesImpl(loaded);
         loaded.renderBlocks.packFromValues(loaded.sizeX,loaded.sizeY,loaded.sizeZ);
         return;
     }
@@ -1671,7 +1679,7 @@ void filterLoadedRegions(LoadedStructure& loaded,std::vector<RegionSetting> cons
         return std::tie(a.x,a.y,a.z)<std::tie(b.x,b.y,b.z);
     });
     loaded.primaryBlocks=loaded.renderBlocks.size();
-    assignMaterialIndices(loaded);
+    assignMaterialIndicesImpl(loaded);
 }
 // Merge native Bedrock schematics using their saved world origins. Each part
 // retains its original blocks as a named region, so the per-region visibility
@@ -1813,7 +1821,7 @@ std::shared_ptr<LoadedStructure> finalizeCompositeMcstructure(
             return std::tie(a.x,a.y,a.z)<std::tie(b.x,b.y,b.z);
         });
     result->primaryBlocks=result->renderBlocks.size();
-    assignMaterialIndices(*result);
+    assignMaterialIndicesImpl(*result);
     result->generation=gGeneration.fetch_add(1,std::memory_order_acq_rel)+1;
     return result;
 }

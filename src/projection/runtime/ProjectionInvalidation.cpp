@@ -245,14 +245,26 @@ ProjectionInvalidationResult reconcileProjectionInvalidation(
             state.progressWrongStateCount, 0);
     }
 
+    if (result.geometryTransformChanged || result.placementMoved) {
+        // The correction scan is reset by the corresponding placement rebuild.
+        // Block HUD capture until every cell has been re-evaluated at the new
+        // transform/origin; the old mask is not a valid baseline in between.
+        state.progressMaterialBaselineValid = false;
+    }
+
     // Rotation/mirror alter local block models, so only those require throwing
     // away every GPU mesh. XYZ movement stays represented by the world matrix.
     if (result.geometryTransformChanged) {
+        // Bulk retirement must invalidate the entire draw cache, even when
+        // only one of the new sections uploads before this frame submits.
+        state.drawCache.invalidateAllMeshes();
+        ++state.meshUploadRevision;
         state.correctionStates.fill(CorrectionState::Missing);
         std::fill(state.missingLayers.begin(), state.missingLayers.end(), MissingLayerBoth);
         for (auto& sectionState : state.sections) {
             for (auto& mesh : sectionState.meshes) mesh.reset();
             sectionState.blendSource.reset();
+            sectionState.mixedGlassLiquid.reset();
             sectionState.blendSortKeyValid = false;
             sectionState.blendSortUnsupported = false;
         }
@@ -285,6 +297,9 @@ ProjectionInvalidationResult reconcileProjectionInvalidation(
         std::fill(state.progressMaterialTypePresent.begin(),
             state.progressMaterialTypePresent.end(), 0);
         ++state.progressRevision;
+        resetMaterialProgressHistory(
+            state.progressMaterialChanges, state.progressMaterialHistoryBaseRevision,
+            state.progressRevision);
         std::fill(state.progressErrorKind.begin(), state.progressErrorKind.end(), 0);
         state.progressCorrectCount = 0;
         state.progressVisibleCorrectCount = 0;
@@ -293,6 +308,13 @@ ProjectionInvalidationResult reconcileProjectionInvalidation(
         state.progressExtraCount = 0;
         resetPublishedBuildProgressCounts();
     }
+
+    // XYZ movement leaves the local mask pointing at the previous world origin.
+    // The projection is fully rebuilt at the new origin, which resets and
+    // re-runs the correction scan; the HUD key includes the offset, so a
+    // consumer cannot reuse the old anchor's snapshot. Do not clear the mask
+    // here: the tick thread could briefly observe an all-missing mask before
+    // the rebuild marks placementBuildActive.
 
     if (result.geometryTransformChanged || result.layerChanged) {
         state.progressVisibleCorrectCount = 0;

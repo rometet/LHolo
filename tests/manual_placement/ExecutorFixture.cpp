@@ -1,8 +1,14 @@
+#define LHOLO_FIXTURE_NATIVE_SWAP 1
 #include "resourcepacks/WorldPackReloadState.h"
 // Actual PlacementExecutor bodies with explicit offline boundary doubles.
 // These doubles supply query/planner/packet results, never native/server success.
 #include "place/PlacementState.h"
+#include "place/NativeBuildPolicy.h"
+#include "place/NativeBuildRouting.h"
+#include "place/NativePlacementQa.h"
+#include "place/NativeInventorySwap.h"
 #include "place/EasyPlaceTelemetry.h"
+#include "place/InventorySwapPhases.h"
 #include "place/PlacementDirectionRules.h"
 #include "place/ManualPlacementRules.h"
 #include "place/PlacementRotation.h"
@@ -16,6 +22,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <limits>
 #include <memory>
@@ -24,12 +31,17 @@
 #include <tuple>
 #include <unordered_map>
 #include <vector>
+#include <variant>
 #include <stdexcept>
 
 using uchar = unsigned char;
+bool fixtureNativeSwapEnabled{};
 using uint = unsigned int;
 struct LHolo {
-    struct Logger { template<class... Args> void debug(char const*, Args&&...) {} };
+    struct Logger {
+        template<class... Args> void debug(char const*, Args&&...) {}
+        template<class... Args> void info(char const*, Args&&...) {}
+    };
     struct Self { Logger logger; Logger& getLogger() { return logger; } } self;
     static LHolo& getInstance() { static LHolo instance; return instance; }
     Self& getSelf() { return self; }
@@ -38,19 +50,27 @@ struct Vec3 { float x{},y{},z{}; };
 struct Vec2 { float x{},y{};bool operator==(Vec2 const&) const=default; };
 bool orientationProbe{},throwOnOverride{};
 bool fixtureObserverNeedsSelectedItem{};
+bool fixtureSlabPredictionByHit{};
 int fixtureHeldSlot{};
 bool fixtureLegacySlotSetterNoop{};
 int fixtureSuppliesSelectCalls{};
 std::vector<std::pair<std::string,int>> fixtureWireOrder;
+std::function<void()> fixtureAfterEquipment;
 struct BlockPos {
     int x{},y{},z{};
     bool operator==(BlockPos const&) const = default;
     bool operator<(BlockPos const& p) const { return std::tie(x,y,z)<std::tie(p.x,p.y,p.z); }
     BlockPos operator+(BlockPos const& p) const { return {x+p.x,y+p.y,z+p.z}; }
 };
-struct ActorRuntimeID { std::uint64_t rawID{}; bool operator==(ActorRuntimeID const&) const=default; };
-struct Level {};
-struct Player;
+struct ActorRuntimeID { std::uint64_t rawID{}; bool operator==(ActorRuntimeID const&) const=default;
+    operator std::uint64_t() const { return rawID; } };
+extern std::uint64_t fixtureTime;
+std::optional<std::uint64_t> fixtureGameTick;
+struct Tick { std::uint64_t tickID{}; };
+struct Level {
+    Tick getCurrentTick() const { return {fixtureGameTick.value_or(fixtureTime / 50)}; }
+};
+class Player;
 enum class ContainerID;
 struct MockSupplies {
     Player* owner{};
@@ -78,15 +98,47 @@ struct Facing {
         static std::array<uchar,6> const value{{1,0,3,2,5,4}};return value;
     }
 };
+struct Item {
+    bool damageable{}, food{}, bucket{}, throwable{}, dye{}, fertilizer{}, pattern{};
+    bool isDamageable() const { return damageable; }
+    bool isFood() const { return food; }
+    bool isBucket() const { return bucket; }
+    bool isThrowable() const { return throwable; }
+    bool isDye() const { return dye; }
+    bool isFertilizer() const { return fertilizer; }
+    bool isPattern() const { return pattern; }
+};
+struct Block;
+struct ItemDescriptor {
+    Item const* definition{};
+    Item const* getItem() const { return definition; }
+    // Boundary stand-in: production only uses this to recognise a resolved
+    // block item; the fixture classifies through the item-definition flags.
+    Block const* getBlock() const { return nullptr; }
+};
 struct ItemStack {
     int key{}, aux{}, count{};
     int netId{};
     std::string itemName{};
+    bool blockItem{true};
+    Block const* mBlock{};
+    // Explicit boundary for the round-7 "do not evict a unique tool" policy.
+    // Production reads the real Item definition through getDescriptor().
+    bool nonBuildingItem{};
+    std::string userData{};
     bool operator==(ItemStack const&) const = default;
     bool isNull() const { return count==0; }
+    int getId() const { return key; }
     int getIdAux() const { return key; }
     int getAuxValue() const { return aux; }
     std::string getTypeName() const { return itemName; }
+    ItemDescriptor getDescriptor() const {
+        static Item const building{}; // no non-building flag
+        static Item const utility{
+            .damageable=true,.food=true,.bucket=true,.throwable=true,
+            .dye=true,.fertilizer=true,.pattern=true};
+        return {nonBuildingItem ? &utility : &building};
+    }
 };
 struct Block {
     std::string name{"minecraft:stone"};
@@ -115,9 +167,11 @@ struct BlockSource {
     }
 };
 struct Inventory { std::array<ItemStack,36> items{}; ItemStack const& getItem(int i) const { return items.at(i); } };
-struct Player {
+class Player {
+public:
     Vec2 rotation{17,0};
     Vec3 eye{}, view{1,0,0}; float reach=4;
+    mutable int viewReads{};
     Inventory inventory; int selected{}, setSlotCalls{}; BlockSource region;
     MockNativeModeStorage mGameMode;
     MockSuppliesStorage mInventory;
@@ -129,19 +183,36 @@ struct Player {
     }
     Vec3 getPosition() const { return {}; }
     Vec3 getEyePos() const { return eye; }
-    Vec3 getViewVector(float) const { return view; }
+    Vec3 getViewVector(float) const { ++viewReads; return view; }
     float getPickRange() const { return reach; }
     ActorRuntimeID getRuntimeID() const { return {555}; }
+    int getDimensionId() const { return 0; }
     Level& getLevel() const { static Level testLevel; return testLevel; }
     Vec2 const& getRotation() const { return rotation; }
     BlockSource& getDimensionBlockSource() { return region; }
 };
 using LocalPlayer=Player;
+
+namespace lholo::place::detail::native_inventory_swap {
+// Boundary double for production local-player / mode / sender readiness; grants nothing.
+bool nativeSwapEnabled(Player&) { return fixtureNativeSwapEnabled; }
+}
 struct PredictionInput { BlockPos cell;uchar face;Vec3 relative;int aux; };
 std::vector<PredictionInput> predictionInputs;
 Block const* suppliedPrediction{};
+Block const* lastPredictionSource{};
 Block const& Block::getPlacementBlock(Player& p,BlockPos const& cell,uchar face,Vec3 const& relative,int aux) const {
+    lastPredictionSource=this;
     predictionInputs.push_back({cell,face,relative,aux});
+    if(fixtureSlabPredictionByHit && isSlabBlock()) {
+        // Supplied predictor result: check the production planner's use of the
+        // face and support-relative hit, not native Bedrock predictor fidelity.
+        static Block predicted;
+        predicted=*this;
+        predicted.states["minecraft:vertical_half"] =
+            face==0 || (face!=1 && relative.y>=0.5f) ? "top" : "bottom";
+        return predicted;
+    }
     if(orientationProbe&&name.ends_with("_stairs")) {
         static Block predicted;predicted=*this;++predicted.mNetworkId;
         int dir=static_cast<int>(std::floor(std::fmod(p.rotation.y+360.F,360.F)/90.F));
@@ -279,6 +350,10 @@ struct Sent {
 struct SwapSent { std::vector<InventoryAction> actions;std::uint64_t time{}; };
 std::uint64_t fixtureTime{};
 std::uint64_t GetTickCount64() { return fixtureTime; }
+std::uint32_t fixtureThreadId=1;
+std::uint32_t GetCurrentThreadId() { return fixtureThreadId; }
+bool fixtureLifecycleRunning=true, fixtureRuntimeReady=true;
+int fixtureClientReads{};
 bool factoryAvailable=true, clientAvailable=true, fixtureGui{}, heldExempt{};
 bool normalFactoryAvailable=true;
 int normalFactoryCalls{};
@@ -288,18 +363,87 @@ std::vector<Sent> sent;
 struct NativeBuildSent { BlockPos pos; uchar face; HandSlot hand; std::uint64_t time; bool isSimTick; };
 std::vector<NativeBuildSent> nativeSent;
 bool nativeBuildSucceeds = true;
+bool nativeBuildAppliesLocally = false;
+bool nativeBuildEmitsPacket = false;
+bool fixtureThrowAfterNativeBuild{};
+std::function<void()> fixtureAfterNativeBuild;
+Block const* nativeBuildPlacedBlock{};
+Player* fixtureNativePlayer{};
+bool fixtureNativeDispatchSeen{};
 bool GameMode::buildBlock(BlockPos const& pos, uchar face, HandSlot hand, bool isSimTick) {
     fixtureWireOrder.emplace_back("build",fixtureHeldSlot);
+    fixtureNativeDispatchSeen = lholo::place::detail::nativeDispatchInProgress();
     nativeSent.push_back({pos,face,hand,fixtureTime,isSimTick});
+    if (fixtureAfterNativeBuild) {
+        auto callback=std::move(fixtureAfterNativeBuild);
+        callback();
+    }
+    if (fixtureThrowAfterNativeBuild) {
+        fixtureThrowAfterNativeBuild=false;
+        throw std::runtime_error("native use may have crossed the sender");
+    }
+    if (nativeBuildAppliesLocally && nativeBuildPlacedBlock && fixtureNativePlayer) {
+        auto const destination = pos + Facing::DIRECTION().at(face);
+        fixtureNativePlayer->region.cells[destination] = *nativeBuildPlacedBlock;
+    }
     return nativeBuildSucceeds;
 }
+namespace lholo::place::detail {
+std::optional<NativeBuildRequest>& fixtureQueuedNativeBuild() {
+    static std::optional<NativeBuildRequest> value;
+    return value;
+}
+NativeBuildResult nativeBuildWithContext(
+    Player& player, NativeBuildRequest const& request, bool
+) {
+    NativeBuildResult result{};
+    NativeSendObservation observation{};
+    {
+        NativeSendObservationScope scope(observation);
+        if (nativeBuildEmitsPacket) recordNativePlacePacket();
+        auto const& gameMode=player.mGameMode.get();
+        if (gameMode) {
+            NativeDispatchScope dispatchScope;
+            result.submitted=gameMode->buildBlock(
+                BlockPos{request.supportX,request.supportY,request.supportZ},
+                request.face,HandSlot::Mainhand,false);
+        }
+    }
+    result.sendObserved=observation.placePackets!=0;
+    result.localApplied=!player.region.getBlock(
+        BlockPos{request.cellX,request.cellY,request.cellZ}).isAir();
+    return result;
+}
+bool queueNativeBuild(NativeBuildRequest request) noexcept {
+    auto& pending=fixtureQueuedNativeBuild();
+    if (pending) return false;
+    pending=request;
+    return true;
+}
+bool nativeBuildBusy(Player const&) noexcept {
+    return fixtureQueuedNativeBuild().has_value();
+}
+void cancelNativeBuild() noexcept { fixtureQueuedNativeBuild().reset(); }
+void nativeBuildCompleted() noexcept {}
+NativeBuildResult executeNativeBuildRequest(
+    Player& player, NativeBuildRequest const& request
+) noexcept {
+    auto result=nativeBuildWithContext(player,request,request.rotationRequired);
+    fixtureQueuedNativeBuild().reset();
+    return result;
+}
+} // namespace lholo::place::detail
 std::vector<SwapSent> swapSent;
 int swaps{}, planned{};
 std::vector<int> plannedCells;
 std::map<int,bool> planOutcomes;
 bool useActualPlanner{};
 bool fixtureRealSupportForNative{};
+bool fixtureDependentSupport{};
 bool queueRotationOnPlan{};
+bool fixtureApplySwapSynchronously{};
+bool fixtureThrowAfterUseSend{};
+Player* fixtureSwapPlayer{};
 struct PacketSender {
     void sendToServer(MobEquipmentPacket const& packet) {
         fixtureWireOrder.emplace_back("equip",packet.payload.selectedSlot);
@@ -307,16 +451,33 @@ struct PacketSender {
             || packet.payload.slot!=packet.payload.selectedSlot
             || packet.payload.container!=ContainerID::Inventory)
             throw std::runtime_error("Malformed selected-equipment packet");
+        // Test-only one-shot boundary: models another inventory owner moving
+        // the stack between the equipment announcement and the use packet.
+        if (fixtureAfterEquipment) {
+            auto callback=std::move(fixtureAfterEquipment);
+            fixtureAfterEquipment=nullptr;
+            callback();
+        }
     }
     void sendToServer(PlayerActionPacket const& packet) {
         sentActions.push_back({packet.mAction,packet.mPos.value,fixtureTime});
     }
     void sendToServer(InventoryTransactionPacket const& packet) {
         if(packet.payload.tx->fixtureType==ComplexInventoryTransaction::Type::NormalTransaction) {
-            ++swaps;swapSent.push_back({packet.payload.tx->mTransaction.value.actions,fixtureTime});return;
+            auto const actions=packet.payload.tx->mTransaction.value.actions;
+            ++swaps;swapSent.push_back({actions,fixtureTime});
+            if(fixtureApplySwapSynchronously && fixtureSwapPlayer)
+                for(auto const& action:actions)
+                    fixtureSwapPlayer->inventory.items.at(action.slot)=action.after;
+            return;
         }
         auto const& tx=static_cast<ItemUseInventoryTransaction const&>(*packet.payload.tx);
+        fixtureWireOrder.emplace_back("send",tx.mSlot);
         sent.push_back({tx.mPos,tx.mClickPos,tx.mSlot,tx.mItem.value.mIncludeNetIds,tx.mFace,tx.mTargetBlockId,tx.selected,fixtureTime});
+        if (fixtureThrowAfterUseSend) {
+            fixtureThrowAfterUseSend=false;
+            throw std::runtime_error("send crossed sender before reporting failure");
+        }
     }
 };
 struct Client {
@@ -325,7 +486,7 @@ struct Client {
     bool isInGameInputEnabled() const { return inputEnabled; }
     PacketSender& getPacketSender() { return sender; }
 } fixtureClient;
-namespace ll::service { Client* getClientInstance() { return clientAvailable?&fixtureClient:nullptr; } }
+namespace ll::service { Client* getClientInstance() { ++fixtureClientReads;return clientAvailable?&fixtureClient:nullptr; } }
 std::unique_ptr<ComplexInventoryTransaction> ComplexInventoryTransaction::fromType(Type type,InventoryTransaction) {
     if(type==Type::NormalTransaction) {
         ++normalFactoryCalls;
@@ -335,14 +496,26 @@ std::unique_ptr<ComplexInventoryTransaction> ComplexInventoryTransaction::fromTy
     return factoryAvailable?std::make_unique<ItemUseInventoryTransaction>():nullptr;
 }
 namespace lholo::place {
+bool placementRuntimeReady();
+bool placementRuntimeReady() { return fixtureRuntimeReady; }
 namespace block {
+// Manual placement deliberately differs from the neutral block->item fallback
+// in production for some state-derived conversions. The fixture offset lets a
+// test reproduce "backpack exact stack + hotbar neutral stack" without changing
+// any production rule.
+int fixtureManualPlacementAuxOffset{};
 ItemStack makePlacementItem(Block const& b) { return {b.material,0,1}; }
-ItemStack makeManualPlacementItem(Block const& b) { return makePlacementItem(b); }
+ItemStack makeManualPlacementItem(Block const& b) {
+    if (fixtureManualPlacementAuxOffset != 0 && b.name == "minecraft:hopper")
+        return {b.material + fixtureManualPlacementAuxOffset,0,1};
+    return makePlacementItem(b);
+}
 #include "BlockIdentity.inc"
 }
 namespace detail {
 struct PlacementContext { Vec3 eye; float reachSquared; std::int64_t eyeX{},eyeY{},eyeZ{}; int viewX{},viewY{},viewZ{}; };
 }
+std::map<BlockPos,Block const*> fixtureAimedGhosts;
 namespace projection {
 struct Candidate { int x{},y{},z{};Block const* block{};bool missing=true; };
 std::vector<Candidate> candidates;
@@ -356,7 +529,12 @@ Candidate queryProjection(Player&,BlockPos const& p) {
     return {};
 }
 Candidate queryPlacementProjection(Player& player,BlockPos const& p) {
-    return queryProjection(player,p);
+    auto const projected=queryProjection(player,p);
+    if (projected.block) return projected;
+    auto const it=fixtureAimedGhosts.find(p);
+    if (it!=fixtureAimedGhosts.end())
+        return {p.x,p.y,p.z,it->second,player.region.getBlock(p).isAir()};
+    return projected;
 }
 Candidate queryEasyPlaceColumnCell(Player& player,BlockPos const& p) {
     auto it=columnBlocks.find(p);
@@ -383,7 +561,10 @@ enum class TextKey { ActionHintNoMatchingItem,ActionHintManualModeBlocked };
 struct Message { TextKey key; };
 }
 namespace app {
-namespace hook_lifecycle { struct DetourGuard { explicit operator bool() const { return true; } }; }
+namespace hook_lifecycle {
+struct DetourGuard { explicit operator bool() const { return fixtureLifecycleRunning; } };
+bool isRunning() noexcept { return fixtureLifecycleRunning; }
+}
 template<class F,class E> bool invokeNativeCallback(F&& fn,E&& error) {
     try {fn();return true;} catch(...) {error("supplied callback fault");return false;}
 }
@@ -399,7 +580,7 @@ bool fixtureRotationBusy{};
 bool rotationPlacementBusy(Player const&) noexcept { return fixtureRotationBusy; }
 bool queueRotationPlacement(Player&,BlockPos const&,std::int64_t,unsigned,int,
     ItemStack const&,float pitch,float yaw,std::unique_ptr<ComplexInventoryTransaction>,
-    bool mustMatchNative,bool mustPrimeStair) {
+    bool mustMatchNative,bool mustPrimeStair,std::uint64_t) {
     ++rotatedQueueCalls;rotatedQueuePitch=pitch;rotatedQueueYaw=yaw;
     rotatedQueueStrict=mustMatchNative;rotatedQueueStair=mustPrimeStair;
     return true;
@@ -409,15 +590,21 @@ ManualTargetStatus fixtureTargetStatus=ManualTargetStatus::None;
 ManualTargetStatus manualTargetStatusUnderCrosshair(Player&) { return fixtureTargetStatus; }
 }
 namespace {
-using detail::FailedPlanKey;using detail::FailedPlanKeyHash;using detail::PlacementContext;
+using detail::PlacementContext;
 auto& placementState() { return detail::PlacementState::getInstance(); }
 #include "ConstantsBody.inc"
 struct ProjectionTarget { BlockPos cell,at;uchar face{};Block const* block{};Vec3 clickPos{};std::optional<detail::PlacementInteractionAngles> interactionRotation{};
-    bool requireNativeRotationSync{}; bool floorBand{}; };
+    bool requireNativeRotationSync{}; bool floorBand{};
+    detail::NativeOrientationClass orientationClass{detail::NativeOrientationClass::Unknown};
+    bool itemSpecificPrediction{}; };
 std::optional<ProjectionTarget> aimed;
 std::vector<ProjectionTarget> aimedSequence;
 std::size_t aimedSequenceIndex{};
+std::vector<Vec3> fixtureRayDirections;
 bool useActualRay{};
+int lastRayDepth{-1};
+bool lastRayFloorBand{};
+[[maybe_unused]] bool lastRayPick{};
 bool validFace(uchar f) { return f<6; }
 BlockPos neighborOf(BlockPos const& p,uchar f) { return p+Facing::DIRECTION().at(f); }
 uchar oppositeFace(uchar f) { return Facing::OPPOSITE_FACING().at(f); }
@@ -447,14 +634,20 @@ bool manualSerializedPlacementMatches(Block const& p,Block const& g) {
 }
 bool isFastOpaquePlacementCandidate(Block const& b) { return b.name=="minecraft:stone" || b.name=="minecraft:polished_blackstone_bricks" || b.name=="minecraft:cobbled_deepslate" || b.name=="minecraft:stone_bricks"; }
 bool canNativeBurstPlace(ProjectionTarget const& target) {
-    return target.block && (isFastOpaquePlacementCandidate(*target.block)
-        || (target.floorBand && !target.interactionRotation && !target.requireNativeRotationSync
-            && detail::floorNativeVerticalDeepslate(target.block->name,
-                serializedState(*target.block,"pillar_axis"),target.face,
-                target.at.x==target.cell.x && target.at.z==target.cell.z
-                    && target.at.y+1==target.cell.y)));
+    if (!target.block) return false;
+    if (isFastOpaquePlacementCandidate(*target.block)) return true;
+    if (target.orientationClass == detail::NativeOrientationClass::Stable
+        && !target.interactionRotation && !target.requireNativeRotationSync
+        && target.at != target.cell) {
+        if (target.block->isSlabBlock() && !isDoubleSlab(*target.block)) return true;
+        if (!serializedState(*target.block,"pillar_axis").empty()) return true;
+    }
+    return target.floorBand && !target.interactionRotation && !target.requireNativeRotationSync
+        && detail::floorNativeVerticalDeepslate(target.block->name,
+            serializedState(*target.block,"pillar_axis"),target.face,
+            target.at.x==target.cell.x && target.at.z==target.cell.z
+                && target.at.y+1==target.cell.y);
 }
-bool isViewSensitivePlan(Block const& b) { return !isFastOpaquePlacementCandidate(b); }
 std::optional<uchar> deterministicSupportDirection(Block const& b) {
     auto facing=serializedState(b,"facing_direction");
     if(facing.empty()) facing=serializedState(b,"minecraft:facing_direction");
@@ -470,6 +663,14 @@ bool placementPredictionMatches(Block const&,Block const&,Block const*);
 #define resolveOrientedPlacement resolveOrientedPlacementActual
 #include "PlannerBody.inc"
 #undef resolveOrientedPlacement
+// Existing offline tests call the pre-item argument shape. Keep that boundary
+// explicit and route it through the production body with no item override.
+bool resolveOrientedPlacementActual(Player& player,BlockSource& region,
+    PlacementContext const& context,BlockPos const& cell,Block const& ghost,
+    int aux,ProjectionTarget& out) {
+    return resolveOrientedPlacementActual(player,region,context,cell,ghost,aux,
+        nullptr,out);
+}
 // Include unchanged production Voxel DDA/column chooser, not a handwritten mock.
 // Its recent-placement guard is defined in the extracted ExecutorBodies section.
 bool recentlyPlaced(BlockPos const& cell,std::uint64_t now);
@@ -477,32 +678,65 @@ bool recentlyPlaced(BlockPos const& cell,std::uint64_t now);
 #include "RaycastBody.inc"
 #undef findProjectionTarget
 #include "SwapBody.inc"
+#include "EasyMultiZeroSwapMock.h"
+std::int64_t packBlockPos(BlockPos const& p);
+#include "ResumeBody.inc"
+#include "NativeRouteBody.inc"
 bool resolveOrientedPlacement(Player& player,BlockSource& region,PlacementContext const& context,BlockPos const& cell,
-    Block const& b,int aux,ProjectionTarget& target) {
+    Block const& b,int aux,Block const* itemBlock,ProjectionTarget& target) {
     ++planned;plannedCells.push_back(cell.x);
-    if(useActualPlanner) return resolveOrientedPlacementActual(player,region,context,cell,b,aux,target);
-    if(!planOutcomes[cell.x]) return false;
+    target.orientationClass=detail::NativeOrientationClass::Stable;
+    target.itemSpecificPrediction=itemBlock!=nullptr;
+    if(useActualPlanner) return resolveOrientedPlacementActual(player,region,context,cell,b,aux,itemBlock,target);
+    if(!planOutcomes[cell.x]) {
+        target.orientationClass=detail::NativeOrientationClass::NoLegalCandidate;
+        return false;
+    }
     target={cell,cell,1,&b,{static_cast<float>(cell.x)+0.5f,0.25f,0.5f}};
+    target.orientationClass=detail::NativeOrientationClass::Stable;
+    target.itemSpecificPrediction=itemBlock!=nullptr;
     if (fixtureRealSupportForNative) {
         BlockPos const support{cell.x,cell.y,cell.z+1};
         region.cells[support]=b;
         target.at=support;
         target.face=static_cast<uchar>(Facing::Name::North);
+        // The real planner chooses a point on the shared face. Give the route
+        // policy a reachable, visible click point instead of the synthetic
+        // low-Y point used for pure scheduling tests.
+        target.clickPos={static_cast<float>(cell.x)+0.5f,
+            static_cast<float>(cell.y)+0.5f,static_cast<float>(cell.z)+1.0f};
     }
-    if (queueRotationOnPlan && b.name=="minecraft:piston")
+    if (fixtureDependentSupport && cell.x>0) {
+        // Model a prior locally predicted block; this is not server ACK.
+        target.at={cell.x-1,cell.y,cell.z};
+        target.face=static_cast<uchar>(Facing::Name::East);
+        region.cells[target.at]=b;
+        target.clickPos={static_cast<float>(cell.x),static_cast<float>(cell.y)+0.5f,
+            static_cast<float>(cell.z)+0.5f};
+    }
+    if (queueRotationOnPlan && b.name=="minecraft:piston") {
         target.interactionRotation=detail::PlacementInteractionAngles{17.F,90.F};
+        target.orientationClass=detail::NativeOrientationClass::NeedsRotation;
+        target.requireNativeRotationSync=true;
+    }
     return true;
 }
 PlacementContext makePlacementContext(Vec3 const& eye,Vec3 const&,float range) { return {eye,range*range}; }
 void consumeBrokenProjectionCells(Player&,std::uint64_t) {}
 void updateAimedProjectedBlockName(Block const*) {}
 std::optional<ProjectionTarget> findProjectionTarget(Player& player,Vec3 const& origin,Vec3 const& dir,float distance,int depth = 1,
-    bool floorBandEnabled = false, std::vector<BlockPos> const* skippedFloorCells = nullptr) {
-    if (useActualRay) return findProjectionTargetActual(player,origin,dir,distance,depth,floorBandEnabled,skippedFloorCells);
+    bool floorBandEnabled = false, std::vector<BlockPos> const* skippedFloorCells = nullptr,
+    bool pickMode = false) {
+    lastRayDepth=depth;lastRayFloorBand=floorBandEnabled;lastRayPick=pickMode;
+    fixtureRayDirections.push_back(dir);
+    if (useActualRay) return findProjectionTargetActual(player,origin,dir,distance,depth,floorBandEnabled,skippedFloorCells,pickMode);
     if (!aimedSequence.empty()) {
-        if (aimedSequenceIndex >= aimedSequence.size()) return aimedSequence.back();
-        return aimedSequence[aimedSequenceIndex++];
+        auto const result=aimedSequenceIndex >= aimedSequence.size()
+            ? aimedSequence.back() : aimedSequence[aimedSequenceIndex++];
+        fixtureAimedGhosts[result.cell]=result.block;
+        return result;
     }
+    if (aimed) fixtureAimedGhosts[aimed->cell]=aimed->block;
     return aimed;
 }
 bool isManualPlacementHeldItemAllowed(Player&) { return heldExempt; }
@@ -523,6 +757,9 @@ bool aimedBlockAcceptsRightClick(FixtureGameMode& gm,BlockPos const& pos) {
     return gm.mPlayer.getDimensionBlockSource().getBlock(pos).getBlockType().isInteractiveBlock();
 }
 } // namespace
+namespace detail {
+#include "NotifyBody.inc"
+}
 } // namespace lholo::place
 
 int checks{},failures{};
@@ -533,14 +770,25 @@ using namespace lholo::place;
 void reset(Player& p) {
     placementState().resetWorldSession();placementState().setEasyPlaceMaxPerTick(1);
     p=Player{};p.mInventory.get()->owner=&p;
+    fixtureSwapPlayer=&p;
+    fixtureApplySwapSynchronously=false;fixtureThrowAfterUseSend=false;
+    fixtureNativeSwapEnabled=false;fixtureNativeSwapReject=false;fixtureNativeSwapAmbiguous=false;
+    fixtureNativeSwapAttempts=0;fixtureNativeSwapSlots.clear();fixtureDuringNativeSwap=nullptr;
+    fixtureNativeSwapFault=0;fixtureNativeSwapReassignsNetId=true;
+    detail::native_inventory_swap::failed=false;detail::native_inventory_swap::normalSends=0;
     fixtureClient.player=&p;fixtureClient.inputEnabled=true;
     fixtureHeldSlot=0;fixtureLegacySlotSetterNoop=false;
-    fixtureSuppliesSelectCalls=0;fixtureWireOrder.clear();
-    fixtureTime=1000;factoryAvailable=true;clientAvailable=true;fixtureGui=false;heldExempt=false;
-    sent.clear();sentActions.clear();nativeSent.clear();nativeBuildSucceeds=true;gPendingBdsStops.clear();swaps=0;planned=0;plannedCells.clear();planOutcomes.clear();projection::candidates.clear();projection::columnBlocks.clear();projection::rangeQueries=0;aimed.reset();aimedSequence.clear();aimedSequenceIndex=0;useActualRay=false;
-    predictionInputs.clear();suppliedPrediction=nullptr;
-    useActualPlanner=false;fixtureRealSupportForNative=false;queueRotationOnPlan=false;
-    orientationProbe=false;throwOnOverride=false;fixtureObserverNeedsSelectedItem=false;detail::fixtureRotationBusy=false;detail::rotatedQueueCalls=0;detail::rotatedQueuePitch=0;
+    fixtureSuppliesSelectCalls=0;fixtureWireOrder.clear();fixtureAfterEquipment=nullptr;
+    fixtureTime=1000;fixtureGameTick.reset();factoryAvailable=true;clientAvailable=true;fixtureGui=false;heldExempt=false;
+    fixtureThreadId=1;fixtureLifecycleRunning=true;fixtureRuntimeReady=true;fixtureClientReads=0;
+    gGameTickThread.store(0);gTickActive.store(false);tEventResumeActive=false;
+    sent.clear();sentActions.clear();nativeSent.clear();nativeBuildSucceeds=true;gPendingBdsStops.clear();swaps=0;planned=0;plannedCells.clear();planOutcomes.clear();projection::candidates.clear();projection::columnBlocks.clear();projection::rangeQueries=0;aimed.reset();aimedSequence.clear();aimedSequenceIndex=0;fixtureRayDirections.clear();fixtureAimedGhosts.clear();useActualRay=false;lastRayDepth=-1;lastRayFloorBand=false;lastRayPick=false;
+    predictionInputs.clear();suppliedPrediction=nullptr;lastPredictionSource=nullptr;
+    nativeBuildAppliesLocally=false;nativeBuildPlacedBlock=nullptr;fixtureNativePlayer=&p;fixtureNativeDispatchSeen=false;nativeBuildEmitsPacket=false;fixtureThrowAfterNativeBuild=false;fixtureAfterNativeBuild=nullptr;
+    detail::setQaPlacementSettingsForTest({});
+    detail::fixtureQueuedNativeBuild().reset();
+    useActualPlanner=false;fixtureRealSupportForNative=false;fixtureDependentSupport=false;queueRotationOnPlan=false;
+    orientationProbe=false;throwOnOverride=false;fixtureObserverNeedsSelectedItem=false;fixtureSlabPredictionByHit=false;detail::fixtureRotationBusy=false;detail::rotatedQueueCalls=0;detail::rotatedQueuePitch=0;
     detail::rotatedQueueYaw=0;detail::rotatedQueueStrict=false;detail::rotatedQueueStair=false;
     normalFactoryAvailable=true;normalFactoryCalls=0;swapSent.clear();structure::hints.clear();detail::fixtureTargetStatus=detail::ManualTargetStatus::None;
 }
@@ -549,7 +797,15 @@ void reset(Player& p) {
 #include "OrientationChecks.h"
 #include "StairStrictChecks.h"
 #include "LatencyChecks.h"
+#include "InventoryResumeChecks.h"
+#include "ZeroTickSwapChecks.h"
+#include "SmoothPlacementChecks.h"
+#include "Round7SwapChecks.h"
+#include "Round8AimChecks.h"
 #include "TelemetryChecks.h"
+#include "NativeBuildPolicyChecks.h"
+#include "NativeQaChecks.h"
+#include "EasyMultiZeroSwapChecks.h"
 int main() {
     Player player;Block stone;reset(player);
     // Native predictor boundary inputs, all support faces and +/-section edges.
@@ -560,7 +816,7 @@ int main() {
         auto support=neighborOf(cell,sf);player.region.cells[support]=stone;
         PlacementContext context{{static_cast<float>(cell.x)+0.5f,static_cast<float>(cell.y)+0.5f,static_cast<float>(cell.z)+0.5f},64};
         ProjectionTarget target;
-        check(resolveOrientedPlacementActual(player,player.region,context,cell,trapdoor,7,target),"actual planner admits supplied matching support prediction");
+        check(resolveOrientedPlacementActual(player,player.region,context,cell,trapdoor,7,&trapdoor,target),"actual planner admits supplied matching support prediction");
         check(target.at==support&&target.face==oppositeFace(sf),"actual planner chooses clicked support and opposite face");
         check(!predictionInputs.empty()&&predictionInputs.front().cell==cell&&predictionInputs.front().aux==7,"native prediction receives target cell and actual stack aux");
         auto const& input=predictionInputs.front();
@@ -575,7 +831,42 @@ int main() {
             cell.x,cell.y,cell.z,support.x,support.y,support.z,static_cast<unsigned>(input.face),input.aux,
             input.relative.x,input.relative.y,input.relative.z);
         player.region.cells[cell]=stone;
-        check(!resolveOrientedPlacementActual(player,player.region,context,cell,trapdoor,7,target),"stale occupied target rejected before predictor");
+        check(!resolveOrientedPlacementActual(player,player.region,context,cell,trapdoor,7,&trapdoor,target),"stale occupied target rejected before predictor");
+    }
+    // If a legacy send throws after crossing its sender, the transmission is
+    // uncertain. Reserve only that cell before entering the send boundary;
+    // another target is not subject to a global retry wait.
+    {
+        reset(player);placementState().setPlacementMode(PlacementMode::Easy);
+        Block torch{.name="minecraft:redstone_torch",.states={},.mNetworkId=71,.material=1};
+        BlockPos const cell{0,1,0};player.region.cells[{0,0,0}]=stone;
+        ProjectionTarget target{cell,{0,0,0},static_cast<uchar>(Facing::Name::Up),
+            &torch,Vec3{0.5f,1.0f,0.5f}};
+        fixtureThrowAfterUseSend=true;
+        bool threw=false;
+        try { (void)placeBlock(player,target,0,{1,0,64}); }
+        catch (std::runtime_error const&) { threw=true; }
+        check(threw && sent.size()==1,"fixture models send observed then uncertain exception");
+        check(recentlyPlaced(cell,fixtureTime),"uncertain send locks only its own cell");
+        check(!recentlyPlaced({1,1,0},fixtureTime),"uncertain send does not delay another target");
+    }
+    // The planner must ask the actual selected item's block type, not only the
+    // projected ghost type. The fixture records which object received the
+    // prediction call.
+    {
+        reset(player);
+        Block itemSource{.name="minecraft:item_source",.states={},.mNetworkId=90};
+        Block trapdoor{.name="minecraft:oak_trapdoor",
+            .states={{"direction","2"},{"upside_down_bit","1"},{"open_bit","0"}},
+            .mNetworkId=91};
+        suppliedPrediction=&trapdoor;
+        player.region.cells[{0,-1,0}]=stone;
+        ProjectionTarget target;
+        check(resolveOrientedPlacementActual(player,player.region,
+                makePlacementContext({}, {}, 4),{0,0,0},trapdoor,0,&itemSource,target),
+            "actual item-source prediction can satisfy a supplied matching result");
+        check(lastPredictionSource==&itemSource&&target.itemSpecificPrediction,
+            "planner uses the real item block type and records item-specific prediction");
     }
     // Existing deterministic hopper/torch route intentionally bypasses the
     // predictor. Record that boundary rather than treating it as native success.
@@ -583,7 +874,7 @@ int main() {
         reset(player);Block hopper{.name="minecraft:hopper",.states={{"facing_direction",facing}},.mNetworkId=2};
         auto sf=*deterministicSupportDirection(hopper);player.region.cells[neighborOf({0,0,0},sf)]=stone;
         ProjectionTarget target;
-        check(resolveOrientedPlacementActual(player,player.region,makePlacementContext({}, {}, 4),{},hopper,0,target),"deterministic hopper support route retained");
+        check(resolveOrientedPlacementActual(player,player.region,makePlacementContext({}, {}, 4),{},hopper,0,&hopper,target),"deterministic hopper support route retained");
         check(predictionInputs.empty(),"hopper deterministic shortcut is explicitly not native-prediction evidence");
     }
     reset(player);
@@ -637,6 +928,48 @@ int main() {
         check(findItemSlot(player,sticky).slot<0
             && findItemSlot(snapshotInventory(player),sticky).slot<0,
             "plain piston never satisfies missing sticky piston");
+    }
+
+    // Round 4: a compatible stack already in the hotbar must win over an exact
+    // identity stack in the backpack. Manual placement is the production case
+    // where exact and neutral identities can differ; choosing the backpack used
+    // to force a server inventory exchange plus its retry floor.
+    {
+        reset(player);
+        placementState().setManualMode(true);
+        Block hopper{.name="minecraft:hopper",.states={{"facing_direction","1"}},
+            .mNetworkId=90,.material=21};
+        player.inventory.items[2]={21,0,64};        // hotbar neutral identity
+        player.inventory.items[20]={21+1000,0,64};  // backpack exact identity
+        block::fixtureManualPlacementAuxOffset=1000;
+        check(findItemSlot(player,hopper).slot==2,
+            "hotbar neutral stack wins over backpack exact stack");
+        check(findItemSlot(snapshotInventory(player),hopper).slot==2,
+            "range snapshot also prefers the compatible hotbar stack");
+        player.inventory.items[2]={};
+        check(findItemSlot(player,hopper).slot==20,
+            "backpack exact stack remains available when the hotbar has no match");
+        block::fixtureManualPlacementAuxOffset=0;
+        reset(player);
+    }
+
+    // Round 4: a completed backpack swap whose incoming stack was already used
+    // (so its count no longer matches the receipt) must not hold the 200 ms
+    // retry floor. An unreflected swap must still be throttled.
+    {
+        reset(player);
+        auto& state=placementState();
+        player.inventory.items[19]={1,0,64};
+        player.inventory.items[3]={2,0,5};
+        state.setNextSwapAt(0);
+        state.recordInventorySwap({19,3,1,64,2,5,fixtureTime,fixtureTime+200});
+        check(!canSendAnotherInventorySwap(player,fixtureTime+10,false),
+            "unreflected swap still respects the retry floor");
+        player.inventory.items[19]={2,0,5};
+        player.inventory.items[3]={1,0,63}; // one item placed since the echo
+        check(canSendAnotherInventorySwap(player,fixtureTime+20,false),
+            "completed swap with a used stack is observed without waiting");
+        reset(player);
     }
 
     // A queued observer owns the currently selected inventory stack while
@@ -791,12 +1124,60 @@ int main() {
             "unrelated wall cannot anchor an invisible column");
     }
 
+    // Creative projection Pick Block: the production ray must resolve only the
+    // first visible ghost under the ordinary crosshair. Pick mode must never
+    // open the floor band, a hidden column, range candidates or a recent-cell
+    // suppression. A real block/occluded cell/reach cap keeps vanilla behavior.
+    {
+        reset(player);
+        player.eye={2.5f,67.5f,1.5f};player.view={0,0,1};player.reach=5;
+        projection::candidates={{2,67,3,&stone}};
+        auto pick=findProjectionTargetActual(player,player.eye,player.view,5,1,false,nullptr,true);
+        check(pick.has_value() && pick->cell==BlockPos{2,67,3},
+            "creative pick selects the visible projected ghost cell");
+        check(pick && pick->face==static_cast<uchar>(Facing::Name::North),
+            "creative pick uses the crosshair ray entry face");
+        // A just-placed ghost remains pickable; placement's 500ms burst lock
+        // belongs to placement, not to the contextual pick action.
+        markPlaced(BlockPos{2,67,3},fixtureTime);
+        pick=findProjectionTargetActual(player,player.eye,player.view,5,1,false,nullptr,true);
+        check(pick.has_value() && pick->cell==BlockPos{2,67,3},
+            "creative pick ignores the placement recent-cell lock");
+        // A real block first is a vanilla middle-click target, not a ghost.
+        projection::candidates.clear();
+        player.region.cells[{2,67,3}]=stone;
+        check(!findProjectionTargetActual(player,player.eye,player.view,5,1,false,nullptr,true),
+            "creative pick rejects a real block under the crosshair");
+        // A ghost behind a real block is occluded and must not be picked.
+        projection::candidates={{2,67,4,&stone}};
+        check(!findProjectionTargetActual(player,player.eye,player.view,5,1,false,nullptr,true),
+            "creative pick rejects an occluded ghost behind a real block");
+        // Ray reach caps the pick exactly like the game's pick range.
+        player.region.cells.erase({2,67,3});
+        player.reach=2;
+        check(!findProjectionTargetActual(player,player.eye,player.view,2,1,false,nullptr,true),
+            "creative pick rejects a ghost beyond the native pick range");
+        player.reach=5;
+        // Even when a caller supplies a column depth, pick mode returns the
+        // aimed upper ghost instead of the lower hidden-column candidate.
+        projection::columnBlocks[{2,66,3}]=&stone;
+        projection::candidates={{2,67,3,&stone}};
+        pick=findProjectionTargetActual(player,player.eye,player.view,5,4,false,nullptr,true);
+        check(pick.has_value() && pick->cell==BlockPos{2,67,3},
+            "creative pick never expands to a hidden column");
+        // The first ghost wins; a second projected cell ahead is not scanned.
+        projection::candidates={{2,67,3,&stone},{2,67,4,&stone}};
+        pick=findProjectionTargetActual(player,player.eye,player.view,5,4,true,nullptr,true);
+        check(pick.has_value() && pick->cell==BlockPos{2,67,3},
+            "creative pick never opens the floor band");
+    }
+
     // End-to-end offline scheduler: production ray returns lower Y each time,
     // producer marks it in-flight, and all four use transactions retain X/Z.
     // Server acceptance is still a separate live BDS measurement.
     {
-        reset(player);state.setEnabled(true);state.setEasyPlaceColumnDepth(4);
-        state.setEasyPlaceMaxPerTick(4);useActualRay=true;
+        reset(player);state.setPlacementMode(PlacementMode::EasyMulti);
+        state.setEasyPlaceColumnDepth(4);state.setEasyPlaceMaxPerTick(4);useActualRay=true;
         player.inventory.items[0]={1,0,4};
         player.eye={2.5f,67.5f,1.5f};player.view={0,0,1};player.reach=5;
         projection::candidates={{2,67,4,&stone}};
@@ -822,7 +1203,7 @@ int main() {
     // rather than handwritten inventory transactions. This tests actual
     // source scheduling and stubbed virtual dispatch, not a real BDS ACK.
     reset(player);
-    state.setEnabled(true);
+    state.setPlacementMode(PlacementMode::EasyMulti);
     state.setEasyPlaceMaxPerTick(4);
     player.inventory.items[0]={1,0,4};
     fixtureRealSupportForNative=true;
@@ -845,16 +1226,160 @@ int main() {
         check(distinct,"native call preserves position/face/hand for every cell");
         check(sameTick,"four native build attempts occur in one game tick");
     }
+    check(player.viewReads==7,
+        "each native burst attempt re-reads view and later sends recheck before dispatch");
     fixtureTime=1050;
     aimedSequenceIndex=0;
     tickEasyPlaceImpl(player);
     check(nativeSent.size()==4,"native placement duplicate lock survives next tick");
     fixtureTime=1150;tickEasyPlaceImpl(player);
     check(sentActions.empty(),"native placement emits no synthetic BDS stop actions");
+    // A fresh ray is mandatory: changing view during the first native action
+    // must stop rather than replay the originally captured direction.
+    for (int cap : {1,2,4}) {
+        reset(player);state.setPlacementMode(PlacementMode::EasyMulti);
+        state.setEasyPlaceMaxPerTick(cap);fixtureRealSupportForNative=true;
+        player.inventory.items[0]={1,0,4};
+        for(int x=0;x<4;++x) {
+            planOutcomes[x]=true;
+            aimedSequence.push_back(ProjectionTarget{{x,0,0},{x,0,0},1,&stone,
+                {static_cast<float>(x)+.5f,.25f,.5f}});
+        }
+        tickEasyPlaceImpl(player);
+        check(nativeSent.size()==static_cast<std::size_t>(cap)
+            && player.viewReads==2*cap-1,
+            "explicit EasyMulti count bounds independently re-rayed actions");
+    }
+    reset(player);state.setPlacementMode(PlacementMode::EasyMulti);
+    state.setEasyPlaceMaxPerTick(4);fixtureRealSupportForNative=true;
+    player.inventory.items[0]={1,0,4};
+    for(int x=0;x<4;++x) {
+        planOutcomes[x]=true;
+        aimedSequence.push_back(ProjectionTarget{{x,0,0},{x,0,0},1,&stone,
+            {static_cast<float>(x)+.5f,.25f,.5f}});
+    }
+    fixtureAfterNativeBuild=[&]{player.view={0,0,0};};
+    tickEasyPlaceImpl(player);
+    check(nativeSent.size()==1 && player.viewReads==2,
+        "invalid fresh ray halts burst after first local submission");
+    reset(player);state.setPlacementMode(PlacementMode::EasyMulti);
+    state.setEasyPlaceMaxPerTick(2);fixtureRealSupportForNative=true;
+    player.inventory.items[0]={1,0,2};
+    for(int x=0;x<2;++x) {
+        planOutcomes[x]=true;
+        aimedSequence.push_back(ProjectionTarget{{x,0,0},{x,0,0},1,&stone,
+            {static_cast<float>(x)+.5f,.25f,.5f}});
+    }
+    fixtureAfterNativeBuild=[&]{player.view={0,0,1};};
+    tickEasyPlaceImpl(player);
+    check(nativeSent.size()==2 && fixtureRayDirections.size()==2
+        && fixtureRayDirections[0].x==1 && fixtureRayDirections[1].z==1,
+        "changed nonzero view is passed to a fresh target query");
+    for (int change=0;change<3;++change) {
+        reset(player);state.setPlacementMode(PlacementMode::EasyMulti);
+        state.setEasyPlaceMaxPerTick(4);fixtureRealSupportForNative=true;
+        player.inventory.items[0]={1,0,4};
+        for(int x=0;x<4;++x) {
+            planOutcomes[x]=true;
+            aimedSequence.push_back(ProjectionTarget{{x,0,0},{x,0,0},1,&stone,
+                {static_cast<float>(x)+.5f,.25f,.5f}});
+        }
+        fixtureAfterNativeBuild=[&,change]{
+            if (change==0) fixtureClient.inputEnabled=false;
+            if (change==1) state.resetWorldSession();
+            if (change==2) state.setPlacementMode(PlacementMode::Easy);
+        };
+        tickEasyPlaceImpl(player);
+        check(nativeSent.size()==1,
+            "input loss, world reset or mode change halts native burst");
+    }
 
+    reset(player);state.setPlacementMode(PlacementMode::EasyMulti);
+    state.setEasyPlaceMaxPerTick(2);fixtureRealSupportForNative=true;
+    fixtureDependentSupport=true;player.inventory.items[0]={1,0,2};
+    for(int x=0;x<2;++x) {
+        planOutcomes[x]=true;
+        aimedSequence.push_back(ProjectionTarget{{x,0,0},{x,0,0},1,&stone,
+            {static_cast<float>(x)+.5f,.25f,.5f}});
+    }
+    nativeBuildAppliesLocally=true;nativeBuildPlacedBlock=&stone;
+    nativeBuildEmitsPacket=true;
+    tickEasyPlaceImpl(player);
+    check(nativeSent.size()==2 && nativeSent[1].pos==BlockPos{0,0,0},
+        "native success and exact local block permit dependent support in one tick (not BDS ACK)");
+    // The planner may invent a support in this fixture, but a native result
+    // without a real local update cannot prove a subsequent chain action.
+    reset(player);state.setPlacementMode(PlacementMode::EasyMulti);
+    state.setEasyPlaceMaxPerTick(2);fixtureRealSupportForNative=true;
+    fixtureDependentSupport=true;player.inventory.items[0]={1,0,2};
+    for(int x=0;x<2;++x) {
+        planOutcomes[x]=true;
+        aimedSequence.push_back(ProjectionTarget{{x,0,0},{x,0,0},1,&stone,
+            {static_cast<float>(x)+.5f,.25f,.5f}});
+    }
+    tickEasyPlaceImpl(player);
+    check(nativeSent.size()==1,
+        "fixture-invented support without native local update cannot advance burst");
+    {
+        reset(player);state.setPlacementMode(PlacementMode::EasyMulti);
+        state.setEasyPlaceMaxPerTick(2);fixtureRealSupportForNative=true;
+        fixtureDependentSupport=true;player.inventory.items[0]={1,0,2};
+        Block wrong{.name="minecraft:dirt",.states={},.mNetworkId=87,.material=2};
+        nativeBuildAppliesLocally=true;nativeBuildPlacedBlock=&wrong;
+        for(int x=0;x<2;++x) {
+            planOutcomes[x]=true;
+            aimedSequence.push_back(ProjectionTarget{{x,0,0},{x,0,0},1,&stone,
+                {static_cast<float>(x)+.5f,.25f,.5f}});
+        }
+        tickEasyPlaceImpl(player);
+        check(nativeSent.size()==1,"wrong local native block is not dependent support proof");
+    }
+    {
+        reset(player);state.setPlacementMode(PlacementMode::EasyMulti);
+        state.setEasyPlaceMaxPerTick(2);fixtureRealSupportForNative=true;
+        fixtureDependentSupport=true;player.inventory.items[0]={1,0,2};
+        nativeBuildSucceeds=false;nativeBuildAppliesLocally=true;nativeBuildPlacedBlock=&stone;
+        for(int x=0;x<2;++x) {
+            planOutcomes[x]=true;
+            aimedSequence.push_back(ProjectionTarget{{x,0,0},{x,0,0},1,&stone,
+                {static_cast<float>(x)+.5f,.25f,.5f}});
+        }
+        tickEasyPlaceImpl(player);
+        check(nativeSent.size()==1,"false native result cannot prove dependent support despite local update");
+    }
+    {
+        reset(player);state.setPlacementMode(PlacementMode::EasyMulti);
+        state.setEasyPlaceMaxPerTick(2);fixtureRealSupportForNative=true;
+        fixtureDependentSupport=true;player.inventory.items[0]={1,0,2};
+        nativeBuildAppliesLocally=true;nativeBuildPlacedBlock=&stone;
+        for(int x=0;x<2;++x) {
+            planOutcomes[x]=true;
+            aimedSequence.push_back(ProjectionTarget{{x,0,0},{x,0,0},1,&stone,
+                {static_cast<float>(x)+.5f,.25f,.5f}});
+        }
+        tickEasyPlaceImpl(player);
+        check(nativeSent.size()==1,"unobserved native packet cannot prove dependent support");
+    }
+    for(int cap : {2,4}) {
+        reset(player);state.setPlacementMode(PlacementMode::EasyMulti);
+        state.setEasyPlaceMaxPerTick(cap);fixtureRealSupportForNative=true;
+        fixtureDependentSupport=true;player.inventory.items[0]={1,0,cap};
+        player.eye={4.5f,0.5f,0.5f};player.view={-1,0,0};player.reach=8;
+        nativeBuildAppliesLocally=true;nativeBuildPlacedBlock=&stone;
+        nativeBuildEmitsPacket=true;
+        for(int x=0;x<cap;++x) {
+            planOutcomes[x]=true;
+            aimedSequence.push_back(ProjectionTarget{{x,0,0},{x,0,0},1,&stone,
+                {static_cast<float>(x)+.5f,.25f,.5f}});
+        }
+        tickEasyPlaceImpl(player);
+        check(nativeSent.size()==static_cast<std::size_t>(cap),
+            "two/four successive native local blocks may support bounded chain");
+    }
     // No invented inventory mutation; prevent oversubscribing the hotbar.
     reset(player);
-    state.setEnabled(true);state.setEasyPlaceMaxPerTick(4);fixtureRealSupportForNative=true;
+    state.setPlacementMode(PlacementMode::EasyMulti);
+    state.setEasyPlaceMaxPerTick(4);fixtureRealSupportForNative=true;
     player.inventory.items[0]={1,0,1};
     for(int x=0;x<4;++x) {
         planOutcomes[x]=true;
@@ -867,7 +1392,8 @@ int main() {
     // A failed native virtual call NEVER falls through to the manual legacy
     // packet (otherwise failed attempts could double-place).
     reset(player);
-    state.setEnabled(true);state.setEasyPlaceMaxPerTick(4);fixtureRealSupportForNative=true;
+    state.setPlacementMode(PlacementMode::EasyMulti);
+    state.setEasyPlaceMaxPerTick(4);fixtureRealSupportForNative=true;
     player.inventory.items[0]={1,0,5};
     aimed=ProjectionTarget{{0,0,0},{0,0,0},1,&stone,{.5f,.25f,.5f}};
     planOutcomes[0]=true;nativeBuildSucceeds=false;
@@ -877,9 +1403,27 @@ int main() {
     fixtureTime=1050;tickEasyPlaceImpl(player);
     check(nativeSent.size()==2,"false native result does not permanently lock the cell");
 
+    reset(player);state.setPlacementMode(PlacementMode::EasyMulti);
+    state.setEasyPlaceMaxPerTick(4);fixtureRealSupportForNative=true;
+    player.inventory.items[0]={1,0,4};
+    for(int x=0;x<2;++x) {
+        planOutcomes[x]=true;
+        aimedSequence.push_back(ProjectionTarget{{x,0,0},{x,0,0},1,&stone,
+            {static_cast<float>(x)+.5f,.25f,.5f}});
+    }
+    nativeBuildSucceeds=false;nativeBuildEmitsPacket=true;
+    tickEasyPlaceImpl(player);
+    check(nativeSent.size()==1 && sent.empty()
+        && state.recentPlacementActive(packBlockPos({0,0,0}),fixtureTime),
+        "uncertain native send halts EasyMulti and reserves only its cell");
+    fixtureTime=1050;aimedSequenceIndex=0;tickEasyPlaceImpl(player);
+    check(nativeSent.size()==1,
+        "uncertain native submission cannot replay same cell next tick");
+
     // Missing GameMode is fail-closed; neither dereference nor fallback.
     reset(player);
-    state.setEnabled(true);state.setEasyPlaceMaxPerTick(4);fixtureRealSupportForNative=true;
+    state.setPlacementMode(PlacementMode::EasyMulti);
+    state.setEasyPlaceMaxPerTick(4);fixtureRealSupportForNative=true;
     player.inventory.items[0]={1,0,5};
     aimed=ProjectionTarget{{0,0,0},{0,0,0},1,&stone,{.5f,.25f,.5f}};
     planOutcomes[0]=true;
@@ -887,22 +1431,24 @@ int main() {
     tickEasyPlaceImpl(player);
     check(nativeSent.empty() && sent.empty(),"missing GameMode is fail-closed");
 
-    // Floating opaque placement cannot use GameMode::buildBlock against
-    // an air support; keep the legacy synthetic click path for this case.
-    reset(player);state.setEnabled(true);state.setEasyPlaceMaxPerTick(4);
+    // Floating opaque placement cannot use GameMode::buildBlock against an air
+    // support; the explicit-use route remains the deterministic choice.
+    reset(player);state.setPlacementMode(PlacementMode::EasyMulti);
+    state.setEasyPlaceMaxPerTick(4);
     player.inventory.items[0]={1,0,5};
     aimed=ProjectionTarget{{0,0,0},{0,0,0},1,&stone,{.5f,.25f,.5f}};
     planOutcomes[0]=true;
     tickEasyPlaceImpl(player);
     check(nativeSent.empty() && sent.size()==1,
-        "floating ordinary block falls back to legacy transaction");
+        "floating ordinary block uses the explicit-use route");
 
     // 2026-11-13 LIVE BUG: Player::setSelectedSlot can be ineffective on
     // the client, while Player::getSelectedItemSlot reads the supplies field.
     // Verify the REAL production helper bypasses the faulty setter and changes
     // the exact field GameMode::buildBlock uses, even in the same tick.
     {
-        reset(player);state.setEnabled(true);state.setEasyPlaceMaxPerTick(4);
+        reset(player);state.setPlacementMode(PlacementMode::EasyMulti);
+        state.setEasyPlaceMaxPerTick(4);
         fixtureLegacySlotSetterNoop=true;
         fixtureRealSupportForNative=true;
         player.inventory.items[1]={1,0,4};
@@ -924,7 +1470,8 @@ int main() {
     // equipment packet; BDS could keep the old (stone) item indefinitely.
     {
         reset(player);
-        state.setEnabled(true);state.setEasyPlaceMaxPerTick(4);
+        state.setPlacementMode(PlacementMode::EasyMulti);
+        state.setEasyPlaceMaxPerTick(4);
         player.inventory.items[1]={1,0,4};
         aimed=ProjectionTarget{{0,0,0},{0,0,0},1,&stone,{.5f,.25f,.5f}};
         planOutcomes[0]=true;
@@ -956,7 +1503,8 @@ int main() {
     // submit in the SAME client tick, each equipment message immediately
     // before its corresponding native GameMode::buildBlock call.
     {
-        reset(player);state.setEnabled(true);state.setEasyPlaceMaxPerTick(4);
+        reset(player);state.setPlacementMode(PlacementMode::EasyMulti);
+        state.setEasyPlaceMaxPerTick(4);
         state.setEasyPlaceColumnDepth(4);
         fixtureRealSupportForNative=true;useActualRay=true;
         Block blackstone{.name="minecraft:polished_blackstone_bricks",
@@ -992,6 +1540,126 @@ int main() {
             "wire order alternates equipment and native placement per material");
         check(player.selected==2 && player.setSlotCalls==3,
             "hotbar changes are bounded and match final selected material");
+    }
+
+    // Another owner can appear inside native dispatch or equipment delivery.
+    // The burst must not send a second build after that ownership change.
+    for (int owner=0;owner<4;++owner) {
+        reset(player);state.setPlacementMode(PlacementMode::EasyMulti);
+        state.setEasyPlaceMaxPerTick(2);fixtureRealSupportForNative=true;
+        Block alternate{.name="minecraft:polished_blackstone_bricks",
+            .states={},.mNetworkId=22,.material=2};
+        player.inventory.items[0]={1,0,4};player.inventory.items[1]={2,0,4};
+        for (int x=0;x<2;++x) {
+            planOutcomes[x]=true;
+            aimedSequence.push_back(ProjectionTarget{{x,0,0},{x,0,0},1,
+                x==0?&stone:&alternate,{static_cast<float>(x)+.5f,.25f,.5f}});
+        }
+        auto registerOwner=[&,owner]{
+            if (owner%2==0) detail::fixtureRotationBusy=true;
+            else detail::fixtureQueuedNativeBuild().emplace();
+        };
+        if (owner<2) fixtureAfterNativeBuild=registerOwner;
+        else fixtureAfterEquipment=registerOwner;
+        tickEasyPlaceImpl(player);
+        check(nativeSent.size()==1,
+            "reentrant native or rotation owner blocks a second burst build");
+    }
+
+    // Equipment delivery is a reentrant boundary even AFTER the fresh ray.
+    // If the second material's equipment callback retires the session, no
+    // second native build may follow that announcement.
+    {
+        reset(player);state.setPlacementMode(PlacementMode::EasyMulti);
+        state.setEasyPlaceMaxPerTick(4);fixtureRealSupportForNative=true;
+        Block alternate{.name="minecraft:polished_blackstone_bricks",
+            .states={},.mNetworkId=22,.material=2};
+        player.inventory.items[0]={1,0,4};player.inventory.items[1]={2,0,4};
+        for(int x=0;x<2;++x) {
+            planOutcomes[x]=true;
+            aimedSequence.push_back(ProjectionTarget{{x,0,0},{x,0,0},1,
+                x==0?&stone:&alternate,{static_cast<float>(x)+.5f,.25f,.5f}});
+        }
+        fixtureAfterEquipment=[&]{state.resetWorldSession();};
+        tickEasyPlaceImpl(player);
+        check(nativeSent.size()==1 && fixtureWireOrder==
+            std::vector<std::pair<std::string,int>>({{"build",0},{"equip",1}}),
+            "world reset in second equipment callback prevents stale native build");
+    }
+
+    // The equipment callback can alter aim without changing session or stack.
+    // An already planned second target must not be sent under that stale ray.
+    for (int change=0;change<4;++change) {
+        reset(player);state.setPlacementMode(PlacementMode::EasyMulti);
+        state.setEasyPlaceMaxPerTick(2);fixtureRealSupportForNative=true;
+        Block alternate{.name="minecraft:polished_blackstone_bricks",
+            .states={},.mNetworkId=22,.material=2};
+        player.inventory.items[0]={1,0,4};player.inventory.items[1]={2,0,4};
+        for(int x=0;x<2;++x) {
+            planOutcomes[x]=true;
+            aimedSequence.push_back(ProjectionTarget{{x,0,0},{x,0,0},1,
+                x==0?&stone:&alternate,{static_cast<float>(x)+.5f,.25f,.5f}});
+        }
+        fixtureAfterEquipment=[&,change]{
+            if (change==0) player.view={0,0,1};
+            if (change==1) player.eye.x+=1;
+            if (change==2) player.reach-=1;
+            if (change==3) player.view.z=1e-7f; // even a tiny turn may cross a voxel edge
+        };
+        tickEasyPlaceImpl(player);
+        check(nativeSent.size()==1,
+            "equipment callback changing view (even slightly), eye or range stops stale second build");
+    }
+
+    {
+        reset(player);state.setPlacementMode(PlacementMode::EasyMulti);
+        state.setEasyPlaceMaxPerTick(2);fixtureRealSupportForNative=true;
+        Block alternate{.name="minecraft:polished_blackstone_bricks",
+            .states={},.mNetworkId=22,.material=2};
+        player.inventory.items[0]={1,0,4};player.inventory.items[1]={2,0,4};
+        for(int x=0;x<2;++x) {
+            planOutcomes[x]=true;
+            aimedSequence.push_back(ProjectionTarget{{x,0,0},{x,0,0},1,
+                x==0?&stone:&alternate,{static_cast<float>(x)+.5f,.25f,.5f}});
+        }
+        fixtureAfterEquipment=[&]{player.inventory.items[1]={1,0,4};};
+        tickEasyPlaceImpl(player);
+        check(nativeSent.size()==1,
+            "equipment callback replacing second material stops stale burst");
+    }
+
+    {
+        reset(player);state.setPlacementMode(PlacementMode::EasyMulti);
+        state.setEasyPlaceMaxPerTick(2);fixtureRealSupportForNative=true;
+        Block alternate{.name="minecraft:polished_blackstone_bricks",
+            .states={},.mNetworkId=22,.material=2};
+        player.inventory.items[0]={1,0,4};player.inventory.items[1]={2,0,4};
+        for(int x=0;x<2;++x) {
+            planOutcomes[x]=true;
+            aimedSequence.push_back(ProjectionTarget{{x,0,0},{x,0,0},1,
+                x==0?&stone:&alternate,{static_cast<float>(x)+.5f,.25f,.5f}});
+        }
+        fixtureAfterEquipment=[&]{player.inventory.items[1].count=0;};
+        tickEasyPlaceImpl(player);
+        check(nativeSent.size()==1,
+            "equipment callback consuming second stack stops stale burst");
+    }
+
+    {
+        reset(player);state.setPlacementMode(PlacementMode::EasyMulti);
+        state.setEasyPlaceMaxPerTick(2);fixtureRealSupportForNative=true;
+        Block alternate{.name="minecraft:polished_blackstone_bricks",
+            .states={},.mNetworkId=22,.material=2};
+        player.inventory.items[0]={1,0,4};player.inventory.items[1]={2,0,4};
+        for(int x=0;x<2;++x) {
+            planOutcomes[x]=true;
+            aimedSequence.push_back(ProjectionTarget{{x,0,0},{x,0,0},1,
+                x==0?&stone:&alternate,{static_cast<float>(x)+.5f,.25f,.5f}});
+        }
+        fixtureAfterEquipment=[&]{projection::candidates={{1,0,0,&stone,true}};};
+        tickEasyPlaceImpl(player);
+        check(nativeSent.size()==1,
+            "changed projection material after equipment halts second native build");
     }
 
     // Observer regression: the native predictor sees the actual held item.
@@ -1035,15 +1703,19 @@ int main() {
         orientationProbe=true;fixtureObserverNeedsSelectedItem=true;
         useActualPlanner=true;
         tickEasyPlaceImpl(player);
-        check(player.selected==0 && fixtureSuppliesSelectCalls==2
+        // Round 8: ordinary Easy Place selects the aimed material before the
+        // orientation plan, so a failed plan leaves that material held instead
+        // of restoring the previous slot after a prediction-only probe. No
+        // placement or equipment announcement is made by the failed attempt.
+        check(player.selected==1 && fixtureSuppliesSelectCalls==1
             && fixtureWireOrder.empty() && detail::rotatedQueueCalls==0,
-            "failed observer prediction restores original held slot without equipment");
+            "failed observer prediction keeps the aimed material without equipment or placement");
     }
 
     // A one-item stack cannot be spent twice even if selected away and back
     // to it within a burst. No speculative inventory count mutation.
     {
-        reset(player);state.setEnabled(true);
+        reset(player);state.setPlacementMode(PlacementMode::EasyMulti);
         state.setEasyPlaceMaxPerTick(4);
         fixtureRealSupportForNative=true;
         Block blackstone{.name="minecraft:polished_blackstone_bricks",
@@ -1064,10 +1736,61 @@ int main() {
             "fixture inventory is never speculatively decremented");
     }
 
-    // Non-full or orientation-sensitive blocks must not be mixed into a
-    // prior opaque native burst, even if their material is in the hotbar.
+    // A matching live predictor may admit a stable real-support slab/pillar;
+    // a queued rotation, double slab or air support must not inherit that proof.
     {
-        reset(player);state.setEnabled(true);
+        Block slab{.name="minecraft:stone_slab",.states={{"minecraft:vertical_half","top"}},.mNetworkId=40};
+        ProjectionTarget candidate{{1,0,0},{0,0,0},5,&slab,{.5f,.75f,.5f}};
+        candidate.orientationClass=detail::NativeOrientationClass::Stable;
+        check(canNativeBurstPlace(candidate),"stable top slab can use native candidate route");
+        slab.states["minecraft:vertical_half"]="bottom";
+        check(canNativeBurstPlace(candidate),"stable bottom slab can use native candidate route");
+        candidate.requireNativeRotationSync=true;
+        check(!canNativeBurstPlace(candidate),"slab requiring genuine rotation cannot join immediate native burst");
+        candidate.requireNativeRotationSync=false;
+        slab.doubleSlab=true;
+        check(!canNativeBurstPlace(candidate),"double slab is not an air-cell native burst target");
+        slab.doubleSlab=false;
+        candidate.at=candidate.cell;
+        check(!canNativeBurstPlace(candidate),"slab air support is not a native build candidate");
+        Block pillar{.name="minecraft:oak_log",.states={{"pillar_axis","x"}},.mNetworkId=41};
+        candidate.block=&pillar;candidate.at={0,0,0};
+        check(canNativeBurstPlace(candidate),"stable exact-predicted pillar may use native support");
+    }
+    // A fresh supported stable slab can follow an independent opaque native
+    // block within the bounded EasyMulti tick; the mock world is not BDS.
+    {
+        reset(player);state.setPlacementMode(PlacementMode::EasyMulti);
+        state.setEasyPlaceMaxPerTick(2);fixtureRealSupportForNative=true;
+        Block slab{.name="minecraft:stone_slab",
+            .states={{"minecraft:vertical_half","top"}},.mNetworkId=42,.material=2};
+        player.inventory.items[0]={1,0,4};player.inventory.items[1]={2,0,4};
+        aimedSequence.push_back(ProjectionTarget{{0,0,0},{0,0,0},1,&stone,{.5f,.25f,.5f}});
+        aimedSequence.push_back(ProjectionTarget{{1,0,0},{1,0,0},1,&slab,{1.5f,.75f,.5f}});
+        planOutcomes[0]=planOutcomes[1]=true;
+        tickEasyPlaceImpl(player);
+        check(nativeSent.size()==2 && sent.empty(),
+            "independent stable slab can follow native cube with fresh plan");
+    }
+    // A continuation cannot start a backpack swap after a submitted native
+    // action, even if the next exact-predicted family would otherwise qualify.
+    {
+        reset(player);state.setPlacementMode(PlacementMode::EasyMulti);
+        state.setEasyPlaceMaxPerTick(4);fixtureRealSupportForNative=true;
+        Block slab{.name="minecraft:stone_slab",
+            .states={{"minecraft:vertical_half","top"}},.mNetworkId=42,.material=2};
+        player.inventory.items[0]={1,0,4};player.inventory.items[10]={2,0,4};
+        aimedSequence.push_back(ProjectionTarget{{0,0,0},{0,0,0},1,&stone,{.5f,.25f,.5f}});
+        aimedSequence.push_back(ProjectionTarget{{1,0,0},{1,0,0},1,&slab,{1.5f,.75f,.5f}});
+        planOutcomes[0]=planOutcomes[1]=true;
+        tickEasyPlaceImpl(player);
+        check(nativeSent.size()==1 && swapSent.empty(),
+            "native burst does not start backpack exchange for next slab");
+    }
+    // Orientation-sensitive blocks must not be mixed into a prior opaque
+    // native burst when the new plan needs a genuine rotation.
+    {
+        reset(player);state.setPlacementMode(PlacementMode::EasyMulti);
         state.setEasyPlaceMaxPerTick(4);fixtureRealSupportForNative=true;
         Block stair{.name="minecraft:stone_stairs",
             .states={{"weirdo_direction","0"}},.mNetworkId=33,.material=2};
@@ -1083,7 +1806,7 @@ int main() {
     // A different initial selected item must switch before the first native
     // build too, not just during slot changes later in the burst.
     {
-        reset(player);state.setEnabled(true);
+        reset(player);state.setPlacementMode(PlacementMode::EasyMulti);
         state.setEasyPlaceMaxPerTick(4);fixtureRealSupportForNative=true;
         Block blackstone{.name="minecraft:polished_blackstone_bricks",
             .states={},.mNetworkId=22,.material=2};
@@ -1098,7 +1821,8 @@ int main() {
 
     // Connectivity blocks still use the existing start/transaction/stop
     // path rather than imposing GameMode builds on view-sensitive material.
-    reset(player);state.setEnabled(true);state.setEasyPlaceMaxPerTick(4);
+    reset(player);state.setPlacementMode(PlacementMode::EasyMulti);
+    state.setEasyPlaceMaxPerTick(4);
     Block wall{.name="minecraft:cobblestone_wall",.states={},.mNetworkId=5,.material=1};
     player.inventory.items[0]={1,0,4};
     for(int x=0;x<4;++x) {
@@ -1178,6 +1902,65 @@ int main() {
         predicted.states["minecraft:vertical_half"]=std::string_view(half)=="top"?"bottom":"top";
         check(!placementPredictionMatches(predicted,ghost),"slab wrong half rejected");
     }
+    // Use the extracted production search with a hit-dependent supplied slab
+    // prediction. A half is never inferred from a constant predictor result.
+    {
+        reset(player);fixtureSlabPredictionByHit=true;
+        Block top{.name="minecraft:stone_slab",.states={{"minecraft:vertical_half","top"}},.mNetworkId=2,.material=1};
+        Block bottom=top;bottom.states["minecraft:vertical_half"]="bottom";
+        BlockPos const cell{2,0,2};
+        auto const context=makePlacementContext(Vec3{2.5f,0.8f,2.5f},Vec3{1,0,0},6);
+        player.region.cells[{2,0,1}]=bottom; // north: upper side is empty
+        ProjectionTarget target;
+        check(!resolveOrientedPlacementActual(player,player.region,context,cell,top,1,&top,target),
+            "top slab cannot click the empty upper side of a lower slab or air mPos");
+        check(!predictionInputs.empty() && predictionInputs.front().relative.y==0.25f,
+            "lower slab side only permits an interior hit on its physical half");
+        predictionInputs.clear();player.region.cells[{2,0,3}]=stone;
+        check(resolveOrientedPlacementActual(player,player.region,context,cell,top,1,&top,target)
+            && target.at==BlockPos{2,0,3} && target.face==static_cast<uchar>(Facing::Name::North)
+            && target.clickPos.y==0.75f,
+            "top slab falls back to the next real support and high side hit");
+        check(!predictionInputs.empty() && predictionInputs.back().relative.y==0.75f
+            && predictionInputs.back().cell==cell,
+            "slab predictor receives target cell and native support-relative hit");
+        check(target.at!=target.cell,"slab transaction retains a real clicked support mPos");
+        // This is a support-geometry constraint, not a slab-item constraint.
+        // The fast opaque shortcut also proposes a center-plane side hit;
+        // reject that ambiguous/empty hit and search the occupied half.
+        reset(player);
+        Block solid{.name="minecraft:stone",.states={},.mNetworkId=17,.material=1};
+        player.region.cells[{2,0,1}]=bottom;
+        check(resolveOrientedPlacementActual(player,player.region,context,cell,solid,1,&solid,target)
+            && target.at==BlockPos{2,0,1} && target.clickPos.y==0.25f,
+            "full block skips half-slab center/empty side and uses occupied lower hit");
+        reset(player);
+        player.region.cells[{2,0,1}]=top;
+        check(resolveOrientedPlacementActual(player,player.region,context,cell,solid,1,&solid,target)
+            && target.at==BlockPos{2,0,1} && target.clickPos.y==0.75f,
+            "full block uses occupied upper hit on half-slab support");
+        reset(player);fixtureSlabPredictionByHit=true;
+        player.region.cells[{2,0,1}]=top;
+        check(resolveOrientedPlacementActual(player,player.region,context,cell,top,1,&top,target)
+            && target.at==BlockPos{2,0,1} && target.clickPos.y==0.75f,
+            "top slab may click occupied upper side of same-material slab");
+        reset(player);fixtureSlabPredictionByHit=true;
+        Block legacyTop=top;legacyTop.states={{"top_slot_bit","1"}};
+        player.region.cells[{2,0,1}]=legacyTop;
+        check(resolveOrientedPlacementActual(player,player.region,context,cell,top,1,&top,target)
+            && target.at==BlockPos{2,0,1} && target.clickPos.y==0.75f,
+            "legacy top_slot_bit upper slab retains a legal high side hit");
+        reset(player);fixtureSlabPredictionByHit=true;
+        player.region.cells[{2,-1,2}]=bottom;player.region.cells[{2,0,3}]=stone;
+        check(resolveOrientedPlacementActual(player,player.region,context,cell,top,1,&top,target)
+            && target.at==BlockPos{2,0,3},
+            "same-material vertical slab merge is skipped in favor of alternate support");
+        reset(player);fixtureSlabPredictionByHit=true;
+        player.region.cells[{2,1,2}]=stone;
+        check(resolveOrientedPlacementActual(player,player.region,context,cell,top,1,&top,target)
+            && target.at==BlockPos{2,1,2} && target.face==static_cast<uchar>(Facing::Name::Down),
+            "upper slab can click the real underside of overhead support");
+    }
     for(auto face:{"top","north","south","east","west"}) {
         Block ghost{.name="minecraft:redstone_torch",.states={{"torch_facing_direction",face}},.mNetworkId=2};
         Block predicted=ghost;predicted.mNetworkId=3;
@@ -1194,12 +1977,410 @@ int main() {
         predicted.states["door_hinge_bit"]=std::to_string(1-hinge);
         check(!placementPredictionMatches(predicted,ghost,&upper),"door hinge remains strict");
     }
+    // Ordinary Easy Place must stay a single visible crosshair target and a
+    // single placement even when an old config still carries the formerly
+    // always-on burst/depth values. This supplied target has no real support,
+    // so it deterministically uses the explicit-use route.
+    {
+        reset(player);state.setPlacementMode(PlacementMode::Easy);
+        state.setEasyPlaceMaxPerTick(4);state.setEasyPlaceColumnDepth(4);
+        player.inventory.items[0]={1,0,64};
+        aimed=ProjectionTarget{{0,0,0},{0,0,0},1,&stone,{.5f,.25f,.5f}};
+        planOutcomes[0]=true;
+        tickEasyPlaceImpl(player);
+        check(lastRayDepth==1&&!lastRayFloorBand,
+            "ordinary Easy Place requests one ray target and no floor-band scan");
+        check(sent.size()==1&&nativeSent.empty(),
+            "ordinary Easy Place sends one explicit-use placement per tick despite legacy burst settings");
+        check(state.placementMode()==PlacementMode::Easy&&!state.easyMultiMode(),
+            "legacy burst/depth values never auto-select the high-speed mode");
+    }
+    // The unified native engine routes a normal vanilla interaction against a
+    // real, visible support through GameMode::buildBlock for ordinary Easy
+    // Place too. It is not a post-failure fallback: this target is eligible
+    // before any action is taken.
+    {
+        reset(player);state.setPlacementMode(PlacementMode::Easy);
+        state.setEasyPlaceMaxPerTick(4);state.setEasyPlaceColumnDepth(4);
+        fixtureRealSupportForNative=true;
+        player.inventory.items[0]={1,0,64};
+        for(int x=0;x<2;++x) {
+            planOutcomes[x]=true;
+            aimedSequence.push_back(ProjectionTarget{{x,0,0},{x,0,0},1,&stone,
+                {static_cast<float>(x)+.5f,.25f,.5f}});
+        }
+        tickEasyPlaceImpl(player);
+        check(nativeSent.size()==1,
+            "ordinary Easy Place uses the unified native GameMode build route");
+        check(sent.empty(),
+            "ordinary Easy Place sends no synthetic ItemUse for a native-eligible cell");
+        check(nativeSent.size()==1&&nativeSent[0].pos==BlockPos{0,0,1},
+            "ordinary native build clicks the supplied real support");
+        check(state.placementMode()==PlacementMode::Easy,
+            "ordinary native placement does not change the selected mode");
+    }
+    // A slot change before an ordinary native placement must select the real
+    // hotbar slot, announce it once, and build in the SAME tick. The old
+    // explicit path deferred only high-speed/nonnative sends by a tick.
+    {
+        reset(player);state.setPlacementMode(PlacementMode::Easy);
+        fixtureRealSupportForNative=true;
+        player.inventory.items[0]={1,0,64};
+        player.inventory.items[3]={1,0,64};
+        player.selected=0;
+        aimed=ProjectionTarget{{0,0,0},{0,0,0},1,&stone,{.5f,.25f,.5f}};
+        planOutcomes[0]=true;
+        // Make slot 0 unusable for the ghost and slot 3 the match.
+        player.inventory.items[0]={2,0,64};
+        tickEasyPlaceImpl(player);
+        check(player.selected==3,
+            "ordinary Easy Place selects the real hotbar slot through PlayerInventory");
+        check(fixtureWireOrder==std::vector<std::pair<std::string,int>>(
+                {{"equip",3},{"build",3}}),
+            "ordinary Easy Place announces equipment then native-builds in one tick");
+        check(nativeSent.size()==1&&nativeSent[0].pos==BlockPos{0,0,1},
+            "ordinary same-tick native build uses the newly selected slot");
+        check(sent.empty(),
+            "ordinary same-tick native build does not also send a synthetic packet");
+    }
+    // The same native GameMode route is reachable from all four assisted modes.
+    // The route does not inspect the mode; only the per-mode scheduling and
+    // per-tick cap differ. This is a source-level routing check, not BDS proof.
+    for (auto mode : {PlacementMode::Easy, PlacementMode::Manual,
+                      PlacementMode::EasyMulti, PlacementMode::Range}) {
+        reset(player);
+        state.setPlacementMode(mode);
+        fixtureRealSupportForNative=true;
+        player.inventory.items[0]={1,0,64};
+        aimed=ProjectionTarget{{0,0,0},{0,0,0},1,&stone,{.5f,.25f,.5f}};
+        planOutcomes[0]=true;
+        if (mode==PlacementMode::Manual)
+            check(state.beginManualPress(fixtureTime,state.manualInputEpoch()),
+                "manual mode admits the press for the unified native route");
+        if (mode==PlacementMode::Range) {
+            projection::candidates={{0,0,0,&stone}};
+            tickRangePlaceImpl(player,makePlacementContext({}, {}, 4));
+        } else {
+            tickEasyPlaceImpl(player);
+        }
+        check(nativeSent.size()==1&&sent.empty(),
+            "unified native build route is used by Easy/Manual/EasyMulti/Range");
+        check(fixtureNativeDispatchSeen,
+            "unified native dispatch marks its own GameMode call for input-hook bypass");
+    }
+    // Range uses the same verified selection/equipment handoff before its
+    // native build. Player::setSelectedSlot alone is not trusted.
+    {
+        reset(player);state.setPlacementMode(PlacementMode::Range);
+        fixtureRealSupportForNative=true;fixtureLegacySlotSetterNoop=true;
+        player.selected=0;
+        player.inventory.items[0]={2,0,64};
+        player.inventory.items[3]={1,0,64};
+        projection::candidates={{0,0,0,&stone}};
+        planOutcomes[0]=true;
+        tickRangePlaceImpl(player,makePlacementContext({}, {}, 4));
+        check(player.selected==3&&fixtureSuppliesSelectCalls==1,
+            "range native route uses the verified PlayerInventory selector");
+        check(fixtureWireOrder==std::vector<std::pair<std::string,int>>(
+                {{"equip",3},{"build",3}}),
+            "range native route announces equipment before GameMode build");
+        check(nativeSent.size()==1&&sent.empty(),
+            "range native route sends one build and no duplicate transaction");
+    }
+    // A native build needs a visible support face. If a real block hides the
+    // face, the engine chooses the explicit-use route instead; it must not call
+    // buildBlock and then send a second packet as a fallback.
+    {
+        reset(player);state.setPlacementMode(PlacementMode::Easy);
+        fixtureRealSupportForNative=true;
+        player.inventory.items[0]={1,0,64};
+        player.eye={0,0,5};player.reach=6;
+        player.region.cells[{0,0,4}]=stone; // occludes the support at z=1
+        aimed=ProjectionTarget{{0,0,0},{0,0,0},1,&stone,{.5f,.5f,1.f}};
+        planOutcomes[0]=true;
+        tickEasyPlaceImpl(player);
+        check(nativeSent.empty()&&sent.size()==1,
+            "occluded native support face uses exactly one explicit-use action");
+    }
+    // A false native return with a locally applied prediction is a local
+    // success observation, not a reason to send a second action. The engine
+    // must mark the cell and suppress the retry.
+    {
+        reset(player);state.setPlacementMode(PlacementMode::Easy);
+        fixtureRealSupportForNative=true;
+        player.inventory.items[0]={1,0,64};
+        aimed=ProjectionTarget{{0,0,0},{0,0,0},1,&stone,{.5f,.25f,.5f}};
+        planOutcomes[0]=true;
+        nativeBuildSucceeds=false;
+        nativeBuildAppliesLocally=true;
+        nativeBuildPlacedBlock=&stone;
+        tickEasyPlaceImpl(player);
+        check(nativeSent.size()==1&&sent.empty(),
+            "false native return with local application sends no duplicate transaction");
+        check(state.recentPlacementActive(packBlockPos({0,0,0}),fixtureTime),
+            "false native return with local application locks the cell as sent");
+        fixtureTime+=50;tickEasyPlaceImpl(player);
+        check(nativeSent.size()==1,
+            "locally applied native result prevents the same-cell retry");
+    }
+
+    // Reach is still authoritative for the ordinary visible target.
+    {
+        reset(player);state.setPlacementMode(PlacementMode::Easy);
+        player.inventory.items[0]={1,0,64};
+        player.eye={0.5f,0.5f,0.5f};player.view={1,0,0};player.reach=2;
+        projection::candidates={{5,0,0,&stone}};useActualRay=true;
+        tickEasyPlaceImpl(player);
+        check(sent.empty()&&!lastRayFloorBand,
+            "ordinary Easy Place rejects a projected cell beyond actual reach");
+        reset(player);state.setPlacementMode(PlacementMode::Easy);
+        player.inventory.items[0]={1,0,64};
+        player.eye={0.5f,0.5f,0.5f};player.view={1,0,0};player.reach=6;
+        projection::candidates={{4,0,0,&stone}};useActualRay=true;useActualPlanner=true;
+        tickEasyPlaceImpl(player);
+        check(sent.size()==1,"a visible in-reach target is still placed");
+    }
+    // A real block between the eye and a projected cell occludes it.
+    {
+        reset(player);state.setPlacementMode(PlacementMode::Easy);
+        player.inventory.items[0]={1,0,64};
+        player.eye={0.5f,0.5f,0.5f};player.view={1,0,0};player.reach=6;
+        player.region.cells[{1,0,0}]=stone;
+        projection::candidates={{2,0,0,&stone}};useActualRay=true;
+        tickEasyPlaceImpl(player);
+        check(sent.empty(),"ordinary Easy Place never targets an occluded projection cell");
+    }
+    // The high-speed variant's floor/column candidates use the same visible-face
+    // rule. A slab disables the air-mPos fallback, so its only legal support
+    // face here is the block directly below, hidden behind a wall.
+    {
+        reset(player);state.setPlacementMode(PlacementMode::EasyMulti);
+        Block slab{.name="minecraft:stone_slab",
+            .states={{"minecraft:vertical_half","bottom"}},.mNetworkId=2,.material=1};
+        suppliedPrediction=&slab;
+        player.eye={0.5f,0.5f,0.5f};player.reach=6;
+        player.region.cells[{2,-1,2}]=stone;
+        auto context=makePlacementContext(player.eye,player.view,6);
+        ProjectionTarget visible;
+        check(resolveOrientedPlacementActual(player,player.region,context,
+            {2,0,2},slab,1,&slab,visible),
+            "Fast Easy Place accepts a visible support face in reach");
+        player.region.cells[{1,0,1}]=stone;
+        ProjectionTarget occluded;
+        check(!resolveOrientedPlacementActual(player,player.region,context,
+            {2,0,2},slab,1,&slab,occluded),
+            "Fast Easy Place rejects a floor/column click face hidden behind a block");
+    }
+    // The explicit high-speed mode is the only path that requests the
+    // floor/column scan and the larger per-tick cap.
+    {
+        reset(player);state.setPlacementMode(PlacementMode::EasyMulti);
+        state.setEasyPlaceMaxPerTick(4);state.setEasyPlaceColumnDepth(4);
+        player.inventory.items[0]={1,0,4};
+        fixtureRealSupportForNative=true;
+        for(int x=0;x<2;++x) {
+            planOutcomes[x]=true;
+            aimedSequence.push_back(ProjectionTarget{{x,0,0},{x,0,0},1,&stone,
+                {static_cast<float>(x)+.5f,.25f,.5f}});
+        }
+        tickEasyPlaceImpl(player);
+        check(lastRayDepth==4&&lastRayFloorBand,
+            "Fast Easy Place requests the configured column depth and floor-band scan");
+        check(nativeSent.size()==2,"Fast Easy Place may submit multiple validated targets in one tick");
+    }
+    // ---- QA-native-only routes -------------------------------------------
+    {
+        auto setQa = [&](bool legacy, detail::NativeRotationRoute route) {
+            detail::QaPlacementSettings settings{};
+            settings.compiled = true;
+            settings.nativeOnly = true;
+            settings.legacyComparator = legacy;
+            settings.rotationRoute = route;
+            detail::setQaPlacementSettingsForTest(settings);
+        };
+
+        // Simple target: same engine, immediate native build.
+        reset(player);setQa(false,detail::NativeRotationRoute::FixedTwoPrime);
+        state.setPlacementMode(PlacementMode::Easy);
+        fixtureRealSupportForNative=true;player.inventory.items[0]={1,0,64};
+        aimed=ProjectionTarget{{0,0,0},{0,0,0},1,&stone,{.5f,.5f,1.f}};
+        planOutcomes[0]=true;
+        tickEasyPlaceImpl(player);
+        check(nativeSent.size()==1&&sent.empty()
+            &&!detail::fixtureQueuedNativeBuild().has_value(),
+            "QA native-only simple target uses the shared immediate build");
+        check(fixtureNativeDispatchSeen,
+            "QA native-only build carries the engine-owned input-hook marker");
+
+        // Directional target: queue one conservative native build after a
+        // genuine-input rotation; no legacy transaction and no immediate action.
+        reset(player);setQa(false,detail::NativeRotationRoute::FixedTwoPrime);
+        state.setPlacementMode(PlacementMode::Easy);
+        fixtureRealSupportForNative=true;queueRotationOnPlan=true;
+        Block piston{.name="minecraft:piston",.states={},.mNetworkId=44,.material=9};
+        player.inventory.items[0]={9,0,64};
+        aimed=ProjectionTarget{{0,0,0},{0,0,0},1,&piston,{.5f,.5f,1.f}};
+        planOutcomes[0]=true;
+        tickEasyPlaceImpl(player);
+        check(nativeSent.empty()&&sent.empty()
+            &&detail::fixtureQueuedNativeBuild().has_value(),
+            "QA directional target queues one native build, not legacy ItemUse");
+        if (auto const& queued=detail::fixtureQueuedNativeBuild()) {
+            check(queued->rotationRequired
+                && queued->orientation==detail::NativeOrientationClass::NeedsRotation
+                && queued->route==detail::NativeRotationRoute::FixedTwoPrime,
+                "QA directional queue preserves rotation requirement, class and route");
+            check(queued->pitch==17.f&&queued->yaw==90.f,
+                "QA directional queue carries the planner-matched native angles");
+        }
+
+        // The same queue decision is reachable from all four modes.
+        for (auto mode : {PlacementMode::Easy, PlacementMode::Manual,
+                          PlacementMode::EasyMulti, PlacementMode::Range}) {
+            reset(player);setQa(false,detail::NativeRotationRoute::FixedTwoPrime);
+            state.setPlacementMode(mode);
+            fixtureRealSupportForNative=true;queueRotationOnPlan=true;
+            player.inventory.items[0]={9,0,64};
+            aimed=ProjectionTarget{{0,0,0},{0,0,0},1,&piston,{.5f,.5f,1.f}};
+            planOutcomes[0]=true;
+            if (mode==PlacementMode::Manual)
+                check(state.beginManualPress(fixtureTime,state.manualInputEpoch()),
+                    "QA manual directional press admitted");
+            if (mode==PlacementMode::Range) {
+                projection::candidates={{0,0,0,&piston}};
+                tickRangePlaceImpl(player,makePlacementContext({}, {}, 4));
+            } else {
+                tickEasyPlaceImpl(player);
+            }
+            check(nativeSent.empty()&&sent.empty()
+                &&detail::fixtureQueuedNativeBuild().has_value(),
+                "QA native-only directional queue is shared by all four modes");
+        }
+
+        // Unsupported/air target: fail closed, not silent legacy.
+        reset(player);setQa(false,detail::NativeRotationRoute::FixedTwoPrime);
+        state.setPlacementMode(PlacementMode::Easy);
+        player.inventory.items[0]={1,0,64};
+        aimed=ProjectionTarget{{0,0,0},{0,0,0},1,&stone,{.5f,.25f,.5f}};
+        planOutcomes[0]=true;
+        tickEasyPlaceImpl(player);
+        check(nativeSent.empty()&&sent.empty()
+            &&!detail::fixtureQueuedNativeBuild().has_value(),
+            "QA native-only air target fails closed without legacy fallback");
+
+        // Directional target with a missing predictor class must also fail
+        // closed instead of being sent as an unproven native action.
+        reset(player);setQa(false,detail::NativeRotationRoute::FixedTwoPrime);
+        state.setPlacementMode(PlacementMode::Easy);
+        player.inventory.items[0]={1,0,64};
+        player.region.cells[{0,0,1}]=stone;
+        ProjectionTarget missingRotation{{0,0,0},{0,0,1},2,&stone,{.5f,.5f,1.f}};
+        missingRotation.interactionRotation=detail::PlacementInteractionAngles{17.f,90.f};
+        missingRotation.orientationClass=detail::NativeOrientationClass::MissingPredictor;
+        auto const missingResult=placeBlock(player,missingRotation,0,player.inventory.items[0]);
+        check(missingResult==detail::PlacementDispatchResult::Rejected
+            &&nativeSent.empty()&&sent.empty(),
+            "QA missing-predictor directional target fails closed with no packet");
+
+        // Explicit legacy A/B comparator: same target and mode, explicit use.
+        reset(player);setQa(true,detail::NativeRotationRoute::FixedTwoPrime);
+        state.setPlacementMode(PlacementMode::Easy);
+        fixtureRealSupportForNative=true;player.inventory.items[0]={1,0,64};
+        aimed=ProjectionTarget{{0,0,0},{0,0,0},1,&stone,{.5f,.5f,1.f}};
+        planOutcomes[0]=true;
+        tickEasyPlaceImpl(player);
+        check(nativeSent.empty()&&sent.size()==1
+            &&!detail::fixtureQueuedNativeBuild().has_value(),
+            "QA legacy comparator is explicit and sends no native build");
+
+        // Stable QA route: a current-rotation match may build immediately even
+        // when the planner also recorded a synchronization angle, but only
+        // under the explicit stable route.
+        reset(player);setQa(false,detail::NativeRotationRoute::Stable);
+        state.setPlacementMode(PlacementMode::Easy);
+        player.inventory.items[0]={1,0,64};
+        player.region.cells[{0,0,1}]=stone;
+        ProjectionTarget stableTarget{{0,0,0},{0,0,1},2,&stone,{.5f,.5f,1.f}};
+        stableTarget.interactionRotation=detail::PlacementInteractionAngles{17.f,90.f};
+        stableTarget.orientationClass=detail::NativeOrientationClass::Stable;
+        auto const stableResult=placeBlock(player,stableTarget,0,player.inventory.items[0]);
+        check(stableResult==detail::PlacementDispatchResult::Sent
+            &&nativeSent.size()==1&&sent.empty()
+            &&!detail::fixtureQueuedNativeBuild().has_value(),
+            "QA stable route builds immediately only for a stable orientation");
+
+        // The same stable-class target under fixed2 stays conservative and is
+        // queued rather than being silently treated as immediate.
+        reset(player);setQa(false,detail::NativeRotationRoute::FixedTwoPrime);
+        state.setPlacementMode(PlacementMode::Easy);
+        player.inventory.items[0]={1,0,64};
+        player.region.cells[{0,0,1}]=stone;
+        ProjectionTarget fixedTarget{{0,0,0},{0,0,1},2,&stone,{.5f,.5f,1.f}};
+        fixedTarget.interactionRotation=detail::PlacementInteractionAngles{17.f,90.f};
+        fixedTarget.orientationClass=detail::NativeOrientationClass::Stable;
+        auto const fixedResult=placeBlock(player,fixedTarget,0,player.inventory.items[0]);
+        check(fixedResult==detail::PlacementDispatchResult::Queued
+            &&nativeSent.empty()&&sent.empty()
+            &&detail::fixtureQueuedNativeBuild().has_value(),
+            "QA fixed2 route keeps a rotation-required stable target queued");
+
+        // A false native return with an observed Place packet is a successful
+        // local send observation, never a reason for a legacy duplicate.
+        reset(player);setQa(false,detail::NativeRotationRoute::FixedTwoPrime);
+        state.setPlacementMode(PlacementMode::Easy);
+        fixtureRealSupportForNative=true;player.inventory.items[0]={1,0,64};
+        aimed=ProjectionTarget{{0,0,0},{0,0,0},1,&stone,{.5f,.5f,1.f}};
+        planOutcomes[0]=true;nativeBuildSucceeds=false;nativeBuildEmitsPacket=true;
+        tickEasyPlaceImpl(player);
+        check(nativeSent.size()==1&&sent.empty()
+            &&state.recentPlacementActive(packBlockPos({0,0,0}),fixtureTime),
+            "QA false native return with observed send is not duplicated by legacy");
+
+        // False native return with neither observation nor local application
+        // is rejected and remains retryable, still with no legacy action.
+        reset(player);setQa(false,detail::NativeRotationRoute::FixedTwoPrime);
+        state.setPlacementMode(PlacementMode::Easy);
+        fixtureRealSupportForNative=true;player.inventory.items[0]={1,0,64};
+        aimed=ProjectionTarget{{0,0,0},{0,0,0},1,&stone,{.5f,.5f,1.f}};
+        planOutcomes[0]=true;nativeBuildSucceeds=false;
+        tickEasyPlaceImpl(player);
+        check(nativeSent.size()==1&&sent.empty()
+            &&!state.recentPlacementActive(packBlockPos({0,0,0}),fixtureTime),
+            "QA unobserved native rejection stays retryable without a legacy fallback");
+
+        // Native GameMode may throw after a Place crossed the sender; lack of
+        // a completed result is not evidence of rejection. Other cells remain
+        // free of this one-cell uncertainty lock.
+        reset(player);setQa(false,detail::NativeRotationRoute::PostOrigin);
+        state.setPlacementMode(PlacementMode::Easy);
+        fixtureRealSupportForNative=true;player.inventory.items[0]={1,0,64};
+        aimed=ProjectionTarget{{0,0,0},{0,0,0},1,&stone,{.5f,.5f,1.f}};
+        planOutcomes[0]=true;fixtureThrowAfterNativeBuild=true;
+        tickEasyPlaceImpl(player);
+        check(nativeSent.size()==1&&sent.empty()
+            &&state.recentPlacementActive(packBlockPos({0,0,0}),fixtureTime),
+            "native exception after entry bounds same-cell ambiguous use");
+        check(!state.recentPlacementActive(packBlockPos({1,0,0}),fixtureTime),
+            "native exception does not lock another cell");
+
+        reset(player);
+    }
     runDeliveryChecks(player);
     runCoverageChecks(player);
     runOrientationChecks(player);
     runStairStrictChecks(player);
     runLatencyChecks(player);
+    runInventoryResumeChecks(player);
+    runZeroTickSwapChecks(player);
+    runSmoothPlacementChecks(player);
+    runSmoothTickBudgetChecks(player);
+    runSmoothTimingChecks(player);
+    r7qa::runRound7SwapChecks(player);
+    r8qa::runRound8AimChecks(player);
     runTelemetryChecks();
+    runNativeBuildPolicyChecks();
+    runNativeQaPolicyChecks();
+    runEasyMultiZeroSwapChecks(player);
     std::printf("ExecutorFixture: %d checks, %d failures; native/BDS/apply/consumption NOT_RUN\n",checks,failures);
     return failures?1:0;
 }

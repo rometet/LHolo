@@ -8,6 +8,7 @@
 #include "projection/hooks/ProjectionRenderHooks.h"
 #include "projection/runtime/ProjectionSession.h"
 #include "projection/runtime/ProjectionLifecycle.h"
+#include "projection/runtime/ProjectionLiveAnchor.h"
 
 #include "overlay/BoundsWireframe.h"
 
@@ -50,6 +51,9 @@ void ProjectionController::disableProjection() {
     // activated. Explicit disable/close must not leak it into a later load.
     session.cancelAnchorRequest();
     session.cancelDimensionSuspension();
+    // No projection is active any more, so a projection edit must not reuse an
+    // anchor from the projection that was just released.
+    liveAnchorPublication().clear();
 }
 
 } // namespace lholo::projection::detail

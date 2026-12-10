@@ -19,11 +19,11 @@ def section(start,end):
 parts=[section('constexpr int kHotbarSlots','std::int64_t packBlockPos'),
        section('std::int64_t packBlockPos','void consumeBrokenProjectionCells'),
        section('struct ItemFind','constexpr uchar kInvalidFace'),
-       section('FailedPlanKey makeFailedPlanKey','// Server-synced slot exchange'),
+       section('// Find an inventory slot holding the item','// Server-synced slot exchange'),
        section('// BDS item-use lifecycle staging','// Candidate click points'),
        section('bool placementPredictionMatches','bool resolveOrientedPlacement'),
        section('void tickRangePlaceImpl','void tickEasyPlaceImpl'),
-       section('void tickEasyPlaceImpl','} // namespace\n')]
+       section('void tickEasyPlaceImpl(\n    LocalPlayer& activePlayer','} // namespace\n')]
 # Actual packet boundary uses the unchanged placeBlock body. The planner is a
 # supplied outcome in scheduling tests; prediction state comparison is tested
 # separately using the unchanged placementPredictionMatches body.
@@ -37,6 +37,15 @@ raycast_part=section('std::optional<ProjectionTarget> findProjectionTarget(','//
 (out/'RaycastBody.inc').write_text(raycast_part,encoding='utf-8')
 swap_part=section('// Server-synced slot exchange','// A projected ghost cell')
 (out/'SwapBody.inc').write_text(swap_part,encoding='utf-8')
+native_route_part=section('// A portable trait: the fixture','// BDS item-use lifecycle staging')
+(out/'NativeRouteBody.inc').write_text(native_route_part,encoding='utf-8')
+# Event-driven continuation: actual production gating and dispatch trigger,
+# extracted with its immutable ticket checks. The inventory packet hook itself
+# is a thin post-origin call and is covered by source review, not this fixture.
+resume_part=section('// Capture value-only continuation context','// Which face of a cell')
+(out/'ResumeBody.inc').write_text(resume_part,encoding='utf-8')
+notify_part=section('void notifyInventorySlotApplied(', 'NativeBuildResult executeNativeBuildRequest(')
+(out/'NotifyBody.inc').write_text(notify_part,encoding='utf-8')
 helper=(src/'src/place/PlaceHelper.cpp').read_text(encoding='utf-8')
 hook_start=helper.index('GameModeStartBuildHook,')
 hook_start=helper.index(') {',hook_start)+3
@@ -48,7 +57,7 @@ hook_body=hook_body[:-1].rstrip()
 identity=(src/'src/block/BlockPlacementRules.h').read_text(encoding='utf-8')
 identity=identity[identity.index('[[nodiscard]] inline std::string_view placeableBaseName'):identity.index('// Returns the stable identity')]
 (out/'BlockIdentity.inc').write_text(identity,encoding='utf-8')
-cl=Path(os.environ.get('LHOLO_CLANG_CL', r'E:\rufu client\.tools\llvm-22.1.8\bin\clang-cl.exe'))
+cl=Path(os.environ.get('LHOLO_CLANG_CL', 'clang-cl.exe'))
 vc=Path(r'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207')
 sdk=Path(r'C:\Program Files (x86)\Windows Kits\10');ver='10.0.26100.0'
 env=dict(os.environ)
@@ -60,7 +69,7 @@ fixture=Path(__file__).resolve().parents[1]/'tests/manual_placement/ExecutorFixt
 argv=[str(cl),'/nologo','/std:c++20','/EHsc','/O2','/W4','/WX','/MD','/utf-8','/I'+str(src/'src'),'/I'+str(Path(__file__).resolve().parents[1]/'src'),'/I'+str(out),'/Fe:'+str(out/'executor-fixture.exe'),str(fixture),str(src/'src/place/PlacementState.cpp')]
 t=time.perf_counter();r=subprocess.run(argv,cwd=out,env=env,capture_output=True)
 (out/'build.log').write_bytes(r.stdout+r.stderr)
-rec={'source':str(src),'commit':subprocess.check_output(['git','rev-parse','HEAD'],cwd=src,text=True).strip(), 'scope':'offline actual bodies, boundary doubles; NOT native prediction/BDS/server apply', 'body_sha256':[hashlib.sha256(p.encode()).hexdigest() for p in parts], 'planner_body_sha256':[hashlib.sha256(p.encode()).hexdigest() for p in planner_parts],'raycast_body_sha256':hashlib.sha256(raycast_part.encode()).hexdigest(), 'swap_body_sha256':hashlib.sha256(swap_part.encode()).hexdigest(),'start_build_body_sha256':hashlib.sha256(hook_body.encode()).hexdigest(),'identity_body_sha256':hashlib.sha256(identity.encode()).hexdigest(), 'argv':argv,'build_exit':r.returncode,'build_seconds':time.perf_counter()-t}
+rec={'source':str(src),'commit':subprocess.check_output(['git','rev-parse','HEAD'],cwd=src,text=True).strip(), 'scope':'offline actual bodies, boundary doubles; NOT native prediction/BDS/server apply', 'body_sha256':[hashlib.sha256(p.encode()).hexdigest() for p in parts], 'planner_body_sha256':[hashlib.sha256(p.encode()).hexdigest() for p in planner_parts],'raycast_body_sha256':hashlib.sha256(raycast_part.encode()).hexdigest(), 'swap_body_sha256':hashlib.sha256(swap_part.encode()).hexdigest(),'native_route_body_sha256':hashlib.sha256(native_route_part.encode()).hexdigest(),'resume_body_sha256':hashlib.sha256(resume_part.encode()).hexdigest(),'notify_body_sha256':hashlib.sha256(notify_part.encode()).hexdigest(),'start_build_body_sha256':hashlib.sha256(hook_body.encode()).hexdigest(),'identity_body_sha256':hashlib.sha256(identity.encode()).hexdigest(), 'argv':argv,'build_exit':r.returncode,'build_seconds':time.perf_counter()-t}
 if not r.returncode:
  t=time.perf_counter();r=subprocess.run([str(out/'executor-fixture.exe')],cwd=out,env=env,capture_output=True)
  (out/'run.log').write_bytes(r.stdout+r.stderr)

@@ -18,6 +18,7 @@
 
 #include "place/PlacementModes.h"
 
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -26,12 +27,13 @@ class ItemStack;
 
 namespace lholo::place {
 
-void setEnabled(bool enabled);
 bool isEnabled();
-// Range placement: auto-place missing projection cells within a radius of the
-// player (still bounded by the player's actual placement reach).
-void setRangeEnabled(bool enabled);
 bool isRangeEnabled();
+bool isManualMode();
+// True only for the explicit high-speed Easy Place variant. isEnabled() is
+// also true for ordinary Easy Place, so callers that must not enable a burst
+// path use this predicate.
+bool isEasyMultiMode();
 void setPlacementRadius(int radius);
 int  getPlacementRadius();
 // Easy Place only: fill up to N vertical schematic cells below a visible,
@@ -43,11 +45,22 @@ void setEasyPlaceMaxPerTick(int count);
 int  getEasyPlaceMaxPerTick();
 void setAutoPlacementBreakCooldownSeconds(int seconds);
 int  getAutoPlacementBreakCooldownSeconds();
-// Manual mode: only place while the right mouse button is held, instead of
-// placing automatically. Applies to both easy-place and range placement.
-void setManualMode(bool manual);
-bool isManualMode();
 PlacementModes getPlacementModes();
+// Single effective mode (Off when every assisted route is disabled).
+PlacementMode placementMode();
+// Persisted user intent restored after a world transition.
+PlacementMode desiredPlacementMode();
+// Applies one exclusive mode and records it as the desired mode. Returns true
+// only when the effective mode changed. This is the only production mutator
+// for the selected route; the legacy per-flag setters were removed so runtime
+// state and the persisted desired mode cannot drift apart.
+bool setPlacementMode(PlacementMode mode);
+// Toggle one route from its key: the active route turns Off, otherwise the
+// target becomes the single active route. Returns the new mode, or nullopt when
+// the target is invalid/none or no effective transition occurred.
+[[nodiscard]] std::optional<PlacementMode> togglePlacementMode(PlacementMode target);
+// Applies a menu snapshot. Returns false only for a stale revision; an
+// accepted no-op returns true (the caller compares modes if it needs change).
 bool applyPlacementModes(PlacementModes const& modes);
 std::vector<std::string> getManualPlacementAllowedItems();
 bool setManualPlacementAllowedItems(std::vector<std::string> const& items);
@@ -58,14 +71,24 @@ bool isManualPlacementHeldItemAllowed(Player& player);
 std::string getAimedProjectedBlockName();
 
 // Clears actions and coordinate-keyed caches owned by the previous dimension
-// while preserving the user's active assisted-placement modes and settings.
+// while preserving the user's active assisted-placement mode and settings.
 void resetDimensionSession();
 
 // Clears state that belongs to the current world while preserving user
-// configuration such as placement radius and cooldown.
+// configuration such as placement radius, cooldown and the selected mode.
+// The desired mode is only re-applied by restoreDesiredPlacementMode() once the
+// caller has finished the world transition.
 void resetWorldSession();
+
+// Re-applies the persisted desired mode after a world transition has cleared
+// the previous world's transient placement state. Returns true only when the
+// effective mode changed. Not called during module disable.
+bool restoreDesiredPlacementMode();
 
 bool installHook();
 bool uninstallHook();
+// True only when every hook the assisted-placement executor needs is installed.
+// The UI uses this to separate a desired mode from its actual availability.
+bool placementRuntimeReady();
 
 } // namespace lholo::place

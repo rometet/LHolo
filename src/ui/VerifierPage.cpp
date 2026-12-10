@@ -87,6 +87,8 @@ void renderVerificationPage(MenuModel& model, MenuActions const& actions, UiMetr
     using schematic::VerificationPhase;
     auto const tr = [](TextKey key) { return i18n::tr(key); };
     if (includeToolbar && !renderVerificationToolbar(model, actions, metrics)) return;
+    // Read-only shortcut reminder. The verification shortcut is edited on the
+    // Hotkeys page, which is the only place a key can be changed.
     auto const& snap = model.schematic;
     if (!model.verifierView) model.verifierView = std::make_shared<VerifierViewState>();
     auto& view = *model.verifierView;
@@ -108,6 +110,7 @@ void renderVerificationPage(MenuModel& model, MenuActions const& actions, UiMetr
         ImGui::TextWrapped("%s", tr(TextKey::VerifierCountHint));
         ImGui::TextWrapped("%s", tr(TextKey::VerifierCoordinateHint));
         ImGui::TextWrapped("%s", tr(TextKey::BlockIconHint));
+        renderHotkeySummary(model, HotkeyId::OpenVerification);
         ImGui::PopTextWrapPos();
         ImGui::EndPopup();
     }
@@ -242,6 +245,9 @@ void renderVerificationPage(MenuModel& model, MenuActions const& actions, UiMetr
     if (ImGui::BeginChild("##VerifierDetails", ImVec2(0, sideBySide ? panelHeight : 0), detailFlags,
         sideBySide ? 0 : ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
         ImGui::TextUnformatted(tr(TextKey::VerifierDetails)); ImGui::Separator();
+        ImGui::BeginDisabled(view.groups.empty() || !actions.cycleMistake);
+        if (ImGui::Button(tr(TextKey::SchematicNearest)) && actions.cycleMistake) actions.cycleMistake(filter);
+        ImGui::EndDisabled();
         auto selected = view.groups.end();
         if (snap.target) selected = std::find_if(view.groups.begin(), view.groups.end(), [&](auto const& group) {
             return samePair(*snap.target, report->mismatches[group.indices.front()]);
@@ -257,6 +263,26 @@ void renderVerificationPage(MenuModel& model, MenuActions const& actions, UiMetr
                 ImGui::TextWrapped("%s: %s",tr(expected ? TextKey::VerifierExpected : TextKey::VerifierActual),
                     std::string{verifierBlockParts(value).first}.c_str());
             }
+            ImGui::Text("%s: %zu", tr(TextKey::VerifierRetained), selected->indices.size());
+            if (searching && !verifierMatchesSearch(row, view.cachedSearch)) ImGui::TextWrapped("%s", tr(TextKey::VerifierSelectionHidden));
+            ImGui::BeginDisabled(!actions.clearMistakeTarget);
+            if (ImGui::Button(tr(TextKey::VerifierClearHighlight)) && actions.clearMistakeTarget) actions.clearMistakeTarget();
+            ImGui::EndDisabled();
+            ImGui::TextWrapped("%s", tr(TextKey::VerifierCoordinates));
+            if (ImGui::BeginChild("##VerifierCoordinates", ImVec2(0, line * 6), ImGuiChildFlags_Borders)) {
+                ImGuiListClipper clipper; clipper.Begin(static_cast<int>(selected->indices.size()));
+                while (clipper.Step()) for (int n = clipper.DisplayStart; n < clipper.DisplayEnd; ++n) {
+                    auto const index = selected->indices[n]; auto const& coordinate = report->mismatches[index];
+                    char label[160]{}; std::snprintf(label, sizeof(label), "%lld, %lld, %lld  (%.1f)",
+                        coordinate.world.x, coordinate.world.y, coordinate.world.z, std::sqrt(coordinate.distanceSquared));
+                    ImGui::PushID(static_cast<int>(index));
+                    if (ImGui::Selectable(label, snap.target && schematic::sameMismatch(*snap.target, coordinate),
+                        !actions.selectMistake ? ImGuiSelectableFlags_Disabled : 0) && actions.selectMistake)
+                        actions.selectMistake(report->stamp, index);
+                    ImGui::PopID();
+                }
+            }
+            ImGui::EndChild();
             auto const changes = verifierStateChanges(row.expected, row.actual);
             if (!changes.empty() && ImGui::BeginTable("##VerifierStateChanges", 3,
                 ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
@@ -279,30 +305,8 @@ void renderVerificationPage(MenuModel& model, MenuActions const& actions, UiMetr
                 ImGui::TextWrapped("%s: %s", tr(TextKey::VerifierExpectedState), expectedState.empty() ? tr(TextKey::VerifierNoState) : std::string{expectedState}.c_str());
                 ImGui::TextWrapped("%s: %s", tr(TextKey::VerifierActualState), actualState.empty() ? tr(TextKey::VerifierNoState) : std::string{actualState}.c_str());
             }
-            ImGui::Text("%s: %zu", tr(TextKey::VerifierRetained), selected->indices.size());
-            if (searching && !verifierMatchesSearch(row, view.cachedSearch)) ImGui::TextWrapped("%s", tr(TextKey::VerifierSelectionHidden));
-            ImGui::BeginDisabled(!actions.clearMistakeTarget);
-            if (ImGui::Button(tr(TextKey::VerifierClearHighlight)) && actions.clearMistakeTarget) actions.clearMistakeTarget();
-            ImGui::EndDisabled();
-            ImGui::TextWrapped("%s", tr(TextKey::VerifierCoordinates));
-            if (ImGui::BeginChild("##VerifierCoordinates", ImVec2(0, line * 6), ImGuiChildFlags_Borders)) {
-                ImGuiListClipper clipper; clipper.Begin(static_cast<int>(selected->indices.size()));
-                while (clipper.Step()) for (int n = clipper.DisplayStart; n < clipper.DisplayEnd; ++n) {
-                    auto const index = selected->indices[n]; auto const& coordinate = report->mismatches[index];
-                    char label[160]{}; std::snprintf(label, sizeof(label), "%lld, %lld, %lld  (%.1f)",
-                        coordinate.world.x, coordinate.world.y, coordinate.world.z, std::sqrt(coordinate.distanceSquared));
-                    ImGui::PushID(static_cast<int>(index));
-                    if (ImGui::Selectable(label, snap.target && schematic::sameMismatch(*snap.target, coordinate),
-                        !actions.selectMistake ? ImGuiSelectableFlags_Disabled : 0) && actions.selectMistake)
-                        actions.selectMistake(report->stamp, index);
-                    ImGui::PopID();
-                }
-            }
-            ImGui::EndChild();
+
         }
-        ImGui::BeginDisabled(view.groups.empty() || !actions.cycleMistake);
-        if (ImGui::Button(tr(TextKey::SchematicNearest)) && actions.cycleMistake) actions.cycleMistake(filter);
-        ImGui::EndDisabled();
     }
     ImGui::EndChild();
 }

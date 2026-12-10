@@ -13,6 +13,7 @@
 #include "sync/common/SharedTypes.h"
 #include "ui/SharedEditViewState.h"
 #include "ui/SharedMutationGuard.h"
+#include "ui/ProjectionEditDraft.h"
 
 #include <array>
 #include <cstddef>
@@ -69,7 +70,10 @@ struct HotkeyRow {
     std::string display;
     bool        capturing{};
     std::string conflict;
-    bool reserved{};
+    // True when either side of the conflict is a direct menu route, whose
+    // dedicated warning also explains that the route is disabled.
+    bool        conflictDirect{};
+    bool        reserved{};
 };
 
 struct MaterialRow {
@@ -113,18 +117,32 @@ struct MenuModel {
     bool regionBoundsEnabled{};
     bool correctionSeeThrough{};
     bool missingSeeThrough{};
-    bool easyPlaceEnabled{};
+    bool easyPlaceEnabled{};      // ordinary Easy Place
+    bool easyPlaceMultiEnabled{}; // explicit high-speed variant
     bool manualPlace{};
     bool rangeEnabled{};
+    // Desired route is on but the executor hooks are unavailable.
+    bool placementRuntimeReady{true};
     std::uint64_t placementModesRevision{};
     bool experimentalConsent{};
     bool clientOnlyGrabEnabled{};
     int clientOnlyGrabModifiers{2};
     std::vector<std::string> manualPlacementAllowedItems;
     int placementRadius{4};
-    int easyPlaceColumnDepth{1};
-    int easyPlaceMaxPerTick{1};
+    int easyPlaceColumnDepth{4};
+    int easyPlaceMaxPerTick{4};
     int autoPlacementBreakCooldownSeconds{10};
+    // Easy Place counters (EP-02). A non-destructive copy of the in-process
+    // telemetry, so the user can see the real dispatch/acceptance numbers
+    // instead of only the periodic log line. Never reset by reading them.
+    bool easyPlaceStatsAvailable{};
+    std::uint64_t easyPlaceTicks{}, easyPlaceSent{}, easyPlaceNativeTrue{},
+        easyPlaceNativeFalse{}, easyPlaceRejected{}, easyPlaceNoMaterial{},
+        easyPlaceNoTarget{}, easyPlacePlanRejected{}, easyPlaceSuppressed{},
+        easyPlaceStairDrift{}, easyPlaceSwapBlocked{};
+    std::uint64_t easyPlaceTickAvgUs{}, easyPlaceTickMaxUs{},
+        easyPlaceRayAvgUs{}, easyPlaceRayMaxUs{},
+        easyPlacePlanAvgUs{}, easyPlacePlanMaxUs{};
     int offsetX{};
     int offsetY{};
     int offsetZ{};
@@ -144,9 +162,11 @@ struct MenuModel {
     int sizeX{}, sizeY{}, sizeZ{};
     int materialCount{};
 
-    // Fixed-gesture input switch on the hotkeys page. Deliberately outside
-    // hotkeys[]: the trigger key is fixed to Alt, so it has no rebindable slot.
-    bool altWheelOffsetEnabled{true};
+    // Projection-offset wheel gesture. The wheel itself is fixed; the required
+    // modifier chord is user-configurable on the Projection page, with the
+    // Hotkeys page keeping only an overview entry.
+    bool projectionOffsetWheelEnabled{true};
+    int  projectionOffsetModifiers{2};
     std::array<HotkeyRow, input::kHotkeyCount> hotkeys{};
     bool hudEnabled{true};
     int hudPosition{1};
@@ -170,6 +190,21 @@ struct MenuModel {
     structure::schematic::Snapshot schematic;
     std::vector<RegionRow> regionRows;
     bool regionSupportsCustom{};
+    // Projection editing (LH-03/04/05). The values below are a per-frame copy
+    // of the controller-owned draft: the menu model is rebuilt every frame, so
+    // the typed XYZ/block id must live outside it or it would reset between
+    // keystrokes. The controller copies them back after rendering.
+    int editX{}, editY{}, editZ{};
+    std::string editBlockName{kDefaultProjectionEditBlock};
+    std::string editReplaceFrom;
+    std::size_t editCount{};
+    bool editCanUndo{}, editCanRedo{};
+    std::string editUndoLabel, editRedoLabel;
+    // Save (LH-05). Enabled only when a structure is loaded and no overlay edit
+    // is still pending, so the button can never silently drop user work. The
+    // result is reported through the session status (model.status), which is
+    // stored as a key so it follows a language switch.
+    bool editCanSave{};
     std::shared_ptr<VerifierViewState> verifierView;
 
     // LHolo Integrated Sync (shared tab). Kept as plain data so the menu pages
@@ -222,6 +257,16 @@ struct MenuActions {
     // Apply or abandon the draft for the shared placement being edited.
     std::function<void(sync::Uuid const&)> commitSharedEdit, cancelSharedEdit;
     std::function<void()> shareLocalPlacement;
+    // Projection editing (LH-03/04/05). Every action runs on the game tick
+    // thread through structure::edit; the UI never touches a native block.
+    std::function<void(structure::Cell,std::string const&)> editSetCell;
+    std::function<void(structure::Cell)> editEraseCell;
+    std::function<void(structure::Cell,structure::Cell,std::string const&)> editFillBox;
+    std::function<void(std::string const&,std::string const&)> editReplaceAll;
+    std::function<void(std::vector<structure::Cell> const&,std::string const&)> editApplySelection;
+    std::function<void()> editUndo, editRedo, editCommit, editDiscard;
+    // Writes the applied projection to a user-chosen .mcstructure file.
+    std::function<void()> editSave;
 };
 
 void renderMenu(MenuModel& model, MenuActions const& actions, UiMetrics const& metrics);

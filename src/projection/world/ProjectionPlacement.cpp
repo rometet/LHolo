@@ -38,6 +38,8 @@
 #include "mc/world/level/block/actor/BlockActor.h"
 #include "mc/world/level/block/actor/BlockActorType.h"
 #include "mc/world/level/block/actor/ChestBlockActor.h"
+#include "mc/world/level/block/actor/PistonBlockActor.h"
+#include "mc/world/level/block/actor/PistonState.h"
 #include "mc/world/level/block/actor/VanillaBlockActorFactory.h"
 #include "mc/world/level/block/actor/component/IVanillaRenderBlockActorComponent.h"
 #include "mc/world/level/levelgen/structure/LegacyStructureSettings.h"
@@ -248,6 +250,32 @@ bool rebuildProjectionPlacement(
                             blockActor->load(*state.level, *entry.blockEntityNbt, dataLoadHelper);
                             blockActor->mPosition = worldPosition;
                         }
+                        // Adapt upstream a862a1e to the incremental placement builder.
+                        // Resolve facing in the full projected view, not the real world or
+                        // the current layer (actors survive layer-only changes).
+                        if (blockActor->mType == BlockActorType::PistonArm) {
+                            auto* piston = static_cast<PistonBlockActor*>(blockActor.get());
+                            bool const sticky = transformedBlock->getTypeName() == "minecraft:sticky_piston";
+                            piston->mSticky = sticky;
+                            auto fullView = state.worldLookup->withLayer(
+                                settings.layerAxis, structure::LayerDisplayMode::All, 0);
+                            ScopedRegionWriteSuppression projectedWrites;
+                            ScopedTessellationBlocks projectedWorld{
+                                fullView, *state.expectedWorldBlockActors, nullptr, &region};
+                            auto const& dir = piston->getFacingDir(region);
+                            auto const armKey = std::tuple{worldPosition.x + dir.x,
+                                worldPosition.y + dir.y, worldPosition.z + dir.z};
+                            auto const* arm = fullView.blockAt(armKey);
+                            if (arm && arm->getTypeName() == (sticky
+                                    ? "minecraft:sticky_piston_arm_collision"
+                                    : "minecraft:piston_arm_collision")) {
+                                piston->mState = piston->mOldState = piston->mNewState = PistonState::Expanded;
+                                piston->mProgress = piston->mLastProgress = 1.0f;
+                            }
+                        }
+                        if (entry.blockEntityNbt || blockActor->mType == BlockActorType::PistonArm) {
+                            if (auto* component = blockActor->_getRenderComponent()) component->_resetAABB();
+                        }
                         auto const retained = app::retainOwnedObject(
                             *state.expectedWorldBlockActors, worldKey, std::move(blockActor)
                         );
@@ -331,6 +359,7 @@ bool rebuildProjectionPlacement(
     state.correctionEvents.clear();
     state.correctionSubChunks.clear();
     state.initialCorrectionScan.reset(state.structure->renderBlocks.size());
+    state.progressMaterialBaselineValid = state.initialCorrectionScan.complete();
     state.placementBuildActive = false;
     state.placementCenterSums.clear();
     state.placementCenterCounts.clear();

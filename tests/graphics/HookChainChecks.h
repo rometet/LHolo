@@ -24,11 +24,21 @@ bool runHookChainChecks(Check&& check) {
     peerPath += L"LHoloHookChainPeer.dll";
     auto const peer = LoadLibraryW(peerPath.c_str());
     if (!check(peer != nullptr, "load independent static-MinHook peer DLL")) return false;
-    auto const installPeer = reinterpret_cast<int (*)(void*, int)>(GetProcAddress(peer, "InstallPeer"));
-    auto const disablePeer = reinterpret_cast<bool (*)()>(GetProcAddress(peer, "DisablePeer"));
-    auto const removePeer = reinterpret_cast<bool (*)()>(GetProcAddress(peer, "RemovePeer"));
-    auto const peerApi = reinterpret_cast<void* (*)()>(GetProcAddress(peer, "PeerHookApi"));
-    auto const finishPeer = reinterpret_cast<bool (*)()>(GetProcAddress(peer, "FinishPeer"));
+    // GetProcAddress returns FARPROC, whose type is unrelated to the exported
+    // signature. Convert through void* (the documented, warning-free idiom for
+    // a dynamic export) instead of casting one function type to another, which
+    // -Wcast-function-type-mismatch rejects. The exported signatures are still
+    // declared exactly and every pointer is null-checked below.
+    auto const installPeer = reinterpret_cast<int (*)(void*, int)>(
+        reinterpret_cast<void*>(GetProcAddress(peer, "InstallPeer")));
+    auto const disablePeer = reinterpret_cast<bool (*)()>(
+        reinterpret_cast<void*>(GetProcAddress(peer, "DisablePeer")));
+    auto const removePeer = reinterpret_cast<bool (*)()>(
+        reinterpret_cast<void*>(GetProcAddress(peer, "RemovePeer")));
+    auto const peerApi = reinterpret_cast<void* (*)()>(
+        reinterpret_cast<void*>(GetProcAddress(peer, "PeerHookApi")));
+    auto const finishPeer = reinterpret_cast<bool (*)()>(
+        reinterpret_cast<void*>(GetProcAddress(peer, "FinishPeer")));
     if (!check(installPeer && disablePeer && removePeer && peerApi && finishPeer, "peer exposes complete native fixture API")) {
         FreeLibrary(peer);
         return false;

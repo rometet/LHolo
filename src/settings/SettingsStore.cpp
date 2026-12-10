@@ -5,6 +5,7 @@
 #include "input/MenuRoute.h"
 #include "projection/core/ComparisonStyle.h"
 #include "place/ManualPlacementRules.h"
+#include "place/PlacementModes.h"
 
 #include <algorithm>
 #include <fstream>
@@ -35,6 +36,13 @@ T valueWithLegacyKey(nlohmann::json const& json, char const* currentKey, char co
         return current->get<T>();
     }
     return json.value(legacyKey, fallback);
+}
+
+int normalizeProjectionOffsetModifiers(int value) {
+    // Alt (bit 2) is mandatory: Ctrl-only/Shift-only would claim the wheel
+    // while sprinting/sneaking. Invalid masks fall back to the Alt default.
+    value = std::clamp(value, 1, 7);
+    return (value & 2) != 0 ? value : 2;
 }
 
 [[noreturn]] void throwFileError(char const* operation, DWORD error) {
@@ -227,13 +235,48 @@ bool loadSettingsFile(std::filesystem::path const& path, Settings& out) {
     parsed.closeProjectionHotkey = json.value("closeProjectionHotkey", parsed.closeProjectionHotkey);
     parsed.closeProjectionHotkeyModifiers
         = json.value("closeProjectionHotkeyModifiers", parsed.closeProjectionHotkeyModifiers);
-    // Restore the historic manual-placement toggle field only. Easy/range
-    // toggles remain intentionally absent from the current UI/runtime.
+    // Restore the manual-placement toggle field and its Easy/Range siblings.
+    // Older upstream schemas already used "toggleEasyHotkey"/"toggleRangeHotkey",
+    // so those names are read as fallbacks even though new files use the
+    // explicit *Place* names.
     parsed.toggleManualHotkey = json.value("toggleManualHotkey", parsed.toggleManualHotkey);
     parsed.toggleManualHotkeyModifiers
         = json.value("toggleManualHotkeyModifiers", parsed.toggleManualHotkeyModifiers);
-    parsed.altWheelOffsetEnabled
-        = json.value("altWheelOffsetEnabled", parsed.altWheelOffsetEnabled);
+    parsed.toggleEasyPlaceHotkey = valueWithLegacyKey(
+        json, "toggleEasyPlaceHotkey", "toggleEasyHotkey", parsed.toggleEasyPlaceHotkey);
+    parsed.toggleEasyPlaceHotkeyModifiers = valueWithLegacyKey(
+        json, "toggleEasyPlaceHotkeyModifiers", "toggleEasyHotkeyModifiers",
+        parsed.toggleEasyPlaceHotkeyModifiers);
+    parsed.toggleRangePlaceHotkey = valueWithLegacyKey(
+        json, "toggleRangePlaceHotkey", "toggleRangeHotkey", parsed.toggleRangePlaceHotkey);
+    parsed.toggleRangePlaceHotkeyModifiers = valueWithLegacyKey(
+        json, "toggleRangePlaceHotkeyModifiers", "toggleRangeHotkeyModifiers",
+        parsed.toggleRangePlaceHotkeyModifiers);
+    // Additive field: an older v14 file simply has no binding here, and the
+    // default (unassigned) preserves its previous input behavior. Never infer
+    // this key or the EasyMulti mode from the legacy burst/depth values.
+    parsed.toggleEasyPlaceMultiHotkey = json.value(
+        "toggleEasyPlaceMultiHotkey", parsed.toggleEasyPlaceMultiHotkey);
+    parsed.toggleEasyPlaceMultiHotkeyModifiers = json.value(
+        "toggleEasyPlaceMultiHotkeyModifiers",
+        parsed.toggleEasyPlaceMultiHotkeyModifiers);
+    if (auto const persistedMode = json.find("placementMode");
+        persistedMode != json.end() && persistedMode->is_number_integer()) {
+        auto const value = persistedMode->get<int>();
+        // A corrupt or future value must not arm an unknown route.
+        if (place::isValidPlacementMode(value)) parsed.placementMode = value;
+    }
+    parsed.projectionOffsetWheelEnabled = json.value(
+        "altWheelOffsetEnabled", parsed.projectionOffsetWheelEnabled);
+    if (auto const offsetModifiers = json.find("projectionOffsetModifiers");
+        offsetModifiers != json.end() && offsetModifiers->is_number_integer()) {
+        auto const value = offsetModifiers->get<int>();
+        // Alt (2) is mandatory: Ctrl-only/Shift-only would claim the wheel
+        // during sprint/sneak. Anything else keeps the previous/default Alt.
+        if (value >= 1 && value <= 7 && (value & 2) != 0) {
+            parsed.projectionOffsetModifiers = value;
+        }
+    }
     for (std::size_t index=0;index<input::kDirectMenuHotkeyCount;++index) {
         parsed.directMenuHotkeys[index]=json.value(input::kDirectMenuSettingKeys[index],0);
         parsed.directMenuHotkeyModifiers[index]=json.value(input::kDirectMenuModifierKeys[index],0);
@@ -315,7 +358,7 @@ void saveSettingsFile(std::filesystem::path const& path, Settings const& setting
     if (error) throw std::runtime_error(error.message());
 
     nlohmann::ordered_json json{
-        {"version", 13},
+        {"version", 14},
         {"lastStructurePath", settings.lastStructurePath},
         {"language", settings.language},
         {"uiScale", settings.uiScale},
@@ -364,7 +407,16 @@ void saveSettingsFile(std::filesystem::path const& path, Settings const& setting
         {"closeProjectionHotkeyModifiers", settings.closeProjectionHotkeyModifiers},
         {"toggleManualHotkey", settings.toggleManualHotkey},
         {"toggleManualHotkeyModifiers", settings.toggleManualHotkeyModifiers},
-        {"altWheelOffsetEnabled", settings.altWheelOffsetEnabled},
+        {"toggleEasyPlaceHotkey", settings.toggleEasyPlaceHotkey},
+        {"toggleEasyPlaceHotkeyModifiers", settings.toggleEasyPlaceHotkeyModifiers},
+        {"toggleRangePlaceHotkey", settings.toggleRangePlaceHotkey},
+        {"toggleRangePlaceHotkeyModifiers", settings.toggleRangePlaceHotkeyModifiers},
+        {"toggleEasyPlaceMultiHotkey", settings.toggleEasyPlaceMultiHotkey},
+        {"toggleEasyPlaceMultiHotkeyModifiers", settings.toggleEasyPlaceMultiHotkeyModifiers},
+        {"placementMode", place::isValidPlacementMode(settings.placementMode)
+            ? settings.placementMode : 0},
+        {"altWheelOffsetEnabled", settings.projectionOffsetWheelEnabled},
+        {"projectionOffsetModifiers", normalizeProjectionOffsetModifiers(settings.projectionOffsetModifiers)},
         {"moveLeftHotkey", settings.moveHotkeys[0]},
         {"moveRightHotkey", settings.moveHotkeys[1]},
         {"moveForwardHotkey", settings.moveHotkeys[2]},

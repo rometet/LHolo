@@ -55,9 +55,8 @@ inline void runLatencyChecks(Player& player) {
     check(projection::rangeQueries==1 && sent.size()==1 && sent[0].pos.x==1,
         "R15 failed focused plan still falls back to range candidates");
 
-    // R16: repeatedly failing an expensive oriented ghost should not force
-    // the native predictor/rotation matrix to run every game tick. New aimed
-    // cells remain immediately eligible even during the 100ms failed cache.
+    // Repeatedly failing orientation is retried on each eligible game tick;
+    // a newly aimed legal cell remains immediately eligible too.
     reset(player);state.setEnabled(true);
     player.selected=0;
     player.inventory.items[0]={2,0,64};
@@ -67,13 +66,13 @@ inline void runLatencyChecks(Player& player) {
     check(planned==1 && sent.empty(),
         "R16 first impossible aimed orientation is inspected");
     fixtureTime=1050;tickEasyPlaceImpl(player);
-    check(planned==1 && sent.empty(),
-        "R16 unchanged impossible orientation skips heavy repeated prediction");
+    check(planned==2 && sent.empty(),
+        "unchanged impossible orientation retries without negative-cache delay");
     aimed=ProjectionTarget{{1,0,0},{1,0,0},1,&piston,{1.5f,.25f,.5f}};
     planOutcomes[1]=true;
     tickEasyPlaceImpl(player);
-    check(planned==2 && sent.size()==1 && sent.back().pos.x==1,
-        "R16 changed aimed ghost bypasses previous failed-plan cache");
+    check(planned==3 && sent.size()==1 && sent.back().pos.x==1,
+        "changed aimed ghost remains eligible on its first legal tick");
     reset(player);state.setEnabled(true);
     player.selected=0;player.inventory.items[0]={2,0,64};
     aimed=ProjectionTarget{{0,0,0},{0,0,0},1,&piston,{.5f,.25f,.5f}};
@@ -81,7 +80,7 @@ inline void runLatencyChecks(Player& player) {
     tickEasyPlaceImpl(player);
     fixtureTime=1100;tickEasyPlaceImpl(player);
     check(planned==2,
-        "R16 retry becomes eligible again after bounded 100ms");
+        "failed orientation remains eligible at 100ms without a cache gate");
 
     // R17: connectivity flags on iron bars/panes/fences are environment-owned
     // and can differ between an initial native prediction and the structure.
@@ -197,9 +196,8 @@ inline void runLatencyChecks(Player& player) {
     check(!state.recentPlacementActive(packBlockPos({0,0,0}),fixtureTime),
         "R14 queued use is not falsely acknowledged or cell-locked");
 
-    // Manual mode responds on press, then repeats at the 50ms tick floor
-    // after a short 100ms initial typematic delay. The existing same-cell
-    // 500ms server-ack backoff remains in force.
+    // Manual mode responds on press and on each eligible held tick for
+    // distinct cells. The existing same-cell 500ms lock remains in force.
     reset(player);state.setManualMode(true);
     player.selected=4;
     player.inventory.items[4]={1,0,64};
@@ -212,35 +210,42 @@ inline void runLatencyChecks(Player& player) {
         "R14 manual first placement still has no artificial delay");
     aimed=ProjectionTarget{{1,0,0},{1,0,0},1,&stone,{1.5f,.25f,.5f}};
     planOutcomes[1]=true;
-    fixtureTime=1099;tickEasyPlaceImpl(player);
-    check(sent.size()==1,
-        "R14 manual initial repeat does not violate 100ms safety gap");
-    fixtureTime=1100;tickEasyPlaceImpl(player);
-    check(sent.size()==2&&sent.back().time==1100,
-        "R14 first manual held repeat occurs at 100ms");
+    fixtureGameTick=21;
+    fixtureTime=1001;tickEasyPlaceImpl(player);
+    check(sent.size()==2 && sent.back().time==1001 && sent.back().pos.x==1,
+        "Manual held placement on another cell needs no typematic delay");
     aimed=ProjectionTarget{{2,0,0},{2,0,0},1,&stone,{2.5f,.25f,.5f}};
     planOutcomes[2]=true;
-    fixtureTime=1149;tickEasyPlaceImpl(player);
+    fixtureTime=1002;tickEasyPlaceImpl(player);
     check(sent.size()==2,
-        "R14 manual repeats cannot send before 50ms interval");
-    fixtureTime=1150;tickEasyPlaceImpl(player);
-    check(sent.size()==3&&sent.back().time==1150,
-        "R14 subsequent manual repeat occurs at 50ms");
+        "Manual held placement still obeys one action per game tick");
+    fixtureGameTick=22;tickEasyPlaceImpl(player);
+    check(sent.size()==3 && sent.back().time==1002 && sent.back().pos.x==2,
+        "Manual held placement proceeds on the next game tick without a time floor");
+    fixtureGameTick=23;
+    aimed=ProjectionTarget{{0,0,0},{0,0,0},1,&stone,{.5f,.25f,.5f}};
+    fixtureTime=1499;tickEasyPlaceImpl(player);
+    check(sent.size()==3, "Manual same-cell 500ms lock survives zero-wait hold");
+    fixtureTime=1500;tickEasyPlaceImpl(player);
+    check(sent.size()==4 && sent.back().pos.x==0,
+        "Manual same-cell lock releases at 500ms");
 
-    // Negative prediction cache must not defer a newly reachable ordinary
-    // block for a quarter-second. It still bounds CPU retry work.
+    // Range prediction retries without negative-cache pacing; failed
+    // predictions still never dispatch an invalid placement.
     reset(player);state.setRangeEnabled(true);
     player.inventory.items[0]={1,0,64};
     projection::candidates={{0,0,0,&stone}};
     planOutcomes[0]=false;
     tickRangePlaceImpl(player,makePlacementContext({}, {}, 4));
-    check(planned==1&&sent.empty(),"R14 first failed prediction cached");
-    fixtureTime=1149;
+    check(planned==1&&sent.empty(),"first failed prediction sends nothing");
+    fixtureTime=1001;
     tickRangePlaceImpl(player,makePlacementContext({}, {}, 4));
-    check(planned==1,"R14 retry cache suppresses attempts before 150ms");
-    fixtureTime=1150;
+    check(planned==2&&sent.empty(),"failed prediction retries without a 150ms cache");
+    planOutcomes[0]=true;
+    fixtureTime=1002;
     tickRangePlaceImpl(player,makePlacementContext({}, {}, 4));
-    check(planned==2,"R14 refreshed prediction permitted at 150ms");
+    check(planned==3&&sent.size()==1&&sent.back().time==1002,
+        "newly valid prediction dispatches immediately without cache TTL");
 
     // Glazed terracotta (unlike plain terracotta) has four player-controlled
     // Bedrock facing_direction values. Fence gates are similarly directional;
@@ -311,8 +316,45 @@ inline void runLatencyChecks(Player& player) {
     check(!state.pendingInventorySwap().has_value() && state.nextSwapAt()==0,
         "world reset invalidates inventory swap receipts");
 
+    // A completed exchange must release its 200 ms retry floor immediately,
+    // even when neither old after-image can corroborate it any more. Here the
+    // placed one-item stack is consumed and the (formerly empty) source slot is
+    // still empty, so the old lazy reconciliation waited out the stale floor
+    // before starting the next material.
+    reset(player);state.setEnabled(true);player.selected=0;
+    Block dirt;dirt.name="minecraft:dirt";dirt.material=2;dirt.mNetworkId=22;
+    player.inventory.items[12]={1,0,1};   // one stone in the backpack
+    player.inventory.items[13]={2,0,64};  // dirt for the next material
+    aimed=ProjectionTarget{{0,0,0},{0,0,0},1,&stone,{.5f,.25f,.5f}};
+    planOutcomes[0]=true;
+    tickEasyPlaceImpl(player);
+    check(swapSent.size()==1&&sent.empty(),
+        "completed-exchange scenario starts one backpack swap");
+    if (swapSent.size()==1) {
+        for (auto const& action : swapSent.back().actions)
+            player.inventory.items.at(action.slot)=action.after;
+        fixtureTime+=50; // after-image tick
+        tickEasyPlaceImpl(player);
+        check(sent.size()==1,
+            "completed exchange places on its after-image tick");
+        check(!state.pendingInventorySwap().has_value(),
+            "completed exchange receipt is settled before the next material");
+        // The server consumed the single placed item; the source slot is also
+        // empty because the evicted stack was empty.
+        player.inventory.items[0]={};
+        int const nextCell=30;
+        aimed=ProjectionTarget{{nextCell,0,0},{nextCell,0,0},1,&dirt,
+            {static_cast<float>(nextCell)+0.5f,.25f,.5f}};
+        planOutcomes[nextCell]=true;
+        fixtureTime+=50; // 100 ms after the exchange began, inside the old floor
+        tickEasyPlaceImpl(player);
+        check(swapSent.size()==2&&swapSent.back().time==fixtureTime,
+            "next material swaps immediately after a completed exchange");
+    }
+    reset(player);
+
     std::printf("EASYPLACE_R14_LATENCY_CHECKS checks=%d newFailures=%d "
-                "manualDelay=100ms manualRepeat=50ms failedRetry=150ms "
+                "manualDelay=0ms manualRepeat=game_tick failedRetry=0ms "
                 "heldSelectedFirst=1 aimedRangePriority=1 queuedDoesNotConsumeAck=1 "
                 "native_server=NOT_RUN\n",
         checks-before,failures);

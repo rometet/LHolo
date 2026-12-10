@@ -10,5 +10,9 @@ namespace lholo::projection::detail {
 
 bool installProjectionGameHooks();
 bool uninstallProjectionGameHooks();
+// True while the BlockSource read hooks that expose the projection's virtual
+// blocks are installed. Native pick block only substitutes ghost blocks through
+// these hooks, so the creative pick action must not run without them.
+bool projectionBlockQueryHookActive();
 
 } // namespace lholo::projection::detail

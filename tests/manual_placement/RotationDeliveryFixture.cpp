@@ -181,11 +181,16 @@ int main(){
     }
     reset();queue();PlayerAuthInputPacket busy;busy.mInputData.get().insert(PlayerAuthInputPacketPayload::InputData::PerformItemInteraction);hook.run(busy);check(!forwarded.back().attached,"native interaction flags are not overwritten");
     clockMs=1050;PlayerAuthInputPacket fresh;hook.run(fresh);check(forwarded.back().attached,"busy packet defers to next fresh native input");
-    reset();queue();state.setNextPlaceAt(1040);PlayerAuthInputPacket interval;hook.run(interval);check(!forwarded.back().attached,"legacy and rotation paths share global minimum send interval");
-    clockMs=1040;hook.run(interval);check(forwarded.back().attached,"rotation delivery resumes at global interval boundary");
+    reset();queue();PlayerAuthInputPacket interval;hook.run(interval);
+    check(forwarded.size()==1&&forwarded.back().attached,
+        "queued rotation attaches on first eligible native input without a send floor");
+    hook.run(interval);check(forwarded.size()==2&&!forwarded.back().attached,
+        "rotation request does not replay on another native input");
     reset();queue();state.suppressAutoPlacement(0,2000);hook.run(interval);check(!forwarded.back().attached,"queued automatic placement respects new break suppression");
     reset();state.setManualMode(true);check(state.beginManualPress(1000,state.manualInputEpoch()),"deferred Manual tap admitted");state.releaseManualPress();queue();state.setManualPlaceRequested(false);hook.run(interval);check(!forwarded.back().attached,"legacy fulfillment prevents deferred released tap from placing twice");
-    reset();state.setManualMode(true);check(state.beginManualPress(1000,state.manualInputEpoch()),"deferred Manual hold admitted");queue();state.setManualPlaceRequested(false);state.setLastManualPlaceAt(1000);clockMs=1040;hook.run(interval);check(!forwarded.back().attached,"deferred held use respects initial and repeat intervals after legacy placement");
+    reset();state.setManualMode(true);check(state.beginManualPress(1000,state.manualInputEpoch()),"deferred Manual hold admitted");queue();state.setManualPlaceRequested(false);state.setLastManualPlaceAt(1000);clockMs=1040;hook.run(interval);
+    check(forwarded.back().attached,
+        "held Manual use on a distinct cell has no artificial repeat interval");
     reset();state.setManualMode(true);check(state.beginManualPress(1000,state.manualInputEpoch()),"exempt-item change case admitted");queue();state.setManualPlacementAllowedItems({"minecraft:oak_trapdoor"});hook.run(interval);check(!forwarded.back().attached,"new Manual exempt item preserves vanilla ownership");
     reset();queue();PlayerAuthInputPacket stack;stack.mItemStackRequest=std::make_unique<int>(12);hook.run(stack);check(stack.mItemStackRequest.get()&&*stack.mItemStackRequest.get()==12&&!forwarded.back().attached,"native stack request preserved");
     reset();queue();PlayerAuthInputPacket stackFlag;stackFlag.mInputData.get().insert(PlayerAuthInputPacketPayload::InputData::PerformItemStackRequest);hook.run(stackFlag);check(!forwarded.back().attached,"native stack request flag alone retains native ownership");

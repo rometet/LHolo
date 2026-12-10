@@ -1,5 +1,7 @@
 # LHolo | English Guide
 
+> **26.60 development candidate (2026-12-10).** The source on this branch is an unreleased Windows x64 client candidate for Minecraft 1.26.60.05, using LeviLamina 26.60.8. See [candidate changes](../RELEASE_CANDIDATE.md). Historical release instructions below refer to previously published packages, not a new download.
+
 [日本語 / Project Home](../README.md) · [简体中文](README_ZH_CN.md) · [Releases](https://github.com/rometet/LHolo/releases)
 
 **LHolo** is a client-side schematic projection and building-assistance mod for Minecraft Bedrock Edition on Windows, built on [LeviLamina Client](https://github.com/LiteLDev/LeviLamina). It supports Bedrock `.mcstructure` and Java Litematica `.litematic` files.
@@ -40,7 +42,7 @@
 | Move horizontally | `Ctrl + Arrow keys` |
 | Move up/down | `Shift + ↑ / ↓` |
 | Change visible layer | `Alt + ↑ / ↓` |
-| Move along view direction | `Alt + Mouse wheel` |
+| Move along view direction | `Alt + Mouse wheel` (modifier is rebindable, Alt by default) |
 
 Shortcuts can be changed in the menu. Existing saved settings take precedence over these defaults. The fork defaults to Japanese and has a centered menu; other interface languages are available.
 

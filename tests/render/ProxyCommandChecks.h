@@ -2,6 +2,8 @@
 // SDK/material/GPU ownership doubles and do not establish native appearance.
 #include "projection/core/ProjectionMissingLayers.h"
 #include <map>
+#include <optional>
+#include "projection/core/LiquidProxyRules.h"
 #include <memory>
 #include <span>
 #include <string>
@@ -40,7 +42,7 @@ struct BlockGraphics {
 };
 struct Block {
     std::string name;
-    struct Type { struct { bool mSuperHot{}; } mMaterial; bool mIsOpaqueFullBlock{}; } type;
+    struct Type { struct Material { bool mSuperHot{}; Material const& get() const { return *this; } } mMaterial; bool mIsOpaqueFullBlock{}; } type;
     CommandValue<CompoundTag> mSerializationId;
     BlockGraphics graphics;
     bool air{};
@@ -88,6 +90,14 @@ struct ProjectionSectionBuildSettings {
     int mirrorMode{},rotationTurns{},offsetX{},offsetY{},offsetZ{},mirror{},rotation{};
     float structureOpacity{1.F}; bool identityTransform{true};
 };
+struct WorldLookup {
+    std::shared_ptr<std::map<std::tuple<int,int,int>,std::size_t>> entries;
+    std::optional<std::size_t> indexAt(std::tuple<int,int,int> pos) const {
+        auto it=entries->find(pos);
+        if (it==entries->end()) return std::nullopt;
+        return it->second;
+    }
+};
 struct ProjectionState {
     std::shared_ptr<lholo::structure::LoadedStructure> structure;
     BlockPos anchor;
@@ -95,24 +105,25 @@ struct ProjectionState {
     std::vector<CorrectionState> corrections;
     std::vector<std::uint8_t> missingLayers;
     std::shared_ptr<std::map<std::tuple<int,int,int>,std::size_t>> expectedWorldBlockIndices;
+    std::shared_ptr<WorldLookup> worldLookup;
     std::vector<std::size_t> liquidProxySectionCellCounts;
     std::vector<std::unique_ptr<mce::Mesh>> liquidProxySectionMeshes;
     struct { std::size_t liquidProxyFallbackCells{}; } nativeLiquidTelemetry;
     CorrectionState buildCorrectionState(std::size_t i) const { return corrections.at(i); }
+    CorrectionState renderCorrectionState(std::size_t i) const { return corrections.at(i); }
     bool buildLiquidShouldRender(std::size_t i) const { return lholo::projection::detail::projectionLiquidShouldRender(corrections.at(i), i < missingLayers.size() ? missingLayers[i] : lholo::projection::detail::MissingLayerBoth); }
 };
 inline Block const* transformExpectedBlock(Block const* b,LegacyStructureSettings const&,bool) { return b; }
 inline BlockPos transformStructurePosition(lholo::structure::LoadedStructure::RenderBlock const& b,
     lholo::structure::LoadedStructure const&,int,int) { return {b.x,b.y,b.z}; }
-inline constexpr std::uint32_t LiquidWaterTintAbgrRgb=0x00e4763fU, LiquidLavaTintAbgrRgb=0x001080ffU;
 #include "ProxyColorEmitter.inc"
 namespace proxy_current {
 namespace structure=lholo::structure;
 #include "CurrentProxyBody.inc"
 }
-namespace proxy_opacity_stage {
+namespace proxy_baseline {
 namespace structure=lholo::structure;
-#include "OpacityStageProxyBody.inc"
+#include "BaselineProxyBody.inc"
 }
 inline ProjectionState proxyState(std::vector<lholo::structure::LoadedStructure::RenderBlock> blocks,
                                  std::vector<std::size_t> section) {
@@ -125,6 +136,7 @@ inline ProjectionState proxyState(std::vector<lholo::structure::LoadedStructure:
     for(std::size_t i=0;i<s.structure->renderBlocks.size();++i) {
         auto const& b=s.structure->renderBlocks[i];s.expectedWorldBlockIndices->emplace(std::tuple{b.x,b.y,b.z},i);
     }
+    s.worldLookup=std::make_shared<WorldLookup>(WorldLookup{s.expectedWorldBlockIndices});
     s.liquidProxySectionCellCounts.resize(1);s.liquidProxySectionMeshes.resize(1);return s;
 }
 inline void proxyCommandChecks() {
@@ -133,19 +145,26 @@ inline void proxyCommandChecks() {
         auto a=proxyState({{15,0,0,nullptr,liquid}},{0});
         auto b=proxyState({{15,0,0,nullptr,liquid}},{0});
         Tessellator ta,tb;ProjectionSectionBuildSettings settings;settings.structureOpacity=opacity;
-        proxy_opacity_stage::buildLiquidProxySectionMesh(a,ta,0,Tessellator::UploadMode::Never,settings,{});
+        proxy_baseline::buildLiquidProxySectionMesh(a,ta,0,Tessellator::UploadMode::Never,settings,{});
         proxy_current::buildLiquidProxySectionMesh(b,tb,0,Tessellator::UploadMode::Never,settings,{});
         CHECK(a.liquidProxySectionMeshes[0]->vertices.size()==24 && b.liquidProxySectionMeshes[0]->vertices.size()==24);
         for(std::size_t i=0;i<24;++i) {
             auto const& av=a.liquidProxySectionMeshes[0]->vertices[i];auto const& bv=b.liquidProxySectionMeshes[0]->vertices[i];
             CHECK(av.position==bv.position && av.uv==bv.uv);
-            CHECK((av.color & 0xff000000U)==(bv.color & 0xff000000U));
-            if(i>=4 && i<8) CHECK(av.color==bv.color); // accepted top tint
+            CHECK((av.color >> 24U)==static_cast<unsigned>(std::lround(std::clamp(opacity,.05F,1.F)*255.F)));
+            CHECK((bv.color >> 24U)==static_cast<unsigned>(std::lround(opacity*(liquid==&lava?176.F:160.F))));
+            if(i>=4 && i<8) CHECK((av.color&0xffffffU)==(bv.color&0xffffffU)); // accepted top RGB
         }
         auto const& v=b.liquidProxySectionMeshes[0]->vertices;
         CHECK(v[0].color==liquidProxyFaceColor(v[4].color,LiquidProxyFace::Bottom));
         CHECK(v[8].color==liquidProxyFaceColor(v[4].color,LiquidProxyFace::NorthSouth));
         CHECK(v[16].color==liquidProxyFaceColor(v[4].color,LiquidProxyFace::EastWest));
+        for (std::size_t i=0;i<v.size();++i) {
+            auto const factor=i<4?.60F:i<8?1.F:i<16?.85F:.75F;
+            for(unsigned shift : {0U,8U,16U}) {
+                CHECK(((v[i].color>>shift)&255U)==static_cast<unsigned>(std::lround(static_cast<float>((v[4].color>>shift)&255U)*factor)));
+            }
+        }
     }
     // Baseline treated every non-air body as full/opaque. Reproduce the
     // missing bottom over partial/transparent bodies, retaining real occluders.
@@ -154,10 +173,19 @@ inline void proxyCommandChecks() {
         auto a=proxyState({{0,0,0,nullptr,&water},{0,-1,0,&below,nullptr}},{0});
         auto b=proxyState({{0,0,0,nullptr,&water},{0,-1,0,&below,nullptr}},{0});
         Tessellator ta,tb;ProjectionSectionBuildSettings settings;
-        proxy_opacity_stage::buildLiquidProxySectionMesh(a,ta,0,Tessellator::UploadMode::Never,settings,{});
+        proxy_baseline::buildLiquidProxySectionMesh(a,ta,0,Tessellator::UploadMode::Never,settings,{});
         proxy_current::buildLiquidProxySectionMesh(b,tb,0,Tessellator::UploadMode::Never,settings,{});
         CHECK(a.liquidProxySectionMeshes[0]->vertices.size()==20);
         CHECK(b.liquidProxySectionMeshes[0]->vertices.size()==(opaque?20U:24U));
+    }
+    // Opaque expectation alone must not hide a face when that model is not projected.
+    for(auto correction:{CorrectionState::Correct,CorrectionState::WrongType,CorrectionState::WrongState,CorrectionState::Unknown}) {
+        Block below{"fixture:opaque",0,true};
+        auto s=proxyState({{0,0,0,nullptr,&water},{0,-1,0,&below,nullptr}},{0});
+        s.corrections[1]=correction;
+        Tessellator t; ProjectionSectionBuildSettings settings;
+        proxy_current::buildLiquidProxySectionMesh(s,t,0,Tessellator::UploadMode::Never,settings,{});
+        CHECK(s.liquidProxySectionMeshes[0]->vertices.size()==(correction==CorrectionState::Unknown?20U:24U));
     }
     // Independent sections share the immutable world lookup at x=15/16.
     // Same-liquid boundaries are suppressed, hidden-layer lookup entries are

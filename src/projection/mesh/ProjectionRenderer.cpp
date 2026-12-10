@@ -1401,7 +1401,12 @@ void submitProjectionMeshPass(
                                   mce::MaterialPtr const& material, bool isBlend) {
         if (bucket == static_cast<std::size_t>(RenderBucket::Blend)
             && glassLiquidMergedReady(state,section)) return;
-        auto& mesh = *state.sections[section].meshes[bucket];
+        // Draw records are hints, never authority to dereference a mesh.
+        if (section >= state.sections.size()
+            || bucket >= static_cast<std::size_t>(RenderBucket::Count)) return;
+        auto const& resident = state.sections[section].meshes[bucket];
+        if (!resident || !resident->isValid()) return;
+        auto& mesh = *resident;
         mesh.renderMesh(
             renderContext.mScreenContext, material, *state.terrainTextureVariant,
             0, mesh.mVertexCount.get().value_or(0u),

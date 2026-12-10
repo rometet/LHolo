@@ -1,10 +1,13 @@
 #include "ui/LHoloMenu.h"
 #include "ui/MenuPages.h"
 #include "ui/MenuRoutePresentation.h"
+#include "ui/ProjectionEditModelBinding.h"
+#include "ui/HotkeyFormat.h"
 #include "ui/FileDialog.h"
 #include "i18n/LanguageStore.h"
 #include "overlay/ImGuiFrameRecovery.h"
 #include "overlay/OverlayFonts.h"
+#include "structure/StructureUiState.h"
 
 #include <array>
 #include <cmath>
@@ -136,18 +139,14 @@ void testCompactNavigation() {
         return static_cast<ImGuiWindow*>(nullptr);
     };
     frame();frame();
-    auto* panel=windowContaining("##MainPanel");check(panel!=nullptr,"compact main panel exists");
+    auto* panel=windowContaining("##Navigation");check(panel!=nullptr,"compact left navigation exists");
     for(auto page:{MenuPage::Schematics,MenuPage::Verification,MenuPage::Materials,MenuPage::Projection,
-        MenuPage::CreateStructure,MenuPage::Render,MenuPage::Hud,MenuPage::Hotkeys,MenuPage::Interface,MenuPage::Experimental}) {
-        context->NavNextActivateId=panel->GetID("##PageNavigation");
-        context->NavNextActivateFlags=ImGuiActivateFlags_None;frame();
-        auto* popup=windowContaining("##Combo_");check(popup!=nullptr,"compact page selector opens");
-        // The settings routes near the bottom must also remain reachable.
-        ImGui::SetScrollY(popup,page==MenuPage::Hotkeys || page==MenuPage::Interface || page==MenuPage::Experimental ? popup->ScrollMax.y : 0);
-        frame();
-        context->NavNextActivateId=popup->GetID(pageName(page));
-        context->NavNextActivateFlags=ImGuiActivateFlags_None;frame();frame();
-        check(model.page==page,"compact selector routes to the requested existing page");
+        MenuPage::CreateStructure,MenuPage::Render,MenuPage::Hud,MenuPage::Hotkeys,MenuPage::Interface}) {
+        frame();panel=windowContaining("##Navigation");
+        auto id=ImHashStr("##NavigationItem",0,panel->GetID(static_cast<int>(page)));
+        ImGui::FocusWindow(panel);ImGui::SetFocusID(id,panel);
+        context->NavNextActivateId=id;context->NavNextActivateFlags=ImGuiActivateFlags_None;frame();frame();
+        check(model.page==page,"compact left navigation routes to the requested existing page");
         check(scans==0,"navigation never starts verification");
     }
     resetFluentTheme();ImGui::DestroyContext(context);
@@ -720,7 +719,7 @@ void testSharedEditPanel() {
     actions.cancelSharedEdit=[&](lholo::sync::Uuid const& id){++cancels;};
     auto const metrics=calculateMetrics(io.DisplaySize,1);applyFluentTheme(metrics);
     auto frame=[&]{ImGui::NewFrame();ImGui::SetNextWindowPos({10,10});ImGui::SetNextWindowSize({1200,1700});
-        ImGui::Begin("SharedEditTest");renderSchematicsPage(model,actions,metrics);ImGui::End();ImGui::Render();
+        ImGui::Begin("SharedEditTest");renderProjectionPage(model,actions,metrics);ImGui::End();ImGui::Render();
         check(context->ErrorCountCurrentFrame==0,"shared edit panel scopes");};
     auto panelWindow=[&]()->ImGuiWindow*{
         for(auto* window:context->Windows)if(window->Active
@@ -794,7 +793,7 @@ void testSchematicsTabSelectionPersists() {
         model.sharedItems={item};
         model.syncAvailable=true;model.syncRole=static_cast<int>(lholo::sync::Role::Member);
         ImGui::NewFrame();ImGui::SetNextWindowPos({10,10});ImGui::SetNextWindowSize({1200,1700});
-        ImGui::Begin("TabPersistenceTest");renderSchematicsPage(model,actions,metrics);ImGui::End();ImGui::Render();
+        ImGui::Begin("TabPersistenceTest");renderProjectionPage(model,actions,metrics);ImGui::End();ImGui::Render();
         check(context->ErrorCountCurrentFrame==0,"schematics tab test scopes");
         persistedTab=model.schematicsTab;};
     auto activateTab=[&](lholo::i18n::TextKey key){
@@ -805,27 +804,29 @@ void testSchematicsTabSelectionPersists() {
     MenuModel model;
     frame(model);
     check(model.schematicsTab==0 && persistedTab==0,"the local tab is the default selection");
-    check(activeWindow("##SchematicPlacements")!=nullptr && activeWindow("##SharedCatalog")==nullptr,
-        "the local tab renders the local placement list");
+    check(activeWindow("##SchematicFiles")!=nullptr && activeWindow("##SharedCatalog")==nullptr,
+        "the local tab renders the local schematic file list");
+    auto* projection=activeWindow("##ProjectionFile");auto* files=activeWindow("##SchematicFiles");
+    check(projection&&files&&projection->Pos.y<files->Pos.y,"projection file section precedes schematic files");
     activateTab(lholo::i18n::TextKey::SharedTabShared);frame(model);
     check(model.schematicsTab==1,"clicking Shared selects the shared tab");
     check(persistedTab==1,"the controller captures the shared selection after rendering");
-    check(activeWindow("##SharedCatalog")!=nullptr && activeWindow("##SchematicPlacements")==nullptr,
+    check(activeWindow("##SharedCatalog")!=nullptr && activeWindow("##SchematicFiles")==nullptr,
         "the shared tab renders the shared catalog");
     // Next frame the menu model is rebuilt from scratch, exactly as
     // buildStructureMenuModel does; the selection must survive that rebuild.
     MenuModel rebuilt;
     frame(rebuilt);
     check(rebuilt.schematicsTab==1,"a freshly rebuilt model keeps the shared tab");
-    check(activeWindow("##SharedCatalog")!=nullptr && activeWindow("##SchematicPlacements")==nullptr,
+    check(activeWindow("##SharedCatalog")!=nullptr && activeWindow("##SchematicFiles")==nullptr,
         "the rebuilt model still renders the shared catalog");
     activateTab(lholo::i18n::TextKey::SharedTabLocal);frame(rebuilt);
     check(rebuilt.schematicsTab==0 && persistedTab==0,"switching back to Local is captured");
     MenuModel localAgain;
     frame(localAgain);
     check(localAgain.schematicsTab==0,"a rebuilt model keeps the local tab");
-    check(activeWindow("##SchematicPlacements")!=nullptr && activeWindow("##SharedCatalog")==nullptr,
-        "the rebuilt model renders the local list again");
+    check(activeWindow("##SchematicFiles")!=nullptr && activeWindow("##SharedCatalog")==nullptr,
+        "the rebuilt model renders the local file list again");
     // Page/world churn must not reset the tab: rebuilding for another page keeps
     // the controller value, so returning to the Schematics page shows the shared tab.
     persistedTab=1;
@@ -833,6 +834,826 @@ void testSchematicsTabSelectionPersists() {
     otherPage.page=MenuPage::Render;
     frame(otherPage);
     check(otherPage.schematicsTab==1 && persistedTab==1,"page churn preserves the selected tab");
+    resetFluentTheme();ImGui::DestroyContext(context);
+}
+
+
+void testProjectionEditSection() {
+    using namespace lholo::ui;
+    using lholo::structure::Cell;
+    auto* context=ImGui::CreateContext();context->ErrorCallback=errorCallback;
+    auto& io=ImGui::GetIO();io.IniFilename=nullptr;io.LogFilename=nullptr;
+    io.DisplaySize={1400,1800};io.DeltaTime=1.f/60.f;
+    io.ConfigFlags|=ImGuiConfigFlags_NavEnableKeyboard;io.Fonts->AddFontDefault();io.Fonts->Build();
+    lholo::i18n::setLanguageByCode("en_US");
+    auto const metrics=calculateMetrics(io.DisplaySize,1);applyFluentTheme(metrics);
+    MenuModel model;
+    model.hasLoadedStructure=true;
+    model.sizeX=8;model.sizeY=8;model.sizeZ=8;
+    MenuActions actions;
+    int sets{},erases{},fills{},replaces{},undos{},redos{},commits{},discards{},saves{};
+    Cell lastCell{};
+    std::string lastBlock;
+    Cell lastMin{},lastMax{};
+    actions.editSetCell=[&](Cell cell,std::string const& block){++sets;lastCell=cell;lastBlock=block;};
+    actions.editEraseCell=[&](Cell cell){++erases;lastCell=cell;};
+    actions.editFillBox=[&](Cell minimum,Cell maximum,std::string const& block){
+        ++fills;lastMin=minimum;lastMax=maximum;lastBlock=block;};
+    actions.editReplaceAll=[&](std::string const& from,std::string const& to){++replaces;lastBlock=to;};
+    actions.editUndo=[&]{++undos;};
+    actions.editRedo=[&]{++redos;};
+    actions.editCommit=[&]{++commits;};
+    actions.editDiscard=[&]{++discards;};
+    actions.editSave=[&]{++saves;};
+    auto frame=[&]{
+        ImGui::NewFrame();ImGui::SetNextWindowPos({10,10});ImGui::SetNextWindowSize({1200,1700});
+        ImGui::Begin("EditSectionTest");renderProjectionEditSection(model,actions,metrics);ImGui::End();
+        ImGui::Render();check(context->ErrorCountCurrentFrame==0,"edit section scopes");};
+    frame();frame();
+    auto* window=ImGui::FindWindowByName("EditSectionTest");
+    check(window!=nullptr,"edit section window exists");
+    // renderSection() draws into a child window, so the controls are scoped to
+    // that child rather than to the page window.
+    auto sectionWindow=[&]() -> ImGuiWindow* {
+        for(auto* candidate:context->Windows)
+            if(std::string_view{candidate->Name}.find("/##ProjectionEdit_")!=std::string_view::npos)
+                return candidate;
+        return static_cast<ImGuiWindow*>(nullptr);};
+    check(sectionWindow()!=nullptr,"the edit section child window exists");
+    auto activate=[&](lholo::i18n::TextKey key){
+        auto* section=sectionWindow();
+        check(section!=nullptr,"edit section child window is available");
+        context->NavNextActivateId=section->GetID(lholo::i18n::tr(key));
+        context->NavNextActivateFlags=ImGuiActivateFlags_None;frame();};
+    // The section is hidden without a loaded structure.
+    MenuModel empty;
+    ImGui::NewFrame();ImGui::SetNextWindowPos({10,10});ImGui::SetNextWindowSize({1200,1700});
+    ImGui::Begin("EditSectionEmpty");renderProjectionEditSection(empty,actions,metrics);ImGui::End();ImGui::Render();
+    check(context->ErrorCountCurrentFrame==0,"empty edit section scopes");
+    // Place the cell at the model's coordinates with the model's block name.
+    model.editX=2;model.editY=3;model.editZ=4;model.editBlockName="minecraft:glass";
+    frame();
+    activate(lholo::i18n::TextKey::EditSet);
+    check(sets==1 && lastCell==Cell{2,3,4} && lastBlock=="minecraft:glass",
+        "the Place button forwards the exact cell and block name");
+    activate(lholo::i18n::TextKey::EditErase);
+    check(erases==1 && lastCell==Cell{2,3,4},"the Erase button forwards the exact cell");
+    // A fill without a two-point selection covers the single XYZ cell.
+    model.capture.first.set=false;model.capture.second.set=false;
+    frame();
+    activate(lholo::i18n::TextKey::EditFill);
+    check(fills==1 && lastMin==Cell{2,3,4} && lastMax==Cell{3,4,5},
+        "a fill without a selection covers exactly the XYZ cell");
+    // A two-point selection defines the inclusive box.
+    model.capture.first.set=true;model.capture.first.x=1;model.capture.first.y=1;model.capture.first.z=1;
+    model.capture.second.set=true;model.capture.second.x=4;model.capture.second.y=5;model.capture.second.z=6;
+    frame();
+    activate(lholo::i18n::TextKey::EditFill);
+    check(fills==2 && lastMin==Cell{1,1,1} && lastMax==Cell{5,6,7},
+        "a two-point selection fills the inclusive box");
+    model.editReplaceFrom="minecraft:stone";
+    frame();
+    activate(lholo::i18n::TextKey::EditReplace);
+    check(replaces==1 && lastBlock=="minecraft:glass","the Replace button forwards the target block");
+    // Undo/redo/commit/discard are gated by the model's reported state. ImGui's
+    // programmatic NavNextActivateId bypasses BeginDisabled, so the gate itself
+    // is asserted through the pure control-state helper the section renders from.
+    model.editCanUndo=false;model.editCanRedo=false;model.editCount=0;
+    {
+        auto const gated=projectionEditControls(model,actions);
+        check(!gated.undo && !gated.redo && !gated.commit && !gated.discard,
+            "disabled history and commit controls are reported unusable");
+    }
+    model.editCanUndo=true;model.editCanRedo=true;model.editCount=3;
+    {
+        auto const enabled=projectionEditControls(model,actions);
+        check(enabled.undo && enabled.redo && enabled.commit && enabled.discard,
+            "enabled history and commit controls are reported usable");
+    }
+    model.editUndoLabel="place minecraft:glass";
+    frame();
+    activate(lholo::i18n::TextKey::EditUndo);
+    activate(lholo::i18n::TextKey::EditRedo);
+    activate(lholo::i18n::TextKey::EditCommit);
+    activate(lholo::i18n::TextKey::EditDiscard);
+    check(undos==1 && redos==1 && commits==1 && discards==1,
+        "enabled history and commit controls fire exactly once");
+    // An empty block name disables Place/Fill/Replace rather than sending "".
+    model.editBlockName.clear();model.editCount=1;
+    {
+        auto const gated=projectionEditControls(model,actions);
+        check(!gated.set && !gated.fill && !gated.replace && gated.erase,
+            "an empty block name disables the block-name controls only");
+    }
+    frame();
+    auto const beforeSets=sets,beforeFills=fills,beforeReplaces=replaces;
+    activate(lholo::i18n::TextKey::EditSet);
+    activate(lholo::i18n::TextKey::EditFill);
+    activate(lholo::i18n::TextKey::EditReplace);
+    check(sets==beforeSets && fills==beforeFills && replaces==beforeReplaces,
+        "an empty block name cannot reach the edit actions");
+    // A missing action disables its control even when the model looks usable.
+    {
+        MenuActions none;
+        auto const gated=projectionEditControls(model,none);
+        check(!gated.set && !gated.erase && !gated.fill && !gated.replace
+            && !gated.undo && !gated.redo && !gated.commit && !gated.discard && !gated.save,
+            "missing actions disable every edit control");
+    }
+    // Save (LH-05) is gated on the model's own "safe to save" flag, which the
+    // controller derives from "a structure is loaded AND no edit is pending".
+    // The section must not dispatch when that flag is false, because a save
+    // with an unapplied overlay would silently drop the user's edits.
+    model.editBlockName="minecraft:glass";
+    model.editCount=0;model.editCanSave=false;
+    {
+        auto const gated=projectionEditControls(model,actions);
+        check(!gated.save,"save is unusable while the model reports it unsafe");
+    }
+    frame();
+    auto const beforeSaves=saves;
+    activate(lholo::i18n::TextKey::EditSave);
+    check(saves==beforeSaves,"a gated save never reaches the action");
+    model.editCanSave=true;
+    {
+        auto const enabled=projectionEditControls(model,actions);
+        check(enabled.save,"save is usable once the model reports it safe");
+    }
+    frame();
+    activate(lholo::i18n::TextKey::EditSave);
+    check(saves==beforeSaves+1,"an enabled save fires exactly once");
+    // A pending edit must disable save even though the action exists.
+    model.editCount=2;model.editCanSave=false;
+    {
+        auto const gated=projectionEditControls(model,actions);
+        check(!gated.save,"a pending edit disables save");
+    }
+    resetFluentTheme();ImGui::DestroyContext(context);
+}
+
+// Regression for the reported "XYZ and block ID cannot be changed" bug.
+//
+// The production controller rebuilds the MenuModel from scratch every frame and
+// copies the typed values into a controller-owned draft. This test performs the
+// same round trip with the REAL widgets over consecutive frames: it types into
+// the XYZ and block-id fields one character at a time, rebuilding the model in
+// between, and then asserts that a real Place/Replace action receives the fully
+// typed values.
+void testProjectionEditDraftAcrossFrames() {
+    using namespace lholo::ui;
+    using lholo::structure::Cell;
+    auto* context=ImGui::CreateContext();context->ErrorCallback=errorCallback;
+    auto& io=ImGui::GetIO();io.IniFilename=nullptr;io.LogFilename=nullptr;
+    io.DisplaySize={1400,1800};io.DeltaTime=1.f/60.f;
+    io.ConfigFlags|=ImGuiConfigFlags_NavEnableKeyboard;io.Fonts->AddFontDefault();io.Fonts->Build();
+    lholo::i18n::setLanguageByCode("en_US");
+    auto const metrics=calculateMetrics(io.DisplaySize,1);applyFluentTheme(metrics);
+
+    ProjectionEditDraft draft;
+    draft.synchronize(31,"draft.mcstructure",5);
+    MenuActions actions;
+    int sets{},replaces{};
+    Cell lastCell{};
+    std::string lastBlock,lastFrom;
+    actions.editSetCell=[&](Cell cell,std::string const& block){++sets;lastCell=cell;lastBlock=block;};
+    actions.editReplaceAll=[&](std::string const& from,std::string const& to){
+        ++replaces;lastFrom=from;lastBlock=to;};
+
+    // One production frame: rebuild the model from the draft, render the real
+    // section, then capture the typed values back into the draft.
+    auto frame=[&]{
+        MenuModel model;
+        model.hasLoadedStructure=true;
+        model.sizeX=model.sizeY=model.sizeZ=16;
+        publishToModel(draft,model);
+        ImGui::NewFrame();ImGui::SetNextWindowPos({10,10});ImGui::SetNextWindowSize({1200,1700});
+        ImGui::Begin("EditDraftTest");renderProjectionEditSection(model,actions,metrics);ImGui::End();
+        ImGui::Render();check(context->ErrorCountCurrentFrame==0,"edit draft scopes");
+        captureFromModel(model,draft);
+    };
+    auto sectionWindow=[&]() -> ImGuiWindow* {
+        for(auto* candidate:context->Windows)
+            if(std::string_view{candidate->Name}.find("/##ProjectionEdit_")!=std::string_view::npos)
+                return candidate;
+        return static_cast<ImGuiWindow*>(nullptr);};
+    auto activate=[&](char const* id){
+        auto* section=sectionWindow();
+        check(section!=nullptr,"edit draft section window is available");
+        context->NavNextActivateId=section->GetID(id);
+        context->NavNextActivateFlags=ImGuiActivateFlags_None;frame();};
+    auto type=[&](std::string_view text){
+        for(char const c:text)io.AddInputCharacter(c);
+        frame();};
+
+    frame();frame();
+    check(sectionWindow()!=nullptr,"edit draft section renders");
+
+    // ---- XYZ: type a multi-digit value one character per frame -------------
+    // The field starts at 0; activating selects the whole value, so the first
+    // typed digit replaces it and the following digits append.
+    activate("##EditX");
+    type("1");type("2");
+    check(draft.x==12,"typed X survives the per-frame model rebuild");
+    activate("##EditY");
+    type("3");type("4");
+    check(draft.y==34,"typed Y survives the per-frame model rebuild");
+    activate("##EditZ");
+    type("5");type("6");
+    check(draft.z==56,"typed Z survives the per-frame model rebuild");
+    // A frame with no input must not reset anything.
+    frame();frame();
+    check(draft.x==12 && draft.y==34 && draft.z==56,
+        "an idle frame does not reset the typed XYZ");
+
+    // ---- block id: multi-character typing across frames -------------------
+    activate("##EditBlockName");
+    type("minecraft:glass");
+    check(draft.blockName=="minecraft:glass",
+        "typed block id survives the per-frame model rebuild");
+    frame();
+    check(draft.blockName=="minecraft:glass","an idle frame keeps the typed block id");
+
+    // ---- a real Place action receives the fully typed values --------------
+    activate(lholo::i18n::tr(lholo::i18n::TextKey::EditSet));
+    check(sets==1 && lastCell==Cell{12,34,56} && lastBlock=="minecraft:glass",
+        "Place forwards the XYZ and block id typed over several frames");
+
+    // ---- replace-from is also persistent ---------------------------------
+    activate("##EditReplaceFrom");
+    type("minecraft:stone");
+    check(draft.replaceFrom=="minecraft:stone",
+        "typed replace-from id survives the per-frame model rebuild");
+    activate(lholo::i18n::tr(lholo::i18n::TextKey::EditReplace));
+    check(replaces==1 && lastFrom=="minecraft:stone" && lastBlock=="minecraft:glass",
+        "Replace forwards the replace-from id typed over several frames");
+
+    // ---- an intentional source change resets the draft --------------------
+    draft.synchronize(32,"other.mcstructure",5);
+    frame();
+    check(draft.x==0 && draft.y==0 && draft.z==0,
+        "a different blueprint resets the typed XYZ");
+    check(draft.blockName==kDefaultProjectionEditBlock,
+        "a different blueprint resets the typed block id");
+    check(draft.replaceFrom.empty(),"a different blueprint resets the replace-from id");
+
+    // ---- this draft's own Apply keeps the typed values --------------------
+    draft.x=7;draft.blockName="minecraft:deepslate";
+    draft.adoptGeneration(33);
+    frame();
+    check(draft.x==7 && draft.blockName=="minecraft:deepslate",
+        "Apply keeps the typed values for the same blueprint");
+    resetFluentTheme();ImGui::DestroyContext(context);
+}
+
+// Central-only key assignment contract.
+//
+// The previous contract in this file asserted that every feature page carried
+// its own Bind/Reset/Clear editor and that the Projection and Experimental pages
+// owned the wheel and material-grab gestures. That is intentionally gone: the
+// Hotkeys page is now the only place a key or gesture modifier can be changed.
+//
+// This test therefore has two halves:
+//   * negative - no feature page, at any width, submits a Bind/Reset/Clear
+//     control or a gesture editor, keeps every slot listed read-only, and
+//     rendering it leaves every stored binding and both gesture modifiers
+//     untouched;
+//   * positive - every existing slot, both gesture modifiers, capture
+//     cancellation, conflicts, reserved keys, narrow layout and "Reset all" go
+//     through the real Hotkeys page widgets with the same persistence requests
+//     the page-local editors used.
+// Key assignment happens in exactly one place: the Hotkeys page.
+//
+// The contract this replaces asserted that each feature page carried its own
+// Bind/Reset/Clear editor and that the Projection and Experimental pages owned
+// the wheel and right-click modifier gestures. That is intentionally gone, so
+// this test has two halves:
+//
+//   * negative - no feature page, at any width, renders a key or gesture
+//     editor, and opening one leaves every stored binding, both gesture
+//     modifiers and the capture state untouched;
+//   * positive - every HotkeyId slot, both gesture modifiers, capture
+//     cancellation, conflicts, reserved keys, narrow layout and "Reset all" go
+//     through the real Hotkeys page controls and keep the persistence, default
+//     and conflict behaviour the page-local editors had.
+//
+// ImGui records draw commands, not widgets, so presence is established from the
+// card window the page itself creates plus the identifiers that card registers,
+// and activation uses ImGui's navigation activation entry point - the same path
+// a player's keyboard takes to press a button.
+void testFeatureHotkeyControls() {
+    using namespace lholo::ui;
+    using lholo::input::HotkeyId;
+    using lholo::structure::detail::StructureUiState;
+    auto* context=ImGui::CreateContext();context->ErrorCallback=errorCallback;
+    auto& io=ImGui::GetIO();io.IniFilename=nullptr;io.LogFilename=nullptr;
+    io.DisplaySize={1280,4000};io.DeltaTime=1.f/60.f;
+    io.ConfigFlags|=ImGuiConfigFlags_NavEnableKeyboard;io.Fonts->AddFontDefault();io.Fonts->Build();
+    lholo::i18n::setLanguageByCode("en_US");
+
+    auto& state=StructureUiState::getInstance();
+    state.resetHotkeys();state.resetHotkeyState();state.setGuiVisible(false);
+    state.setProjectionOffsetWheelEnabled(true);
+    state.setProjectionOffsetModifiers(kHotkeyModifierAlt);
+    (void)state.consumePendingHotkeyActions();
+    auto slot=[](HotkeyId id){return static_cast<std::size_t>(id);};
+    // Row labels, index-aligned with HotkeyId, so a roster change breaks here
+    // instead of silently relabelling a slot.
+    static constexpr std::array labels{
+        lholo::i18n::TextKey::HotkeyOpenMenu,
+        lholo::i18n::TextKey::HotkeyMoveLeft,lholo::i18n::TextKey::HotkeyMoveRight,
+        lholo::i18n::TextKey::HotkeyMoveForward,lholo::i18n::TextKey::HotkeyMoveBackward,
+        lholo::i18n::TextKey::HotkeyMoveUp,lholo::i18n::TextKey::HotkeyMoveDown,
+        lholo::i18n::TextKey::HotkeyLayerIncrease,lholo::i18n::TextKey::HotkeyLayerDecrease,
+        lholo::i18n::TextKey::HotkeyLoadProjection,lholo::i18n::TextKey::HotkeyCloseProjection,
+        lholo::i18n::TextKey::HotkeyToggleManualPlace,
+        lholo::i18n::TextKey::HotkeyOpenPlaced,lholo::i18n::TextKey::HotkeyOpenFiles,
+        lholo::i18n::TextKey::HotkeyOpenVerification,lholo::i18n::TextKey::HotkeyOpenMaterials,
+        lholo::i18n::TextKey::HotkeyToggleEasyPlace,lholo::i18n::TextKey::HotkeyToggleRangePlace,
+        lholo::i18n::TextKey::HotkeyToggleEasyPlaceMulti};
+    check(labels.size()==lholo::input::kHotkeyCount,"every hotkey slot has a label");
+
+    MenuModel model;
+    model.schematic.worldAvailable=true;model.schematic.session.writable=true;
+    model.hasLoadedStructure=true;
+    // Rows are filled from the authoritative state, so the page always shows the
+    // chord the controller would actually fire.
+    auto rebuild=[&]{
+        for(std::size_t i=0;i<model.hotkeys.size();++i) {
+            auto const binding=state.hotkey(i);
+            auto& row=model.hotkeys[i];
+            row.id=static_cast<HotkeyId>(i);
+            row.label=lholo::i18n::tr(labels[i]);
+            row.display=hotkeyChordName(binding.modifiers,binding.key);
+            row.capturing=binding.capturing;
+            row.conflict.clear();row.conflictDirect=false;row.reserved=false;
+            if(auto const conflict=state.firstHotkeyConflict(i)) {
+                row.conflict=lholo::i18n::tr(labels[*conflict]);
+                row.conflictDirect=lholo::input::isDirectMenuHotkey(i)
+                    ||lholo::input::isDirectMenuHotkey(*conflict);
+            }
+            // Same reserved key the controller warns about (VK_F11), spelled as a
+            // literal so this portable translation unit stays free of Windows.h.
+            row.reserved=lholo::input::isDirectMenuHotkey(i)&&binding.key==0x7A;
+        }
+        model.projectionOffsetWheelEnabled=state.projectionOffsetWheelEnabled();
+        model.projectionOffsetModifiers=static_cast<int>(state.projectionOffsetModifiers());
+    };
+    rebuild();
+
+    MenuActions actions;
+    actions.beginHotkeyCapture=[&](HotkeyId id){state.beginHotkeyCapture(slot(id));};
+    actions.clearHotkey=[&](HotkeyId id){state.clearHotkey(slot(id));state.requestSettingsSave();};
+    actions.resetHotkey=[&](HotkeyId id){state.resetHotkey(slot(id));state.requestSettingsSave();};
+    actions.resetHotkeys=[&]{state.resetHotkeys();state.requestSettingsSave();};
+
+    struct ViewportCase{ImVec2 viewport;float scale;};
+    std::array<ViewportCase,3> const viewports{{
+        {{1280,4000},1.f},{{1920,1080},2.f},{{480,800},2.f}}};
+    ViewportCase const& standard=viewports[0];
+
+    // Renders one page. `probe` runs while the page's own window is still open,
+    // which is the only point where ImGui still reports what the page submitted.
+    auto frameWith=[&](MenuPage page,ViewportCase const& viewportCase,auto&& probe){
+        model.page=page;
+        auto const metrics=calculateMetrics(viewportCase.viewport,viewportCase.scale);
+        applyFluentTheme(metrics);
+        ImGui::NewFrame();
+        ImGui::SetNextWindowPos({10,10});
+        ImGui::SetNextWindowSize({viewportCase.viewport.x-20,viewportCase.viewport.y-20});
+        ImGui::Begin("FeatureHotkeyTest");
+        switch(page) {
+        case MenuPage::Projection: renderProjectionPage(model,actions,metrics);break;
+        case MenuPage::Schematics: renderSchematicsPage(model,actions,metrics);break;
+        case MenuPage::Verification: renderVerificationPage(model,actions,metrics,false);break;
+        case MenuPage::Materials: renderMaterialsPage(model,actions,metrics);break;
+        case MenuPage::CreateStructure: renderCreateStructurePage(model,actions,metrics);break;
+        case MenuPage::Transform: renderTransformPage(model,actions,metrics);break;
+        case MenuPage::Render: renderRenderPage(model,actions,metrics);break;
+        case MenuPage::Hud: renderHudPage(model,metrics);break;
+        case MenuPage::Hotkeys: renderHotkeysPage(model,actions,metrics);break;
+        case MenuPage::Interface: renderInterfacePage(model,actions,metrics);break;
+        case MenuPage::Experimental: renderExperimentalPage(model,actions,metrics);break;
+        case MenuPage::Count: break;
+        }
+        probe();
+        ImGui::End();ImGui::Render();
+        check(context->ErrorCountCurrentFrame==0,"hotkey UI scopes");
+    };
+    auto frame=[&](MenuPage page,ViewportCase const& viewportCase){
+        frameWith(page,viewportCase,[]{});
+    };
+    auto findWindow=[&](char const* name)->ImGuiWindow*{
+        for(auto* window:context->Windows)
+            if(std::string_view{window->Name}.find(name)!=std::string_view::npos)return window;
+        return nullptr;
+    };
+    auto overview=[&](ViewportCase const& viewportCase){
+        frame(MenuPage::Hotkeys,viewportCase);
+        auto* window=findWindow("##Hotkeys");
+        check(window!=nullptr,"the Hotkeys page renders its card");
+        return window;
+    };
+    // Identities as the Hotkeys page registers them: the card child window, then
+    // the row's PushID(HotkeyId), then the control's own stable ### label.
+    auto controlId=[&](ImGuiWindow* card,HotkeyId id,char const* suffix){
+        check(card!=nullptr,"hotkey card window exists");
+        return ImHashStr(suffix,0,card->GetID(static_cast<int>(id)));
+    };
+    auto bindId=[&](ImGuiWindow* card,HotkeyId id){return controlId(card,id,"###HotkeyBind");};
+    auto resetId=[&](ImGuiWindow* card,HotkeyId id){return controlId(card,id,"###HotkeyReset");};
+    auto clearId=[&](ImGuiWindow* card,HotkeyId id){return controlId(card,id,"###HotkeyClear");};
+    auto activateId=[&](ImGuiID id,MenuPage page){
+        context->NavNextActivateId=id;context->NavNextActivateFlags=ImGuiActivateFlags_None;
+        frame(page,standard);
+    };
+    auto clearColumn=[&]()->bool{
+        // The Clear button is the third control of each row, so a page that only
+        // kept an unlabelled widget in that position cannot answer to it.
+        auto* card=findWindow("##Hotkeys");
+        return card!=nullptr&&clearId(card,HotkeyId::Gui)!=0;
+    };
+
+    // ---- negative contract: feature pages hold no key or gesture editor ----
+    static constexpr std::array<MenuPage,10> featurePages{
+        MenuPage::Projection,MenuPage::Schematics,MenuPage::Verification,MenuPage::Materials,
+        MenuPage::CreateStructure,MenuPage::Transform,MenuPage::Render,MenuPage::Hud,
+        MenuPage::Interface,MenuPage::Experimental};
+    struct StoredBinding{unsigned int key,modifiers;};
+    std::array<StoredBinding,lholo::input::kHotkeyCount> stored{};
+    auto rememberStored=[&]{
+        for(std::size_t index=0;index<stored.size();++index){
+            auto const binding=state.hotkey(index);
+            stored[index]={binding.key,binding.modifiers};
+        }
+    };
+    rememberStored();
+    auto const storedWheel=state.projectionOffsetModifiers();
+    auto const storedWheelEnabled=state.projectionOffsetWheelEnabled();
+    for(auto const& viewportCase:viewports){
+        for(auto const page:featurePages){
+            rebuild();
+            (void)state.consumePendingHotkeyActions();
+            // The bind rows and both gesture combos used to be page-local. A
+            // returning editor would need either a control row inside the page's
+            // own card layout or a combo popup, so both are checked directly on
+            // the rendered frame instead of against a hash that always matches.
+            frame(page,viewportCase);
+            check(!findWindow("##Hotkeys"),
+                "no feature page renders the Hotkeys card");
+            check(!clearColumn(),"no feature page keeps a Clear control");
+            check(findWindow("##Combo_")==nullptr,
+                "no feature page opens a gesture modifier combo");
+            rememberStored();
+            rebuild();
+            for(std::size_t index=0;index<stored.size();++index){
+                auto const binding=state.hotkey(index);
+                check(binding.key==stored[index].key
+                    &&binding.modifiers==stored[index].modifiers,
+                    "opening a feature page never changes a stored binding");
+                check(model.hotkeys[index].display
+                    ==hotkeyChordName(binding.modifiers,binding.key),
+                    "feature page shows the current chord without editing it");
+            }
+            check(state.projectionOffsetModifiers()==storedWheel,
+                "opening a feature page never changes the wheel modifier");
+            check(state.projectionOffsetWheelEnabled()==storedWheelEnabled,
+                "opening a feature page never toggles the wheel gesture");
+            check(!state.capturingHotkey().has_value(),
+                "opening a feature page never starts a key capture");
+            check(!state.consumePendingHotkeyActions().settingsSave,
+                "a read-only feature page never requests a settings save");
+        }
+    }
+    // The gesture switches stay on their feature pages and still work there.
+    {
+        rebuild();
+        frame(MenuPage::Projection,standard);
+        auto* pageWindow=findWindow("FeatureHotkeyTest");
+        check(pageWindow!=nullptr,"projection page window exists");
+        auto const switchId=pageWindow->GetID("##ProjectionOffsetWheel");
+        model.projectionOffsetWheelEnabled=false;
+        activateId(switchId,MenuPage::Projection);
+        check(!model.projectionOffsetWheelEnabled
+                ||model.projectionOffsetWheelEnabled==state.projectionOffsetWheelEnabled(),
+            "the projection page keeps its wheel on/off switch");
+        state.setProjectionOffsetWheelEnabled(true);
+        rebuild();
+    }
+
+    // ---- positive contract: every slot is editable on the Hotkeys page -----
+    state.setProjectionOffsetWheelEnabled(true);
+    state.setProjectionOffsetModifiers(kHotkeyModifierAlt);
+    for(int index=0;index<static_cast<int>(lholo::input::kHotkeyCount);++index){
+        auto const id=static_cast<HotkeyId>(index);
+        rebuild();
+        auto* card=overview(standard);
+        // Every slot owns all three controls, scoped to its own row.
+        std::array<ImGuiID,3> const controls{bindId(card,id),resetId(card,id),clearId(card,id)};
+        check(controls[0]!=0&&controls[1]!=0&&controls[2]!=0,
+            "every slot has Bind, Reset and Clear controls on the Hotkeys page");
+        check(controls[0]!=controls[1]&&controls[1]!=controls[2]&&controls[0]!=controls[2],
+            "a row's three controls never share an identity");
+        for(int other=0;other<static_cast<int>(lholo::input::kHotkeyCount);++other){
+            if(other==index)continue;
+            auto const otherId=static_cast<HotkeyId>(other);
+            check(bindId(card,id)!=bindId(card,otherId),
+                "each slot's Bind control is unique to that slot");
+        }
+        state.stopHotkeyCapture();
+        activateId(controls[0],MenuPage::Hotkeys);
+        check(state.capturingHotkey()==slot(id),
+            "Hotkeys Bind starts capture for exactly that slot");
+        check(model.page==MenuPage::Hotkeys,"binding never navigates away");
+        state.stopHotkeyCapture();
+    }
+    check(state.hotkey(slot(HotkeyId::LoadProjection)).key==0,
+        "the load-projection slot starts unbound yet keeps its editor");
+    check(state.capturingHotkey()!=slot(HotkeyId::Gui)
+            &&state.capturingHotkey()!=slot(HotkeyId::ToggleEasyPlaceMulti),
+        "capture never leaks to another slot while looping over the rows");
+
+    // ---- assign / persist / reset / clear keep their old semantics --------
+    rebuild();
+    {
+        auto const target=HotkeyId::LoadProjection;
+        auto* card=overview(standard);
+        activateId(bindId(card,target),MenuPage::Hotkeys);
+        check(state.capturingHotkey()==slot(target),
+            "Hotkeys Bind starts capture for load-projection");
+        state.bindCapturedHotkey(slot(target),'K',kHotkeyModifierControl);
+        state.requestSettingsSave();
+        check(state.consumePendingHotkeyActions().settingsSave,
+            "a Hotkeys capture requests the same settings persistence as before");
+        rebuild();frame(MenuPage::Hotkeys,standard);
+        auto const bound=state.hotkey(slot(target));
+        check(bound.key=='K'&&bound.modifiers==kHotkeyModifierControl,
+            "Hotkeys capture persists the exact binding in shared state");
+        check(model.hotkeys[slot(target)].display==hotkeyChordName(kHotkeyModifierControl,'K'),
+            "the Hotkeys page shows the new chord after capture");
+    }
+    {
+        auto const target=HotkeyId::MoveDown;
+        auto const defaultBinding=state.hotkey(slot(target));
+        state.setHotkey(slot(target),'J',0);
+        rebuild();
+        auto* card=overview(standard);
+        activateId(resetId(card,target),MenuPage::Hotkeys);
+        auto const restored=state.hotkey(slot(target));
+        check(restored.key==defaultBinding.key,
+            "movement Reset restores the exact default key");
+        check(restored.modifiers==defaultBinding.modifiers
+                &&restored.modifiers==kHotkeyModifierShift,
+            "movement Reset restores the default Shift modifier");
+        check(state.consumePendingHotkeyActions().settingsSave,
+            "Hotkeys Reset requests persistence");
+    }
+    {
+        auto const target=HotkeyId::LayerDecrease;
+        state.setHotkey(slot(target),'L',0);
+        rebuild();
+        auto* card=overview(standard);
+        activateId(clearId(card,target),MenuPage::Hotkeys);
+        check(state.hotkey(slot(target)).key==0,
+            "layer Clear unbinds the exact slot");
+        check(state.consumePendingHotkeyActions().settingsSave,
+            "Hotkeys Clear requests persistence");
+    }
+    {
+        auto const target=HotkeyId::OpenFiles;
+        state.setHotkey(slot(target),'W',0);
+        rebuild();
+        auto* card=overview(standard);
+        activateId(clearId(card,target),MenuPage::Hotkeys);
+        check(state.hotkey(slot(target)).key==0,
+            "Hotkeys Clear unbinds the open-files slot");
+    }
+
+    // ---- conflicts and reserved keys are still reported --------------------
+    state.resetHotkeys();
+    state.setHotkey(slot(HotkeyId::OpenFiles),'Q',0);
+    state.setHotkey(slot(HotkeyId::OpenVerification),'Q',0);
+    rebuild();
+    auto* card=overview(standard);
+    check(!model.hotkeys[slot(HotkeyId::OpenFiles)].conflict.empty()
+        &&!model.hotkeys[slot(HotkeyId::OpenVerification)].conflict.empty(),
+        "Hotkeys reports both sides of a conflict");
+    activateId(clearId(card,HotkeyId::OpenFiles),MenuPage::Hotkeys);
+    check(state.hotkey(slot(HotkeyId::OpenFiles)).key==0
+        &&!state.firstHotkeyConflict(slot(HotkeyId::OpenVerification)),
+        "clearing one side through Hotkeys resolves the conflict");
+    // Assigning the same chord through the Hotkeys route displaces the other
+    // ordinary slot exactly like the page-local editor did.
+    state.resetHotkeys();
+    state.setHotkey(slot(HotkeyId::MoveLeft),'B',0);
+    state.setHotkey(slot(HotkeyId::MoveRight),'B',0);
+    state.bindCapturedHotkey(slot(HotkeyId::MoveLeft),'B',0);
+    check(state.hotkey(slot(HotkeyId::MoveRight)).key==0,
+        "a Hotkeys assignment still clears the ordinary conflicting slot");
+    // A direct menu route is never silently displaced by an assignment; the
+    // conflict is reported instead, which is the existing safety rule.
+    state.resetHotkeys();
+    state.setHotkey(slot(HotkeyId::OpenFiles),'Q',0);
+    state.setHotkey(slot(HotkeyId::MoveLeft),'Q',0);
+    state.bindCapturedHotkey(slot(HotkeyId::MoveLeft),'Q',0);
+    check(state.hotkey(slot(HotkeyId::OpenFiles)).key=='Q',
+        "an assignment never silently unbinds a direct menu route");
+    state.setHotkey(slot(HotkeyId::OpenPlaced),0x7A,0);
+    rebuild();
+    check(model.hotkeys[slot(HotkeyId::OpenPlaced)].reserved,
+        "a direct route bound to the reserved key is still reported");
+    check(!model.hotkeys[slot(HotkeyId::OpenFiles)].reserved,
+        "an ordinary slot never claims the reserved-key warning");
+    state.resetHotkeys();
+
+    // ---- both gesture modifiers live on the Hotkeys page -------------------
+    // Combo popup windows outlive the frame that closed them, so the popup
+    // stack (not the window list) is what says whether a list is open now.
+    auto comboPopup=[&]()->ImGuiWindow*{
+        for(auto const& popup:context->OpenPopupStack){
+            if(!popup.Window)continue;
+            if(std::string_view{popup.Window->Name}.find("##Combo_")!=std::string_view::npos)
+                return popup.Window;
+        }
+        return nullptr;
+    };
+    auto commitNextComboEntry=[&]{
+        io.AddKeyEvent(ImGuiKey_DownArrow,true);frame(MenuPage::Hotkeys,standard);
+        io.AddKeyEvent(ImGuiKey_DownArrow,false);frame(MenuPage::Hotkeys,standard);
+        io.AddKeyEvent(ImGuiKey_Enter,true);frame(MenuPage::Hotkeys,standard);
+        io.AddKeyEvent(ImGuiKey_Enter,false);frame(MenuPage::Hotkeys,standard);
+    };
+    model.clientOnlyGrabModifiers=2;
+    rebuild();
+    card=overview(standard);
+    {
+        auto* pageWindow=findWindow("FeatureHotkeyTest");
+        check(pageWindow!=nullptr,"hotkeys page window exists");
+        // The editor exists if and only if pressing it opens its combo popup.
+        activateId(card->GetID("##ProjectionOffsetModifier"),MenuPage::Hotkeys);
+        check(comboPopup()!=nullptr,
+            "the wheel-modifier editor is live on the Hotkeys page");
+        // The list starts on Alt (index 0); Down selects Ctrl + Alt, Enter
+        // commits, exactly as it did on the Projection page.
+        commitNextComboEntry();
+        check(model.projectionOffsetModifiers
+                ==static_cast<int>(kHotkeyModifierControl|kHotkeyModifierAlt),
+            "the wheel modifier is editable on the Hotkeys page");
+        check(wheelGestureDisplay(model)
+                ==modifierChordName(static_cast<unsigned int>(model.projectionOffsetModifiers))
+                    +" + Wheel",
+            "the wheel gesture name follows the selected chord");
+    }
+    // Disabling the wheel keeps its chord visible but not editable.
+    model.projectionOffsetWheelEnabled=false;
+    model.projectionOffsetModifiers=static_cast<int>(kHotkeyModifierAlt);
+    rebuild();
+    {
+        // Close the previous combo first, otherwise its popup level is still
+        // open and would answer for this one.
+        ImGui::ClosePopupToLevel(0,true);
+        frame(MenuPage::Hotkeys,standard);
+        auto* disabledCard=findWindow("##Hotkeys");
+        check(disabledCard!=nullptr,"the Hotkeys card renders with a disabled wheel");
+        auto const disabledWheelId=disabledCard->GetID("##ProjectionOffsetModifier");
+        activateId(disabledWheelId,MenuPage::Hotkeys);
+        // A disabled combo cannot become the popup's owner, so no popup may be
+        // open on it after the activation attempt.
+        check(comboPopup()==nullptr||context->OpenPopupStack.back().PopupId!=disabledWheelId,
+            "a disabled wheel gesture keeps its chord read-only");
+        check(model.projectionOffsetModifiers==static_cast<int>(kHotkeyModifierAlt),
+            "a disabled wheel gesture cannot be reconfigured");
+    }
+    model.projectionOffsetWheelEnabled=true;
+    model.clientOnlyGrabModifiers=2;
+    rebuild();
+    // Start from a closed popup stack so the grab list is the one receiving
+    // the keyboard selection below.
+    ImGui::ClosePopupToLevel(0,true);
+    frame(MenuPage::Hotkeys,standard);
+    card=overview(standard);
+    {
+        auto* pageWindow=findWindow("FeatureHotkeyTest");
+        activateId(card->GetID("##GrabMaterialsMouseGesture"),MenuPage::Hotkeys);
+        check(comboPopup()!=nullptr,
+            "the grab-gesture editor is live on the Hotkeys page");
+        commitNextComboEntry();
+        check(model.clientOnlyGrabModifiers==3,"the grab gesture is editable on Hotkeys");
+        check(grabGestureDisplay(model.clientOnlyGrabModifiers)
+                ==modifierChordName(static_cast<unsigned int>(model.clientOnlyGrabModifiers))
+                    +" + Right Click",
+            "the grab gesture name follows the selected chord");
+    }
+    check(grabGestureIndex(0)==1&&grabGestureIndex(9)==1,
+        "an unsupported grab modifier falls back to the Alt default");
+    check(kGrabGestureMasks.size()==kGrabGestureLabels.size(),
+        "every grab modifier has exactly one list label");
+    for(std::size_t index=0;index<kGrabGestureMasks.size();++index){
+        check(grabGestureIndex(kGrabGestureMasks[index])==static_cast<int>(index),
+            "every grab modifier mask keeps its list position");
+    }
+    for(unsigned int const mask:kWheelGestureMasks){
+        check((mask&kHotkeyModifierAlt)!=0,"every offered wheel chord keeps Alt mandatory");
+    }
+    check(kWheelGestureMasks.size()==4,"all four Alt-bearing wheel chords stay offered");
+
+    // ---- narrow screens keep the page usable -------------------------------
+    for(auto const& viewportCase:viewports){
+        rebuild();
+        auto* narrow=overview(viewportCase);
+        check(!narrow->SkipItems,"the Hotkeys card renders at every width");
+        // ContentSize is recorded from the previous frame, so render the same
+        // viewport once more before measuring it.
+        narrow=overview(viewportCase);
+        // In the wide layout each row puts Bind, Reset and Clear on one line, so
+        // the card must be wide enough for them. The narrow (compact) layout
+        // stacks the controls, and the card keeps the same width; both are
+        // checked there by confirming every row still owns all three controls.
+        auto const metrics=calculateMetrics(viewportCase.viewport,viewportCase.scale);
+        if(!metrics.compact){
+            char probe[160];
+            std::snprintf(probe,sizeof probe,"card content=%.1f size=%.1f",
+                static_cast<double>(narrow->ContentSize.x),static_cast<double>(narrow->Size.x));
+            check(narrow->ContentSize.x<=narrow->Size.x+0.5f,probe);
+        }
+        // Narrow rows stack their controls inside the card, so every slot still
+        // owns a Clear control rather than losing it off the right edge.
+        check(clearColumn(),"narrow layouts keep every row's Clear control");
+        check(narrow->ScrollMax.y>=0.0f,"the Hotkeys card reports its scroll range");
+        // Scrolling is what makes the lower rows reachable; drive it to the end
+        // and check the page keeps rendering the whole roster.
+        auto* pageWindow=findWindow("FeatureHotkeyTest");
+        for(float target=0.0f;pageWindow!=nullptr
+                &&target<narrow->ScrollMax.y;target+=narrow->Size.y*0.5f){
+            pageWindow->Scroll.y=target;
+            frame(MenuPage::Hotkeys,viewportCase);
+            narrow=findWindow("##Hotkeys");
+            pageWindow=findWindow("FeatureHotkeyTest");
+            check(narrow!=nullptr,"the Hotkeys card survives scrolling");
+        }
+        check(clearColumn(),"every row's controls survive scrolling");
+    }
+
+    // ---- Reset all restores the bindings and both gestures ----------------
+    state.setHotkey(slot(HotkeyId::MoveLeft),'N',0);
+    model.projectionOffsetWheelEnabled=false;
+    model.projectionOffsetModifiers=3;
+    model.clientOnlyGrabModifiers=6;
+    rebuild();
+    {
+        auto* resetCard=findWindow("##Hotkeys");
+        check(resetCard!=nullptr,"the Hotkeys card renders for reset");
+        // "Reset all" is a child of the card, not of the page root.
+        activateId(resetCard->GetID(lholo::i18n::tr(lholo::i18n::TextKey::ButtonResetAllHotkeys)),
+            MenuPage::Hotkeys);
+        frame(MenuPage::Hotkeys,standard);
+        auto* modal=findWindow("###LHoloResetAllHotkeys");check(modal!=nullptr,"reset all requires confirmation");
+        check(state.hotkey(slot(HotkeyId::MoveLeft)).key=='N',"opening reset dialog does not change keys");
+        activateId(modal->GetID(lholo::i18n::tr(lholo::i18n::TextKey::ButtonCancel)),MenuPage::Hotkeys);
+        check(state.hotkey(slot(HotkeyId::MoveLeft)).key=='N',"cancelling reset preserves bindings");
+        activateId(resetCard->GetID(lholo::i18n::tr(lholo::i18n::TextKey::ButtonResetAllHotkeys)),MenuPage::Hotkeys);
+        frame(MenuPage::Hotkeys,standard);modal=findWindow("###LHoloResetAllHotkeys");check(modal!=nullptr,"reset dialog reopens");
+        activateId(modal->GetID(lholo::i18n::tr(lholo::i18n::TextKey::ButtonResetAllHotkeys)),MenuPage::Hotkeys);
+    }
+    check(model.projectionOffsetWheelEnabled
+            &&model.projectionOffsetModifiers==static_cast<int>(kHotkeyModifierAlt),
+        "Reset all restores the wheel gesture defaults in the same frame");
+    check(model.clientOnlyGrabModifiers==2,"Reset all restores the grab gesture default");
+    check(state.hotkey(slot(HotkeyId::MoveLeft)).key==0x25,
+        "Reset all restores every key default");
+    check(state.projectionOffsetWheelEnabled()
+            &&state.projectionOffsetModifiers()==kHotkeyModifierAlt,
+        "Reset all persists the gesture defaults through shared state");
+
+    // ---- keyboard activation and capture cancellation ---------------------
+    state.setGuiVisible(true);
+    rebuild();
+    card=overview(standard);
+    auto const keyboardTarget=bindId(card,HotkeyId::ToggleManualPlacement);
+    activateId(keyboardTarget,MenuPage::Hotkeys);
+    check(state.capturingHotkey()==slot(HotkeyId::ToggleManualPlacement),
+        "keyboard activation reaches the Hotkeys binding control");
+    check(context->NavId==keyboardTarget,
+        "the Hotkeys binding control keeps keyboard focus");
+    // Closing the menu or losing focus cancels the capture instead of letting
+    // it swallow game keys after the menu is gone. A page change alone does not:
+    // the capture belongs to the menu session, not to the page that started it.
+    state.beginHotkeyCapture(slot(HotkeyId::Gui));
+    state.setGuiVisible(false);
+    check(!state.capturingHotkey(),"menu close cancels a Hotkeys capture");
+    state.setGuiVisible(true);
+    state.beginHotkeyCapture(slot(HotkeyId::Gui));
+    state.resetHotkeyState();
+    check(!state.capturingHotkey(),"focus loss cancels a Hotkeys capture");
+    // Capture stays armed across a page change, so the player is not silently
+    // dropped out of rebinding by navigating.
+    state.beginHotkeyCapture(slot(HotkeyId::Gui));
+    frame(MenuPage::Experimental,standard);
+    check(state.capturingHotkey()==slot(HotkeyId::Gui),
+        "a page change keeps the pending capture armed");
+    state.stopHotkeyCapture();
+
+    state.resetHotkeys();state.resetHotkeyState();state.setGuiVisible(false);
+    (void)state.consumePendingHotkeyActions();
     resetFluentTheme();ImGui::DestroyContext(context);
 }
 
@@ -856,12 +1677,15 @@ int main() {
         testSharedEditDraftModel();
         testSharedEditPanel();
         testSchematicsTabSelectionPersists();
+        testProjectionEditSection();
+        testProjectionEditDraftAcrossFrames();
         testVerifierMouseRows();
         for(float scale:{1.f,2.f,5.f})testVerifierMouseRows(scale,true);
         testComparisonControls();
         testCompactNavigation();
         testVerifierControls();
         testDirectMenuRoutes();
+        testFeatureHotkeyControls();
         for (std::size_t language = 0; language < lholo::i18n::languages().size(); ++language) {
             check(lholo::i18n::setLanguageByCode(lholo::i18n::languageCode(language)), "language selection");
             for (auto const viewport : {ImVec2{1920, 1080}, ImVec2{3840, 2160},

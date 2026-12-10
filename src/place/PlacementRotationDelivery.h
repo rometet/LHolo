@@ -7,7 +7,7 @@ namespace lholo::place::detail {
 [[nodiscard]] bool queueRotationPlacement(LocalPlayer&,BlockPos const& cell,std::int64_t cellKey,
     unsigned ghostId,int slot,ItemStack const&,float pitch,float yaw,
     std::unique_ptr<ComplexInventoryTransaction>,bool requireNativeRotationSync=false,
-    bool requireStairWarmup=false);
+    bool requireStairWarmup=false,std::uint64_t inventorySwapSerial=0);
 // A pending AuthInput placement owns the selected slot until it is forwarded,
 // canceled, or expires. Call before any speculative item switch or new plan.
 [[nodiscard]] bool rotationPlacementBusy(LocalPlayer const&) noexcept;
@@ -18,6 +18,7 @@ namespace lholo::place::detail {
     float maxPickRange);
 bool cancelExternalRotationPlacement(std::uint64_t ownerToken,std::uint64_t ownerEpoch) noexcept;
 void cancelAllExternalRotationPlacements() noexcept;
+[[nodiscard]] bool nativeSwapSenderReady() noexcept;
 bool installRotationDeliveryHook();
 bool uninstallRotationDeliveryHook();
 }

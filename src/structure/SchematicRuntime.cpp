@@ -248,6 +248,7 @@ struct Job {
     std::map<std::string,MaterialCount> materials;
     std::map<Block const*,std::pair<std::string,unsigned>> itemCache;
     std::map<std::string,int> inventory;
+    bool inventoryComplete{};
     std::map<std::string,MaterialCount>::const_iterator materialCursor;
     bool finalizing{};
 };
@@ -896,11 +897,11 @@ void tick(LocalPlayer& player) {
             for(auto& rows:job.nearest)for(auto& row:rows)job.result.mismatches.push_back(std::move(row));
             std::sort(job.result.mismatches.begin(),job.result.mismatches.end(),nearerMismatch);
             job.finalizing=true;job.materialCursor=job.materials.begin();
-            job.inventory=countInventoryItems(player.getInventory());
+            job.inventory=countInventoryItems(player,&job.inventoryComplete);
         }
         while(remaining && job.materialCursor!=job.materials.end()){
             --remaining;auto const& [item,count]=*job.materialCursor++;
-            job.result.materials.push_back({item,count,item.starts_with("unmapped: ")?std::nullopt:std::optional<int>{job.inventory[item]}});
+            job.result.materials.push_back({item,count,(!job.inventoryComplete || item.starts_with("unmapped: "))?std::nullopt:std::optional<int>{job.inventory[item]}});
         }
         if(job.materialCursor!=job.materials.end())return;
         job.result.running=false;

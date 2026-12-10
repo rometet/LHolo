@@ -27,6 +27,8 @@
 #include "structure/formats/StructureFormatLoaders.h"
 #include "structure/formats/RegionMergePlan.h"
 #include "structure/StructureSession.h"
+#include "structure/ProjectionEditRuntime.h"
+#include "worldedit/WorldEditRuntime.h"
 #include "structure/SchematicRuntime.h"
 #include "structure/LoadIntent.h"
 #include "structure/SourceOriginLoadAnchor.h"
@@ -82,6 +84,33 @@ constexpr std::size_t kLoadProjectionHotkeyIndex = input::hotkeyIndex(input::Hot
 constexpr std::size_t kCloseProjectionHotkeyIndex = input::hotkeyIndex(input::HotkeyId::CloseProjection);
 constexpr std::size_t kToggleManualPlacementHotkeyIndex
     = input::hotkeyIndex(input::HotkeyId::ToggleManualPlacement);
+constexpr std::size_t kToggleEasyPlaceHotkeyIndex
+    = input::hotkeyIndex(input::HotkeyId::ToggleEasyPlace);
+constexpr std::size_t kToggleRangePlaceHotkeyIndex
+    = input::hotkeyIndex(input::HotkeyId::ToggleRangePlace);
+constexpr std::size_t kToggleEasyPlaceMultiHotkeyIndex
+    = input::hotkeyIndex(input::HotkeyId::ToggleEasyPlaceMulti);
+
+// Modifier mask used by the projection-offset wheel gesture. Returns 0 for a
+// non-modifier key so the caller keeps its normal path.
+constexpr unsigned int modifierMaskForVirtualKey(unsigned int key) noexcept {
+    switch (key) {
+    case VK_CONTROL:
+    case VK_LCONTROL:
+    case VK_RCONTROL:
+        return 1u;
+    case VK_MENU:
+    case VK_LMENU:
+    case VK_RMENU:
+        return 2u;
+    case VK_SHIFT:
+    case VK_LSHIFT:
+    case VK_RSHIFT:
+        return 4u;
+    default:
+        return 0u;
+    }
+}
 constexpr float kActionHintVerticalScreenRatio = 0.80f;
 // Background alpha shared by the projection HUD, the material HUD and the
 // transient action hint. The three on-screen bars deliberately share one
@@ -93,7 +122,8 @@ auto& logger() {
 }
 
 bool hudContextAvailable() {
-    return capture::getClientViewSnapshot().has_value() && !projection::isDimensionSuspended()
+    return detail::hudScreenAvailable(capture::getClientViewSnapshot(),GetTickCount64())
+        && !projection::isDimensionSuspended()
         && detail::StructureSession::getInstance().visible();
 }
 
@@ -236,6 +266,9 @@ bool commitNormalStructureLoad(
     }
     session.resetTransform();
     session.replaceLoaded(std::move(loaded), pathText, status, request);
+    // Bind the edit overlay to the newly published generation. A previous
+    // overlay was already dropped by clearProjectionSession().
+    edit::bindToLoaded();
     detail::invalidateMaterialList();
     saveSettings();
     logger().info("Loaded structure {}: {} renderable blocks at {} anchor",
@@ -316,6 +349,7 @@ void commitRestoredStructureLoad(
         i18n::Message{i18n::TextKey::StatusRestoredPending},
         request
     );
+    edit::bindToLoaded();
     detail::invalidateMaterialList();
     logger().info(
         "Restoring projection {} at ({}, {}, {})",
@@ -533,6 +567,21 @@ void requestOpenGui() {
 
 bool isGuiVisible() { return uiState().guiVisible(); }
 
+bool isHotkeyCaptureActive() {
+    return uiState().capturingHotkey().has_value();
+}
+
+bool isMouseHotkeyBound(unsigned int virtualKey) {
+    if (virtualKey == 0) return false;
+    if (isHotkeyCaptureActive()) return true;
+    auto const modifiers = currentHotkeyModifiers();
+    for (std::size_t index = 0; index < input::kHotkeyCount; ++index) {
+        auto const hotkey = uiState().inputHotkey(index);
+        if (hotkey.key == virtualKey && hotkey.modifiers == modifiers) return true;
+    }
+    return false;
+}
+
 bool shouldShowProjectedBlockName() {
     auto const hud = uiState().hud();
     return hud.enabled && hud.showProjectedBlockName;
@@ -597,12 +646,15 @@ bool handleGuiHotkeyKeyDown(unsigned int virtualKey, bool allowDirectRoutes,std:
         return true;
     }
 
-    // The projection-offset trigger is the fixed Alt key. Only claim the bare
-    // key while the gesture is enabled and an active projection can actually
-    // consume its wheel; otherwise preserve Minecraft and system Alt handling
-    // unchanged.
-    if ((virtualKey == VK_MENU || virtualKey == VK_LMENU || virtualKey == VK_RMENU)
-        && uiState().altWheelOffsetEnabled()
+    // The projection-offset trigger is the configured modifier mask. Only Alt
+    // is claimed at key-down: it has no movement meaning in Bedrock, while
+    // claiming Ctrl or Shift would break sprint/sneak whenever a projection is
+    // loaded. The wheel handler still sees those modifiers through event
+    // tracking and claims only the wheel itself.
+    auto const offsetModifier = modifierMaskForVirtualKey(virtualKey);
+    if (offsetModifier == 2u
+        && uiState().projectionOffsetWheelEnabled()
+        && (uiState().projectionOffsetModifiers() & offsetModifier) != 0
         && detail::StructureSession::getInstance().hasLoaded()) {
         return true;
     }
@@ -627,7 +679,8 @@ bool handleGuiHotkeyKeyDown(unsigned int virtualKey, bool allowDirectRoutes,std:
         allowDirectRoutes,false,isGuiVisible(),gameInput,
         uiState().uiInteractionBlocked(),uiState().nativeTextInputBlocked()};
     if(input::directMenuInputAllowed(directContext) && virtualKey!=VK_F11) {
-        for(std::size_t index=input::kDirectMenuHotkeyFirst;index<input::kHotkeyCount;++index) {
+        for(std::size_t index=input::kDirectMenuHotkeyFirst;
+            index<input::kDirectMenuHotkeyFirst+input::kDirectMenuHotkeyCount;++index) {
             auto const hotkey=uiState().inputHotkey(index);
             if(!hotkey.key || hotkey.key!=virtualKey || hotkey.modifiers!=modifiers)continue;
             if(uiState().firstHotkeyConflict(index))continue;
@@ -702,6 +755,33 @@ bool handleGuiHotkeyKeyDown(unsigned int virtualKey, bool allowDirectRoutes,std:
         }
         return true;
     }
+    auto const toggleEasyHotkey = uiState().inputHotkey(kToggleEasyPlaceHotkeyIndex);
+    if (toggleEasyHotkey.key != 0 && virtualKey == toggleEasyHotkey.key
+        && modifiers == toggleEasyHotkey.modifiers) {
+        if (GetTickCount64() >= uiState().ignoreHotkeyUntil()
+            && uiState().tryPressHotkey(kToggleEasyPlaceHotkeyIndex)) {
+            uiState().queueToggleEasyPlace();
+        }
+        return true;
+    }
+    auto const toggleRangeHotkey = uiState().inputHotkey(kToggleRangePlaceHotkeyIndex);
+    if (toggleRangeHotkey.key != 0 && virtualKey == toggleRangeHotkey.key
+        && modifiers == toggleRangeHotkey.modifiers) {
+        if (GetTickCount64() >= uiState().ignoreHotkeyUntil()
+            && uiState().tryPressHotkey(kToggleRangePlaceHotkeyIndex)) {
+            uiState().queueToggleRangePlace();
+        }
+        return true;
+    }
+    auto const toggleEasyMultiHotkey = uiState().inputHotkey(kToggleEasyPlaceMultiHotkeyIndex);
+    if (toggleEasyMultiHotkey.key != 0 && virtualKey == toggleEasyMultiHotkey.key
+        && modifiers == toggleEasyMultiHotkey.modifiers) {
+        if (GetTickCount64() >= uiState().ignoreHotkeyUntil()
+            && uiState().tryPressHotkey(kToggleEasyPlaceMultiHotkeyIndex)) {
+            uiState().queueToggleEasyPlaceMulti();
+        }
+        return true;
+    }
     return false;
 }
 
@@ -723,7 +803,8 @@ bool handleGuiHotkeyKeyUp(unsigned int virtualKey) {
 }
 
 bool handleProjectionOffsetWheel(short wheelDelta) {
-    if (overlay::companion::isVisible() || isGuiVisible() || !uiState().altWheelOffsetEnabled() || !uiState().altHeld()
+    if (overlay::companion::isVisible() || isGuiVisible()
+        || !uiState().projectionOffsetModifiersHeld()
         || !detail::StructureSession::getInstance().hasLoaded()) {
         return false;
     }
@@ -748,6 +829,9 @@ void processPendingActions() {
         place::resetWorldSession();
         capture::clear();
         resetWorldSession();
+        // The mode is a user preference, not world state: restore it only after
+        // the previous world's queues and pointers have been dropped.
+        place::restoreDesiredPlacementMode();
         showActionHint(
             i18n::Message{i18n::TextKey::ActionHintWorldExited},
             kProjectionLifecycleHintDurationMs
@@ -757,6 +841,9 @@ void processPendingActions() {
 
     schematic::processControl();
     processPreparedStructureLoad();
+    // Drain at most one world-edit batch per tick. A large operation therefore
+    // spreads across ticks instead of stalling the server in one frame.
+    worldedit::tick();
 
     auto& session = detail::StructureSession::getInstance();
     auto const pending = uiState().consumePendingHotkeyActions();
@@ -775,25 +862,36 @@ void processPendingActions() {
         saveSettings();
         showActionHint(i18n::Message{i18n::TextKey::ActionHintCloseProjection});
     }
-    if (pending.toggleManualPlacement) {
-        bool const enable = !place::isManualMode();
-        if (enable && !experimentalConsentGiven()) {
-            showActionHint(i18n::Message{i18n::TextKey::HintAssistedDisabledByConsent});
-        } else {
-            place::setManualMode(enable);
-            if (enable) {
-                // Assisted-placement modes are mutually exclusive everywhere,
-                // including when the mode is changed without opening the menu.
-                place::setEnabled(false);
-                place::setRangeEnabled(false);
-                i18n::Message message{i18n::TextKey::HintModeEnabled};
-                message.args[0] = i18n::tr(i18n::TextKey::ModeManual);
-                showActionHint(message);
-            } else {
-                showActionHint(i18n::Message{i18n::TextKey::HintAssistedDisabled});
-            }
+    // Toggle hotkeys share one exclusive, persisted path: the runtime mode and
+    // the desired mode change together, and the settings save below makes the
+    // choice survive a restart. The consent gate that used to guard manual
+    // placement was removed with the other normal-mode gates; the authorization
+    // and placement-safety checks in the executor are unchanged.
+    auto toggleMode = [&](place::PlacementMode target) {
+        auto const next = place::togglePlacementMode(target);
+        if (!next) return;
+        changed = true;
+        if (*next == place::PlacementMode::Off) {
+            showActionHint(i18n::Message{i18n::TextKey::HintAssistedDisabled});
+            return;
         }
-    }
+        auto const modeKey = *next == place::PlacementMode::Manual
+            ? i18n::TextKey::ModeManual
+            : *next == place::PlacementMode::Easy
+                ? i18n::TextKey::ModeEasy
+                : *next == place::PlacementMode::EasyMulti
+                    ? i18n::TextKey::ModeEasyMulti
+                    : i18n::TextKey::ModeRange;
+        i18n::Message message{session.hasLoaded()
+            ? i18n::TextKey::HintModeEnabled
+            : i18n::TextKey::HintModeEnabledNoStructure};
+        message.args[0] = i18n::tr(modeKey);
+        showActionHint(message);
+    };
+    if (pending.toggleEasyPlace) toggleMode(place::PlacementMode::Easy);
+    if (pending.toggleEasyPlaceMulti) toggleMode(place::PlacementMode::EasyMulti);
+    if (pending.toggleRangePlace) toggleMode(place::PlacementMode::Range);
+    if (pending.toggleManualPlacement) toggleMode(place::PlacementMode::Manual);
 
     changed = pending.settingsSave || changed;
     if (changed) saveSettings();
@@ -875,11 +973,14 @@ i18n::Message makeLoadedStatusMessage(LoadedStructure const& loaded) {
 }
 
 bool actionHintActive() {
-    return GetTickCount64() < uiState().actionHintExpiry();
+    auto const now=GetTickCount64();
+    return detail::hudScreenAvailable(capture::getClientViewSnapshot(),now)
+        && now < uiState().actionHintExpiry();
 }
 
 void renderActionHint() {
     auto const now = GetTickCount64();
+    if (!detail::hudScreenAvailable(capture::getClientViewSnapshot(),now)) return;
     auto const hint = uiState().actionHint();
     auto const expiry = hint.expiry;
     if (now >= expiry) return;
@@ -1122,9 +1223,11 @@ void renderHud() {
         // Show which assisted-placement mode (if any) is currently on.
         char const* const placeMode = place::isManualMode()
             ? i18n::tr(i18n::TextKey::ModeManual)
-            : place::isEnabled()
-                ? i18n::tr(i18n::TextKey::ModeEasy)
-                : place::isRangeEnabled() ? i18n::tr(i18n::TextKey::ModeRange) : nullptr;
+            : place::isEasyMultiMode()
+                ? i18n::tr(i18n::TextKey::ModeEasyMulti)
+                : place::isEnabled()
+                    ? i18n::tr(i18n::TextKey::ModeEasy)
+                    : place::isRangeEnabled() ? i18n::tr(i18n::TextKey::ModeRange) : nullptr;
         if (placeMode) {
             ImGui::TextColored(
                 ImVec4(0.45f, 0.85f, 1.0f, 1.0f),
@@ -1235,6 +1338,8 @@ void renderMaterialHud() {
         ImGui::Separator();
         if (!snapshot.ready) {
             ImGui::TextDisabled("%s", i18n::tr(i18n::TextKey::MaterialHudScanning));
+        } else if (!snapshot.availabilityComplete) {
+            ImGui::TextDisabled("%s", i18n::tr(i18n::TextKey::SchematicInventoryUnavailable));
         } else if (missing.empty()) {
             ImGui::TextColored(
                 ImVec4(0.55f, 0.85f, 0.40f, 1.0f),
@@ -1328,11 +1433,13 @@ void loadSettings() {
         hud.showProjectedBlockName = settings.hudShowProjectedBlockName;
         hud.position = std::clamp(settings.hudPosition, 0, 3);
         uiState().applyHud(hud);
-        // Assisted-placement modes are intentionally session-only. Ignore
-        // legacy persisted values and always begin a new game session disabled.
-        place::setEnabled(false);
-        place::setManualMode(false);
-        place::setRangeEnabled(false);
+        // The selected assisted-placement route is a user preference: restore
+        // it on startup and let the world-transition path re-apply it after the
+        // previous world's transient queues have been dropped. Legacy files
+        // without the field safely default to Off.
+        place::setPlacementMode(static_cast<place::PlacementMode>(
+            place::isValidPlacementMode(settings.placementMode)
+                ? settings.placementMode : 0));
         place::setManualPlacementAllowedItems(settings.manualPlacementAllowedItems);
         place::setPlacementRadius(std::clamp(settings.placementRadius, 1, 4));
         place::setEasyPlaceColumnDepth(std::clamp(settings.easyPlaceColumnDepth, 1, 4));
@@ -1345,7 +1452,9 @@ void loadSettings() {
             std::clamp(settings.guiHotkey, 0, 255),
             std::clamp(settings.guiHotkeyModifiers, 0, 7)
         );
-        uiState().setAltWheelOffsetEnabled(settings.altWheelOffsetEnabled);
+        uiState().setProjectionOffsetWheelEnabled(settings.projectionOffsetWheelEnabled);
+        uiState().setProjectionOffsetModifiers(
+            static_cast<unsigned int>(std::clamp(settings.projectionOffsetModifiers, 1, 7)));
         for(unsigned i=0;i<2;++i)uiState().setHudLayout(i,settings.hudLayouts[i]);
         uiState().setHotkey(
             kLayerIncreaseHotkeyIndex,
@@ -1378,6 +1487,21 @@ void loadSettings() {
             kToggleManualPlacementHotkeyIndex,
             std::clamp(settings.toggleManualHotkey, 0, 255),
             std::clamp(settings.toggleManualHotkeyModifiers, 0, 7)
+        );
+        uiState().setHotkey(
+            kToggleEasyPlaceHotkeyIndex,
+            std::clamp(settings.toggleEasyPlaceHotkey, 0, 255),
+            std::clamp(settings.toggleEasyPlaceHotkeyModifiers, 0, 7)
+        );
+        uiState().setHotkey(
+            kToggleRangePlaceHotkeyIndex,
+            std::clamp(settings.toggleRangePlaceHotkey, 0, 255),
+            std::clamp(settings.toggleRangePlaceHotkeyModifiers, 0, 7)
+        );
+        uiState().setHotkey(
+            kToggleEasyPlaceMultiHotkeyIndex,
+            std::clamp(settings.toggleEasyPlaceMultiHotkey, 0, 255),
+            std::clamp(settings.toggleEasyPlaceMultiHotkeyModifiers, 0, 7)
         );
         for(std::size_t index=0;index<input::kDirectMenuHotkeyCount;++index)
             uiState().setHotkey(input::kDirectMenuHotkeyFirst+index,
@@ -1478,12 +1602,24 @@ void saveSettings() {
         settings.closeProjectionHotkeyModifiers = closeProjectionHotkey.modifiers;
         settings.toggleManualHotkey = toggleManualHotkey.key;
         settings.toggleManualHotkeyModifiers = toggleManualHotkey.modifiers;
+        auto const toggleEasyHotkey = uiState().hotkey(kToggleEasyPlaceHotkeyIndex);
+        auto const toggleRangeHotkey = uiState().hotkey(kToggleRangePlaceHotkeyIndex);
+        auto const toggleEasyMultiHotkey = uiState().hotkey(kToggleEasyPlaceMultiHotkeyIndex);
+        settings.toggleEasyPlaceHotkey = toggleEasyHotkey.key;
+        settings.toggleEasyPlaceHotkeyModifiers = toggleEasyHotkey.modifiers;
+        settings.toggleRangePlaceHotkey = toggleRangeHotkey.key;
+        settings.toggleRangePlaceHotkeyModifiers = toggleRangeHotkey.modifiers;
+        settings.toggleEasyPlaceMultiHotkey = toggleEasyMultiHotkey.key;
+        settings.toggleEasyPlaceMultiHotkeyModifiers = toggleEasyMultiHotkey.modifiers;
+        settings.placementMode = static_cast<int>(place::desiredPlacementMode());
         for(std::size_t index=0;index<input::kDirectMenuHotkeyCount;++index) {
             auto const hotkey=uiState().hotkey(input::kDirectMenuHotkeyFirst+index);
             settings.directMenuHotkeys[index]=hotkey.key;
             settings.directMenuHotkeyModifiers[index]=hotkey.modifiers;
         }
-        settings.altWheelOffsetEnabled = uiState().altWheelOffsetEnabled();
+        settings.projectionOffsetWheelEnabled = uiState().projectionOffsetWheelEnabled();
+        settings.projectionOffsetModifiers
+            = static_cast<int>(uiState().projectionOffsetModifiers());
         settings.hasSavedProjection = sessionSnapshot.saved.available;
         settings.savedAnchorX = sessionSnapshot.saved.anchorX;
         settings.savedAnchorY = sessionSnapshot.saved.anchorY;
@@ -1535,16 +1671,16 @@ bool recordProjectionAnchor(std::shared_ptr<LoadedStructure const> const& expect
     saveSettings();return true;
 }
 
-// Hotbar lock for the Alt+wheel projection offset: engages only while the
-// gesture is enabled, a projection is loaded AND the Alt key is held.
-// Deliberately reads the same event-tracked Alt state the wheel handler uses,
-// so the lock and the projection move engage under exactly the same condition
-// and cost nothing while idle. The mouse-input hook (input/MenuInputGuard)
-// consults this to suppress wheel-driven hotbar changes at the Bedrock input
-// boundary, so disabling the gesture releases the wheel immediately instead of
-// waiting for a key-up.
+// Hotbar lock for the projection-offset wheel gesture: engages only while the
+// gesture is enabled, a projection is loaded AND the configured modifier mask
+// is held. Deliberately reads the same event-tracked modifier state the wheel
+// handler uses, so the lock and the projection move engage under exactly the
+// same condition and cost nothing while idle. The mouse-input hook
+// (input/MenuInputGuard) consults this to suppress wheel-driven hotbar changes
+// at the Bedrock input boundary, so disabling or rebinding the gesture releases
+// the wheel immediately instead of waiting for a key-up.
 bool scrollLockActive() {
-    return getLoaded() != nullptr && uiState().altWheelOffsetEnabled() && uiState().altHeld();
+    return getLoaded() != nullptr && uiState().projectionOffsetModifiersHeld();
 }
 
 void requestStructureFileLoad(std::string pathText, bool useSourceWorldOrigin) {
@@ -1642,6 +1778,9 @@ void clearProjectionSession(i18n::Message status) {
     // Withdraw the requested structure before waiting for the mesh worker.
     // Otherwise the render hook can observe the old loaded structure in the gap after
     // projection::disable() and immediately enable the projection again.
+    // The edit overlay is bound to the loaded generation, so it must be dropped
+    // in the same step: a stale overlay must never reach the next structure.
+    edit::reset();
     gLoadIntent.invalidateAndApply([&] {
         projection::cancelNextStructureAnchorRequest();
         detail::StructureSession::getInstance().clearLoaded(std::move(status));
@@ -1659,6 +1798,10 @@ void clearProjectionSession(i18n::Message status) {
 void resetWorldSession() {
     gRegionSourceCache.reset();
     clearProjectionSession(i18n::Message{i18n::TextKey::StatusWorldExited});
+    // A world edit plan and its journal belong to the world that produced them.
+    // Dropping them here means a stale plan can never be applied to the next
+    // world, and an undo can never restore a block into a different save.
+    worldedit::reset();
     uiState().resetWorldSession();
     schematic::reset();
 }

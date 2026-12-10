@@ -6,6 +6,7 @@
 #include "projection/core/ProjectionInternalTypes.h"
 #include "projection/mesh/ProjectionMeshWorker.h"
 #include "projection/runtime/ProjectionProgress.h"
+#include "projection/runtime/ProjectionLiveAnchor.h"
 #include "projection/core/ProjectionState.h"
 #include "projection/core/ProjectionCoordinateBounds.h"
 #include "projection/section/ProjectionSectionStateStore.h"
@@ -50,6 +51,10 @@ void releaseProjectionState(ProjectionState& state, ProjectionReleaseScope scope
     }
     resetPublishedBuildProgress();
     state = ProjectionState{};
+    // The anchor belonged to the projection that was just released. Clearing it
+    // here (world exit, dimension suspend, failed activation) means a later
+    // projection edit cannot reuse an anchor from another generation.
+    liveAnchorPublication().clear();
 }
 
 bool resolveTerrainTexture(IClientInstance& client, ProjectionState& state) {
@@ -94,6 +99,13 @@ bool prepareProjectionState(
     state.missingLayers.resize(state.structure->renderBlocks.size(), MissingLayerBoth);
     state.progressCorrect.resize(state.structure->renderBlocks.size(), 0);
     state.progressMaterialTypePresent.resize(state.structure->renderBlocks.size(), 0);
+    state.progressMaterialBaselineValid = state.initialCorrectionScan.complete();
+    // A new structure invalidates any retained per-cell change window. The HUD
+    // key's structure generation also changes, so the next capture is a full
+    // baseline; clearing here keeps memory/indexes scoped to this structure.
+    resetMaterialProgressHistory(
+        state.progressMaterialChanges, state.progressMaterialHistoryBaseRevision,
+        state.progressRevision);
     state.progressErrorKind.resize(state.structure->renderBlocks.size(), 0);
     state.blockActorRendererAvailable.resize(state.structure->renderBlocks.size(), 0);
     // Force the first render pass to build the transformed virtual-world lookup.

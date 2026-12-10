@@ -10,8 +10,11 @@
 
 #include "structure/LayerDisplayTypes.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
+#include <span>
 #include <vector>
 
 class Block;
@@ -42,16 +45,96 @@ struct MaterialProgressKey {
     int           displayLayer{};
     structure::LayerAxis        layerAxis{structure::LayerAxis::Y};
     int rotation{}, mirror{};
+    int offsetX{}, offsetY{}, offsetZ{};
 
     bool operator==(MaterialProgressKey const&) const = default;
 };
 
+struct MaterialProgressChange {
+    std::uint64_t revision{};
+    std::size_t index{};
+    unsigned char before{};
+    unsigned char after{};
+};
+
+// Bound retained per-cell material changes independently of structure size.
+// 8192 changes is roughly 196 KiB and forces a full baseline only when a HUD
+// consumer is older than the retained window.
+inline constexpr std::size_t kMaterialProgressHistoryLimit = 8192;
+
+// Append a change while keeping the history bounded. When the window is full
+// the oldest entries are dropped and the base revision advances so a consumer
+// older than this point must request a full baseline.
+inline void recordMaterialProgressChange(
+    std::vector<MaterialProgressChange>& history,
+    std::uint64_t&                       baseRevision,
+    std::uint64_t                        revision,
+    MaterialProgressChange               change,
+    std::size_t                          limit = kMaterialProgressHistoryLimit
+) noexcept {
+    if (limit == 0) {
+        history.clear();
+        baseRevision = revision;
+        return;
+    }
+    try {
+        if (history.size() >= limit) {
+            history.clear();
+            baseRevision = revision == 0 ? 0 : revision - 1;
+        }
+        history.push_back(change);
+    } catch (...) {
+        // The mask/revision have already advanced. Drop the window and move the
+        // base to this revision so any prior consumer is forced to a full
+        // baseline instead of applying a delta that misses this change.
+        history.clear();
+        baseRevision = revision;
+    }
+}
+
+inline void resetMaterialProgressHistory(
+    std::vector<MaterialProgressChange>& history,
+    std::uint64_t&                       baseRevision,
+    std::uint64_t                        revision
+) noexcept {
+    history.clear();
+    baseRevision = revision;
+}
+
+// An empty vector is a valid delta when only correctness changed. Missing
+// history instead requires a full material-presence baseline.
+[[nodiscard]] inline std::optional<std::vector<MaterialProgressChange>> materialChangesSince(
+    std::span<MaterialProgressChange const> history,
+    std::uint64_t baseRevision, std::uint64_t previousRevision, std::uint64_t currentRevision
+) {
+    if (previousRevision < baseRevision || previousRevision > currentRevision)
+        return std::nullopt;
+    std::vector<MaterialProgressChange> changes;
+    for (auto const& change : history) {
+        if (change.revision > previousRevision && change.revision <= currentRevision)
+            changes.push_back(change);
+    }
+    return changes;
+}
+
 struct MaterialProgressSnapshot {
     MaterialProgressKey                         key;
     std::shared_ptr<structure::LoadedStructure const> structure;
-    // A single compact byte per projected cell, not the full correction mesh.
-    // The background HUD worker does not need the more expensive state snapshot.
+    // A full baseline is captured only when the caller has no usable prior key
+    // or the bounded change history no longer covers it.
     std::vector<unsigned char>                  materialTypePresent;
+    std::vector<MaterialProgressChange>         changes;
+    bool                                        incremental{};
+};
+
+// Value-only copy of the active renderer anchor. Published when a projection is
+// activated and retired when it is released, so a consumer can prove that the
+// anchor belongs to the generation it is about to republish (projection edit).
+struct LiveProjectionAnchor {
+    int           x{};
+    int           y{};
+    int           z{};
+    std::uint64_t structureGeneration{};
 };
 
 // Easy-place support: one locked lookup of the projected virtual world.

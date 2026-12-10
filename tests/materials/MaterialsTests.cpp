@@ -118,6 +118,42 @@ void testState() {
     state.resetWorldSession();check(!state.materialListView(),"world reset retires list");
     check(state.publishMaterialList(fixture(),{64,32,4,std::nullopt},103,"再読込.mcstructure",state.materialListToken()),"new world snapshot");
 }
+void testMultiplierView() {
+    using namespace lholo::ui;
+    using namespace lholo::structure::material_rules;
+    auto& state=StructureUiState::getInstance();state.clearMaterials();
+    check(state.publishMaterialList(fixture(),{64,32,4,std::nullopt},110,"倍率.mcstructure",state.materialListToken()),"multiplier fixture");
+    auto const published=state.materialListView();
+    MaterialsViewState view;
+    view.update(published);
+    check(view.multiplier==1 && view.cached==published,"identity multiplier reuses the published snapshot");
+    check(view.summary.original==184,"unscaled original total");
+    // 128 stone + 32 + 16 + 8 water = 184; x3 = 552.
+    view.multiplier=3;view.update(published);
+    check(view.cached!=published,"scaled view owns its own snapshot");
+    check(view.cached->requirements[0].count==384 && view.summary.original==552,"requirements and totals scale");
+    check(view.cached->available==published->available,"carried counts are not scaled");
+    check(view.cached->shortage(0)==320,"shortage is scaled requirement minus real inventory");
+    check(!view.cached->shortage(3),"unknown carried stays unknown after scaling");
+    // A multiplier change must not retire the session work selection.
+    check(state.setMaterialIgnored(published->scope,published->requirements[1].key,true),"ignore before scaling");
+    auto const ignored=state.materialListView();
+    view.update(ignored);
+    check(view.cached->isIgnored(1),"ignore survives a multiplier change");
+    check(view.summary.excluded==96,"excluded total is scaled too");
+    // A different structure retires the selection, exactly like the unscaled view.
+    check(state.publishMaterialList(fixture(),{64,32,4,std::nullopt},111,"別.mcstructure",state.materialListToken()),"next structure");
+    view.update(state.materialListView());
+    check(view.filter==MaterialFilter::All,"new structure resets the filter");
+    // Rejected edits keep the previous multiplier.
+    view.multiplier=0;view.update(state.materialListView());
+    check(view.cachedMultiplier==1,"an inadmissible multiplier falls back to the identity");
+    view.multiplier=9999;view.update(state.materialListView());
+    check(view.cachedMultiplier==9999 && view.cached->requirements[0].count==128*9999,"maximum multiplier applies");
+    // Leave the shared state exactly as testState() left it: the export fixture
+    // below reads the published snapshot.
+    check(state.publishMaterialList(fixture(),{64,32,4,std::nullopt},103,"再読込.mcstructure",state.materialListToken()),"restore export fixture");
+}
 lholo::io::MaterialExportRequest request() {
     lholo::io::MaterialExportRequest value;
     value.snapshot=StructureUiState::getInstance().materialListView();value.filter=MaterialFilter::All;
@@ -138,6 +174,56 @@ void testExport(std::filesystem::path const& dir) {
     check(bytes.find("\"'=SUM(1,2)\"")!=std::string::npos,"spreadsheet formula escaped");
     check(bytes.find("\"liquid:water|item=\"\t\"minecraft:water\"\t\"\"\t8\t\t\tfalse\t8")!=std::string::npos,"unknown counts empty, not zero");
     check(bytes.find("original_total\t184")!=std::string::npos && bytes.find("generation\t103")!=std::string::npos,"original totals and generation metadata");
+    // JE-compatible bodies route through the same request.format on the real
+    // atomic writer; the body rules themselves are covered by LHoloMaterialJePortTests.
+    for (auto const format : {lholo::io::MaterialExportFormat::JeCsv,lholo::io::MaterialExportFormat::JeJson}) {
+        auto je=request();je.format=format;
+        auto const jePath=dir/(format==lholo::io::MaterialExportFormat::JeCsv?L"je-materials.csv":L"je-materials.json");
+        check(writeMaterialTsv(jePath,je),"JE export writes through the atomic path");
+        auto const jeBytes=read(jePath);
+        if(format==lholo::io::MaterialExportFormat::JeCsv) {
+            check(jeBytes.starts_with("\xEF\xBB\xBFitem,aux,label,total,missing,wrong_block,wrong_state,unknown,available,to_gather\r\n"),
+                "JE CSV header matches the upstream column set");
+            check(jeBytes.find("\"'=SUM(1,2)\"")!=std::string::npos,"JE CSV prefixes the formula label with an apostrophe inside the quoted cell");
+            check(jeBytes.find("\"日本語\t欄\n改行\"\"引用\"\"\"")!=std::string::npos,"JE CSV keeps normal Japanese text and doubles quotes without a guard");
+            check(jeBytes.ends_with("\r\n"),"JE CSV uses CRLF records");
+        } else {
+            check(jeBytes.starts_with("[\n") && jeBytes.ends_with("]\n"),"JE JSON uses the array envelope");
+            check(jeBytes.find("\"label\": \"=SUM(1,2)\"")!=std::string::npos,"JE JSON quotes the formula label");
+            check(jeBytes.find("\"label\": \"日本語欄改行\\\"引用\\\"\"")!=std::string::npos,"JE JSON keeps the original label text");
+            check(jeBytes.find("'=SUM")==std::string::npos,"JE JSON never gains the CSV apostrophe guard");
+            check(jeBytes.find("item\\t")==std::string::npos,"JE JSON leaves no TSV cells");
+        }
+    }
+    // Regression: JE bodies must honour request.filter instead of always
+    // rendering the All selection. The copied snapshot carries the fixture
+    // availability so stone/item_b are short and item_a is met.
+    for (auto const format : {lholo::io::MaterialExportFormat::JeCsv,lholo::io::MaterialExportFormat::JeJson}) {
+        auto base=request();
+        auto snapshot=std::make_shared<MaterialListSnapshot>(*base.snapshot);
+        snapshot->available={64,32,4,std::nullopt};
+        auto shortage=base;shortage.snapshot=snapshot;shortage.format=format;shortage.filter=MaterialFilter::Shortage;
+        auto const shortagePath=dir/(format==lholo::io::MaterialExportFormat::JeCsv?L"je-shortage.csv":L"je-shortage.json");
+        check(writeMaterialTsv(shortagePath,shortage),"JE shortage export writes");
+        auto const shortageBytes=read(shortagePath);
+        check(shortageBytes.find("minecraft:stone")!=std::string::npos && shortageBytes.find("item_b")!=std::string::npos,
+            "JE shortage keeps stone and item_b");
+        check(shortageBytes.find("item_a")==std::string::npos && shortageBytes.find("minecraft:water")==std::string::npos,
+            "JE shortage drops met item_a and unknown water");
+        auto ignoredSnapshot=std::make_shared<MaterialListSnapshot>(*snapshot);
+        ignoredSnapshot->ignored.insert("body:state_a|item=item_a");
+        auto ignored=base;ignored.snapshot=ignoredSnapshot;ignored.format=format;ignored.filter=MaterialFilter::Ignored;
+        auto const ignoredPath=dir/(format==lholo::io::MaterialExportFormat::JeCsv?L"je-ignored.csv":L"je-ignored.json");
+        check(writeMaterialTsv(ignoredPath,ignored),"JE ignored export writes");
+        auto const ignoredBytes=read(ignoredPath);
+        check(ignoredBytes.find("item_a")!=std::string::npos && ignoredBytes.find("minecraft:stone")==std::string::npos
+            && ignoredBytes.find("item_b")==std::string::npos && ignoredBytes.find("minecraft:water")==std::string::npos,
+            "JE ignored exports only the explicitly ignored row");
+        auto all=ignored;all.filter=MaterialFilter::All;
+        auto const allPath=dir/(format==lholo::io::MaterialExportFormat::JeCsv?L"je-all-ignored.csv":L"je-all-ignored.json");
+        check(writeMaterialTsv(allPath,all),"JE all export writes");
+        check(read(allPath).find("item_a")==std::string::npos,"JE default all still excludes ignored rows");
+    }
     MaterialExportJob job;std::atomic_bool release{};auto const owner=std::this_thread::get_id();std::thread::id worker;
     check(job.start(captured,[&](auto const&){worker=std::this_thread::get_id();while(!release.load())std::this_thread::yield();return std::optional{path};}),"start worker");
     check(job.poll().phase==MaterialExportPhase::Saving && !job.start(captured,[](auto const&){return std::optional<std::filesystem::path>{};}),"poll nonblocking and no duplicate job");
@@ -173,7 +259,11 @@ void testUi() {
     MenuModel model;model.hasLoadedStructure=true;model.materialsView=std::make_shared<MaterialsViewState>();
     MenuActions actions;int exports{};actions.ignoreMaterial=[&](auto scope,auto const& key,bool value){check(state.setMaterialIgnored(scope,key,value),"UI ignore connected");};
     actions.clearIgnoredMaterials=[&](auto scope){check(state.clearMaterialIgnored(scope),"UI restore connected");};
-    actions.exportMaterials=[&](auto value){++exports;check(value.snapshot==model.materialList && value.filter==model.materialsView->filter,"UI exports visible captured snapshot");};
+    actions.exportMaterials=[&](auto value){++exports;
+        // The export must describe exactly what the table shows: the view's
+        // scaled snapshot (identical to the publication at multiplier 1).
+        check(value.snapshot==model.materialsView->cached,"UI exports the rendered snapshot");
+        check(value.filter==model.materialsView->filter,"UI exports the visible filter");};
     actions.requestMaterials=[]{};auto const metrics=calculateMetrics(io.DisplaySize,1);applyFluentTheme(metrics);
     bool filePage{};
     auto frame=[&]{model.materialList=state.materialListView();ImGui::NewFrame();ImGui::SetNextWindowPos({10,10});ImGui::SetNextWindowSize({1200,2300});
@@ -181,6 +271,19 @@ void testUi() {
     frame();frame();auto* window=ImGui::FindWindowByName("MaterialsTests");check(window!=nullptr,"UI window");
     auto activate=[&](lholo::i18n::TextKey key){context->NavNextActivateId=window->GetID(lholo::i18n::tr(key));frame();};
     activate(lholo::i18n::TextKey::MaterialsShortage);check(model.materialsView->filter==MaterialFilter::Shortage && model.materialsView->visible.size()==2,"shortage radio real action");
+    auto checkShortage=[&]{std::uint64_t total{};std::size_t kinds{};auto const& snap=*model.materialsView->cached;
+        for(std::size_t i=0;i<snap.requirements.size();++i)if(!snap.isIgnored(i))if(auto n=snap.shortage(i);n&&*n){total=materialSum(total,*n);++kinds;}
+        check(model.materialsView->knownShortage==total&&model.materialsView->shortageKinds==kinds,"visible shortage summary uses actual known, non-ignored inventory");};
+    checkShortage();
+    auto& presentation=*model.materialsView;
+    auto priorRows=presentation.visible;
+    presentation.shortageFirst=true;frame();
+    check(presentation.presentationRows.size()==priorRows.size(),"sort retains all filtered rows");
+    auto const& sorted=presentation.presentationRows;
+    check(sorted.size()<2||presentation.cached->shortage(sorted.front())>=presentation.cached->shortage(sorted.back()),"shortage sort descends");
+    std::snprintf(presentation.search.data(),presentation.search.size(),"no_such_material_fixture");frame();
+    check(presentation.presentationRows.empty()&&presentation.visible==priorRows,"screen search leaves export filter unchanged");
+    presentation.search.fill(0);presentation.shortageFirst=false;frame();
     activate(lholo::i18n::TextKey::MaterialsExport);check(exports==1,"export button real action");
     activate(lholo::i18n::TextKey::MaterialsAll);
     auto* card=ImGui::FindWindowByName("MaterialsTests/##Materials");
@@ -193,6 +296,7 @@ void testUi() {
     auto const rowSeed=ImHashStr(identity.c_str(),0,tableSeed);
     context->NavNextActivateId=ImHashStr("##MaterialIgnored",0,rowSeed);frame();frame();
     check(state.materialListView()->isIgnored(0),"checkbox through production state operation");
+    checkShortage();
     activate(lholo::i18n::TextKey::MaterialsIgnored);check(model.materialsView->visible.size()==1,"ignored filter");
     activate(lholo::i18n::TextKey::MaterialsRestore);frame();check(state.materialListView()->ignored.empty(),"restore button real action");
     model.materialExport.accepting=false;frame();
@@ -206,6 +310,64 @@ void testUi() {
     context->NavNextActivateId=oldCheckbox;frame();frame();check(state.materialListView()->ignored.empty(),"old generation navigation ID cannot ignore a new material");
     auto const rebuilds=model.materialsView->rebuilds;frame();
     check(model.materialsView->rebuilds==rebuilds && model.materialsView->visible.size()==50000 && model.materialsView->drawnRows<100,"50000 rows cached and clipped");
+    // The multiplier input is a real ImGui widget: drive it through the same
+    // production page and verify the committed value reaches the rendered view
+    // and the export request. A rejected value must leave the previous one.
+    check(state.publishMaterialList(fixture(),{64,32,4,std::nullopt},106,"multiplier UI",state.materialListToken()),"multiplier UI fixture");
+    frame();
+    auto* multiplierInput=ImGui::FindWindowByName("MaterialsTests");
+    check(multiplierInput!=nullptr,"multiplier host window");
+    auto const inputId=window->GetID("##MaterialMultiplier");
+    context->NavNextActivateId=inputId;frame();frame();
+    check(ImGui::GetActiveID()==inputId,"multiplier input takes keyboard focus");
+    // Type "3" then Enter: the production handler parses and commits it.
+    io.AddInputCharacter('3');io.AddKeyEvent(ImGuiKey_Enter,true);frame();
+    io.AddKeyEvent(ImGuiKey_Enter,false);frame();frame();
+    check(model.materialsView->multiplier==3,"typed multiplier committed through the real widget");
+    check(model.materialsView->cached && model.materialsView->cached->requirements[0].count==384,
+        "committed multiplier reaches the rendered snapshot");
+    checkShortage();
+    auto const scaledExports=exports;activate(lholo::i18n::TextKey::MaterialsExport);
+    check(exports==scaledExports+1,"export button still works while scaled");
+    // A rejected edit (0) must not change the committed multiplier.
+    context->NavNextActivateId=inputId;frame();frame();
+    io.AddInputCharacter('0');io.AddKeyEvent(ImGuiKey_Enter,true);frame();
+    io.AddKeyEvent(ImGuiKey_Enter,false);frame();frame();
+    check(model.materialsView->multiplier==3,"rejected multiplier keeps the previous value");
+    // The typed text must survive the per-frame page rebuild: type a multi-digit
+    // value one character per frame and commit it with Enter.
+    context->NavNextActivateId=inputId;frame();frame();
+    io.AddInputCharacter('1');frame();
+    io.AddInputCharacter('2');frame();
+    check(std::string_view{model.materialsView->multiplierText.data()}=="12",
+        "multi-digit multiplier text survives the per-frame page rebuild");
+    io.AddKeyEvent(ImGuiKey_Enter,true);frame();
+    io.AddKeyEvent(ImGuiKey_Enter,false);frame();frame();
+    check(model.materialsView->multiplier==12,"multi-digit multiplier committed through the real widget");
+    check(model.materialsView->cached->requirements[0].count==128*12,
+        "multi-digit multiplier reaches the rendered snapshot");
+    // Clicking away (deactivation) also commits, so the field is not an
+    // Enter-only control. Activating another widget moves the focus.
+    context->NavNextActivateId=inputId;frame();frame();
+    io.AddInputCharacter('4');frame();
+    activate(lholo::i18n::TextKey::MaterialsShortage);
+    check(model.materialsView->multiplier==4,"deactivating the field commits the typed multiplier");
+    activate(lholo::i18n::TextKey::MaterialsAll);
+    // The +/- controls use the same admissible range as the text field.
+    auto const stepId=window->GetID("-##MaterialMultiplierStep");
+    context->NavNextActivateId=stepId;frame();frame();
+    check(model.materialsView->multiplier==3,"the minus control steps the multiplier down");
+    auto const plusId=window->GetID("+##MaterialMultiplierStep");
+    context->NavNextActivateId=plusId;frame();frame();
+    check(model.materialsView->multiplier==4,"the plus control steps the multiplier up");
+    // The applied value and its scope are stated on the page, so the multiplier
+    // is never mistaken for also scaling the HUD or the placement report.
+    check(lholo::i18n::tr(lholo::i18n::TextKey::MaterialsMultiplierScopeHud)!=std::string_view{},
+        "the multiplier scope is labelled");
+    check(lholo::i18n::tr(lholo::i18n::TextKey::MaterialsMultiplierScopePlacement)!=std::string_view{},
+        "the placement-report scope is labelled");
+    model.materialsView->multiplier=1;frame();
+    check(model.materialsView->cached->requirements[0].count==128,"returning to 1 restores the unscaled view");
     filePage=true;model.page=MenuPage::Projection;frame();frame();
     ImGuiWindow* fileCard{};for(auto* candidate:context->Windows)if(std::string_view(candidate->Name).find("/##ProjectionFile_")!=std::string_view::npos){fileCard=candidate;break;}
     check(fileCard!=nullptr,"file card");context->NavNextActivateId=fileCard->GetID(lholo::i18n::tr(lholo::i18n::TextKey::MaterialListTitle));frame();
@@ -215,6 +377,6 @@ void testUi() {
 }
 int main(int argc,char** argv) {
     try {lholo::i18n::initLanguageStore();auto dir=std::filesystem::path(argc>1?argv[1]:"build/material-fixtures");std::filesystem::create_directories(dir);
-        testMaterialGrabRules();testState();testExport(dir);testUi();std::printf("Materials tests: %zu checks PASS\n",checks);return 0;
+        testMaterialGrabRules();testState();testMultiplierView();testExport(dir);testUi();std::printf("Materials tests: %zu checks PASS\n",checks);return 0;
     }catch(std::exception const& error){std::fprintf(stderr,"Materials failure after %zu checks: %s\n",checks,error.what());return 1;}
 }

@@ -258,9 +258,15 @@ CorrectionProgressChanges updateCorrectionTracker(ProjectionState& state, BlockS
         };
         auto const classification = classify();
         auto const nextState = classification.correction;
-        if (state.progressMaterialTypePresent[index] != classification.materialPresent) {
-            state.progressMaterialTypePresent[index] = classification.materialPresent;
+        auto const previousMaterial = state.progressMaterialTypePresent[index];
+        auto const materialPresent = classification.materialPresent;
+        if (previousMaterial != materialPresent) {
+            state.progressMaterialTypePresent[index] = materialPresent;
             ++state.progressRevision;
+            recordMaterialProgressChange(
+                state.progressMaterialChanges, state.progressMaterialHistoryBaseRevision,
+                state.progressRevision,
+                {state.progressRevision, index, previousMaterial, materialPresent});
         }
         auto const previousMissingLayers = state.missingLayers[index];
         state.missingLayers[index] = classification.missingLayers;
@@ -299,6 +305,7 @@ CorrectionProgressChanges updateCorrectionTracker(ProjectionState& state, BlockS
             changes.errors = true;
         }
         state.initialCorrectionScan.record(index);
+        if (state.initialCorrectionScan.complete()) state.progressMaterialBaselineValid = true;
         // Store truth even in hidden layers; visibility only affects mesh
         // consumption. Their world events must still maintain total progress.
         auto const stateChanged = state.correctionStates.set(index, nextState);

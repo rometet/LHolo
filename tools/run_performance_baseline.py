@@ -5,11 +5,11 @@ import argparse, csv, hashlib, io, json, os, statistics, subprocess, tarfile, ti
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT.parent / "performance-evidence"
-CL = Path(r"E:\rufu client\.tools\llvm-22.1.8\bin\clang-cl.exe")
+CL = Path(os.environ.get("LHOLO_CLANG_CL", "clang-cl.exe"))
 MSVC = Path(r"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207")
 WINSDK = Path(r"C:\Program Files (x86)\Windows Kits\10")
 SDKVER = "10.0.26100.0"
-GLM = Path(r"C:\Users\missp\Documents\Codex\2026-10-03\task-2\praxis-offline\packages\g\glm\1.0.1\b35502c78b9847ab89a7994a4f750c71\include")
+GLM = Path(os.environ["LHOLO_GLM_INCLUDE"])
 
 def environment():
     env = dict(os.environ)

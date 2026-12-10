@@ -59,7 +59,7 @@ jobs:
           xmake repo -u
 
       - run: |
-          xmake f -a x64 -m release -p windows --target_type=client -y
+          xmake f -a x64 -m release -p windows --target_type=client --native_placement_qa=n --waterlogged_geometry_probe=n -y
 
       - run: |
           xmake -w -y
@@ -113,7 +113,8 @@ jobs:
         with:
           name: ${{ github.event.repository.name }}-${{ github.sha }}-client-windows-x64
           path: |
-            bin/
+            bin/LHolo/
+            !bin/LHolo/**/*.pdb
 
   update-release-notes:
     # Published releases validate the tagged source without replacing accepted assets.

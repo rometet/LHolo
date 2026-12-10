@@ -1,5 +1,7 @@
 # LHolo | 简体中文说明
 
+> **26.60 development candidate (2026-12-10).** The source on this branch is an unreleased Windows x64 client candidate for Minecraft 1.26.60.05, using LeviLamina 26.60.8. See [candidate changes](../RELEASE_CANDIDATE.md). Historical release instructions below refer to previously published packages, not a new download.
+
 [日本語 / 主页](../README.md) · [English](README_EN.md)
 
 **LHolo** 是用于 Minecraft Bedrock Edition（Windows）的客户端结构投影与辅助建造 Mod，基于 [MarmieQi/LHolo](https://github.com/MarmieQi/LHolo)。
@@ -32,7 +34,7 @@
 | 水平移动投影 | `Ctrl + 方向键` |
 | 上下移动投影 | `Shift + ↑ / ↓` |
 | 切换图层 | `Alt + ↑ / ↓` |
-| 沿视线方向移动 | `Alt + 鼠标滚轮` |
+| 沿视线方向移动 | `Alt + 鼠标滚轮`（修饰键可改，默认 Alt） |
 
 进入世界后，在 **「ファイル」（文件）** 页面选择结构文件；在 **「配置」「変形」** 页面调整位置，在 **「検証」「材料」** 页面查看纠错和材料信息。也可以在菜单里切换界面语言和修改快捷键。
 

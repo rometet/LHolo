@@ -4,6 +4,7 @@
 #include "app/AppKernel.h"
 #include "resourcepacks/WorldPackReloadState.h"
 #include "ui/BlockIconRuntime.h"
+#include "structure/ContainerPreview.h"
 
 #include "app/HookLifecycle.h"
 #include "app/InitializationRetention.h"
@@ -20,6 +21,7 @@
 #include "structure/StructureLoader.h"
 #include "sync/client/ClientPacketAdapter.h"
 #include "sync/client/SyncClient.h"
+#include "worldedit/WorldEditRuntime.h"
 
 #include "ll/api/mod/NativeMod.h"
 
@@ -70,8 +72,25 @@ bool AppKernel::enable() {
             logger.error("Failed to install block icon resource lifetime hooks");
             return false;
         }
+        if(!structure::container_preview::install())
+            logger.warn("Native schematic container preview listener unavailable");
         if (!place::installHook()) {
             logger.error("Failed to install required placement hooks");
+            return false;
+        }
+        // Re-enable after a disable must not silently forget the persisted
+        // assisted-placement route: the runtime flags are cleared on disable,
+        // while the desired mode is retained. Restore it only once the hooks it
+        // depends on are installed.
+        place::restoreDesiredPlacementMode();
+        // World editing is a server-authoritative feature, but the executor and
+        // its queue live in this module. install() records the BlockSource owner
+        // thread; without it the owner-thread guard is silently disabled and a
+        // batch could run from a worker thread. It never enables editing: the
+        // policy still refuses every operation unless the server config allows
+        // it.
+        if (!worldedit::install()) {
+            logger.error("Failed to install the world-edit executor");
             return false;
         }
 
@@ -147,7 +166,11 @@ bool AppKernel::disable() {
 
     bool hooksRemoved = true;
     hooksRemoved = input::uninstallMenuInputGuard() && hooksRemoved;
+    hooksRemoved = structure::container_preview::uninstall() && hooksRemoved;
     hooksRemoved = place::uninstallHook() && hooksRemoved;
+    // Drop the world-edit plan, journal and owner thread before the module can
+    // be unloaded, so no queued batch can run against a released BlockSource.
+    worldedit::uninstall();
     hooksRemoved = ui::icons::uninstallHooks() && hooksRemoved;
     hooksRemoved = projection::detail::projectionController().uninstallHooks()
         && hooksRemoved;
