@@ -6,13 +6,15 @@
 namespace lholo::place::detail {
 
 // A multi-packet tick never uses more items than the initially observed
-// stack. If server/local sync updates the stack during a send, use the lower
-// count rather than trusting stale inventory contents.
+// stack in consuming modes. Creative still needs a live nonempty stack but
+// does not consume its count. Keep the submission counter for slot ownership.
+// If local/server sync updates the stack, use the lower count in consuming modes.
 [[nodiscard]] constexpr int burstPacketStackCount(
-    int initialCount, int observedCount, int alreadySent
+    int initialCount, int observedCount, int alreadySent, bool creative = false
 ) noexcept {
-    if (initialCount <= 0 || observedCount <= 0 || alreadySent < 0
-        || alreadySent >= initialCount) return 0;
+    if (initialCount <= 0 || observedCount <= 0 || alreadySent < 0) return 0;
+    if (creative) return observedCount;
+    if (alreadySent >= initialCount) return 0;
     return (std::min)(observedCount, initialCount - alreadySent);
 }
 

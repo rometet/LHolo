@@ -2977,6 +2977,9 @@ void tickEasyPlaceImpl(
     int const maxPerTick = manualPlacement ? 1
         : (multiPlacement ? placementState().easyPlaceMaxPerTick() : 1);
     int sentInTick = 0;
+    // Only the explicit Creative multi burst uses non-consuming budgets.
+    auto const burstGameType = player->getPlayerGameType();
+    bool const creativeBurst = multiPlacement && burstGameType == GameType::Creative;
     // A native result plus exact local world readback permits a bounded
     // prediction chain; this is never a BDS acknowledgement.
     struct LocalSupportProof { BlockPos cell; unsigned int networkId; bool proven; };
@@ -3048,6 +3051,7 @@ void tickEasyPlaceImpl(
                 || &player->getLevel() != burstLevel
                 || player->getDimensionId() != burstDimension
                 || static_cast<std::uint64_t>(player->getRuntimeID()) != burstRuntime) return;
+            if (player->getPlayerGameType() != burstGameType) return;
             if (detail::rotationPlacementBusy(*player)
                 || detail::nativeBuildBusy(*player)) return;
             for (auto const& proof : submittedCells)
@@ -3425,7 +3429,7 @@ void tickEasyPlaceImpl(
     }
     int predictedCount=detail::burstPacketStackCount(
         countAtStart[found.slot],swapCount(*found.item),
-        sentPerSlot[found.slot]);
+        sentPerSlot[found.slot], creativeBurst);
     if (predictedCount==0) {
         telemetry::count(telemetry::Event::CountBudgetZero);
         return;
@@ -3556,7 +3560,7 @@ void tickEasyPlaceImpl(
             liveGhost = projection::queryEasyPlaceColumnCell(*player, placement.cell);
         auto const& held = player->getInventory().getItem(found.slot);
         predictedCount = detail::burstPacketStackCount(countAtStart[found.slot],
-            swapCount(held), sentPerSlot[found.slot]);
+            swapCount(held), sentPerSlot[found.slot], creativeBurst);
         for (auto const& proof : submittedCells)
             if (proof.proven && region.getBlock(proof.cell).mNetworkId != proof.networkId) return;
         // Item type, variant and user data are the observable identity of
@@ -3585,6 +3589,9 @@ void tickEasyPlaceImpl(
     if (trackNativeIdentity
         && static_cast<std::uint64_t>(player->getLevel().getCurrentTick().tickID)
             != burstTickId) return;
+    // A reentrant mode change must never carry a Creative budget into Survival.
+    if (multiPlacement && (client->getLocalPlayer() != player
+        || player->getPlayerGameType() != burstGameType)) return;
     ItemStack packetItem=*found.item;
     if (!nativeCandidate && sentPerSlot[found.slot]>0)
         setBurstPacketItemCount(packetItem,predictedCount);

@@ -167,8 +167,11 @@ struct BlockSource {
     }
 };
 struct Inventory { std::array<ItemStack,36> items{}; ItemStack const& getItem(int i) const { return items.at(i); } };
+enum class GameType { Survival, Creative };
 class Player {
 public:
+    GameType gameType{GameType::Survival};
+    GameType getPlayerGameType() const { return gameType; }
     Vec2 rotation{17,0};
     Vec3 eye{}, view{1,0,0}; float reach=4;
     mutable int viewReads{};
@@ -1225,6 +1228,60 @@ int main() {
                 "far ray locally applied target matches stone");
         reset(player);
     }
+
+    // Creative may repeatedly use the same nonempty item; survival may not.
+    for(bool creative : {false,true}) {
+        reset(player);state.setPlacementMode(PlacementMode::EasyMulti);
+        state.setEasyPlaceMaxPerTick(4);state.setEasyPlaceColumnDepth(4);
+        player.gameType=creative?GameType::Creative:GameType::Survival;
+        useActualRay=true;fixtureFarRay=true;fixtureRealSupportForNative=true;
+        nativeBuildAppliesLocally=true;nativeBuildEmitsPacket=true;
+        nativeBuildPlacedBlock=&stone;
+        player.inventory.items[0]={1,0,1};
+        player.eye={2.5f,67.5f,0.5f};player.view={0,0,1};player.reach=6;
+        for(int z=1;z<=4;++z) projection::candidates.push_back({2,67,z,&stone});
+        player.region.cells[{2,67,5}]=stone;
+        planOutcomes[2]=true;
+        tickEasyPlaceImpl(player);
+        check(nativeSent.size()==(creative?4u:1u) && sent.empty(),
+            "far ray single-item count respects creative vs survival");
+        check(player.inventory.items[0].count==1,"burst does not synthesize inventory count");
+    }
+    // Alternating two single-item hotbar stacks reproduces the reported 2/tick cap.
+    // The old geometry fixture here isolates the count policy from ray selection.
+    for(bool creative : {false,true}) {
+        reset(player);state.setPlacementMode(PlacementMode::EasyMulti);
+        state.setEasyPlaceMaxPerTick(4);state.setEasyPlaceColumnDepth(4);
+        player.gameType=creative?GameType::Creative:GameType::Survival;
+        fixtureRealSupportForNative=true;useActualRay=true;
+        Block alternate{.name="minecraft:polished_blackstone_bricks",
+            .states={},.mNetworkId=22,.material=2};
+        player.inventory.items[0]={1,0,1};player.inventory.items[1]={2,0,1};
+        player.eye={2.5f,67.5f,1.5f};player.view={0,0,1};player.reach=5;
+        for(int y=64;y<=67;++y) {
+            projection::columnBlocks[{2,y,4}]=(y%2==0?&stone:&alternate);
+            player.region.cells[{2,y,5}]=stone;
+        }
+        projection::candidates={{2,67,4,&alternate}};
+        planOutcomes[2]=true;
+        tickEasyPlaceImpl(player);
+        check(nativeSent.size()==(creative?4u:2u) && sent.empty(),
+            "alternating single-item stacks: creative four, survival two");
+    }
+    {
+        reset(player);state.setPlacementMode(PlacementMode::EasyMulti);
+        state.setEasyPlaceMaxPerTick(4);fixtureRealSupportForNative=true;
+        player.gameType=GameType::Creative;player.inventory.items[0]={1,0,1};
+        for(int x=0;x<4;++x) {
+            planOutcomes[x]=true;
+            aimedSequence.push_back(ProjectionTarget{{x,0,0},{x,0,0},1,&stone,
+                {static_cast<float>(x)+.5f,.25f,.5f}});
+        }
+        fixtureAfterNativeBuild=[&]{player.gameType=GameType::Survival;};
+        tickEasyPlaceImpl(player);
+        check(nativeSent.size()==1,"creative to survival mode change aborts burst");
+    }
+    reset(player);
 
     // End-to-end offline scheduler: production ray returns lower Y each time,
     // producer marks it in-flight, and all four use transactions retain X/Z.
