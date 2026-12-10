@@ -1,6 +1,6 @@
 # LHolo — 26.60 source candidate
 
-Status: **unreleased; source review required**. Windows x64 / Minecraft Bedrock 1.26.60.05 / LeviLamina Client 26.60.8. This is not a 26.70 port.
+Status: **v26.60.0-sync-v1-rc.6 release candidate; binary publication pending CI and provenance review**. Windows x64 / Minecraft Bedrock 1.26.60.05 / LeviLamina Client 26.60.8. This is not a 26.70 port.
 
 ## Changes
 
@@ -35,4 +35,6 @@ Local verification: a release-configured DLL built successfully; the production-
 - Local candidate client build and selected regression tests passed. Public GitHub main was unchanged from the candidate parent at audit time.
 - PE x64 debug directory contains a filename-only PDB reference; targeted source and binary scans found no matching private workspace paths, account name, tunnel addresses or common credential patterns. This is a scoped scan, not a guarantee of secret absence.
 - LeviLamina GPL/LGPL texts match the exact upstream v26.60.8 tag. LevelDB and Snappy texts were checked against upstream versions 1.23 and 1.2.2.
-- **Do not release the current DLL under the existing historical version/tag.** Assign a new version, rebuild from the final tagged source, and include full notices and corresponding-source metadata. Hosted CI, binary/source correspondence for all linked dependencies, and real-game verification of the exact release build remain required.
+- **New version v26.60.0-sync-v1-rc.6 is reserved for the current candidate.** Rebuild from the final tagged source, and include full notices and corresponding-source metadata. Hosted CI, binary/source correspondence for all linked dependencies, and real-game verification of the exact release build remain required.
+
+User reported successful real-game 0tick exchange and successful PickBlock after the canonical creative registry fix. This is targeted user acceptance, not comprehensive BDS/server testing.

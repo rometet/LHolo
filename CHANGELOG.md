@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased — 26.60 candidate (2026-12-10)
+## v26.60.0-sync-v1-rc.6 (release candidate) — 26.60 candidate (2026-12-10)
 
 - Promote native Legacy inventory exchange to the normal Easy/EasyMulti path, preserving local verification, ownership guards and the configured placement cap. No QA flag is required.
 

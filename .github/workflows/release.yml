@@ -113,8 +113,8 @@ jobs:
         with:
           name: ${{ github.event.repository.name }}-${{ github.sha }}-client-windows-x64
           path: |
-            bin/
-            !bin/**/*.pdb
+            bin/LHolo/
+            !bin/LHolo/**/*.pdb
 
   update-release-notes:
     # Published releases validate the tagged source without replacing accepted assets.

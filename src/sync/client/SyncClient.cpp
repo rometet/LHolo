@@ -259,7 +259,7 @@ void SyncClient::tick() {
 
 void SyncClient::sendHello() {
     control::Hello hello;
-    hello.clientVersion = "LHolo/26.60.0-sync-v1-rc.5";
+    hello.clientVersion = "LHolo/26.60.0-sync-v1-rc.6";
     hello.protocolMajor = kProtocolMajor;
     hello.protocolMinor = kProtocolMinor;
     // Advertise through the shared capability list so the client and the

@@ -9,7 +9,7 @@ end=source.index('\n}\n}\n\nextern "C" __declspec(dllexport)',start)
 hook=source[start:end]
 queue=source[source.index('bool queueRotationPlacement'):source.rindex('\n}')]
 for name,text in [('Decls',decls),('Hook',hook),('Queue',queue)]: (out/('RotationDelivery'+name+'.inc')).write_text(text,encoding='utf-8')
-cl=Path(r'E:/rufu client/.tools/llvm-22.1.8/bin/clang-cl.exe');vc=Path(r'C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Tools/MSVC/14.44.35207');sdk=Path(r'C:/Program Files (x86)/Windows Kits/10');v='10.0.26100.0'
+cl=Path(os.environ.get('LHOLO_CLANG_CL','clang-cl.exe'));vc=Path(r'C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Tools/MSVC/14.44.35207');sdk=Path(r'C:/Program Files (x86)/Windows Kits/10');v='10.0.26100.0'
 env=dict(os.environ);env['INCLUDE']=';'.join(map(str,[vc/'include']+[sdk/'Include'/v/n for n in ['ucrt','shared','um','winrt']]))
 env['LIB']=';'.join(map(str,[vc/'lib/x64',sdk/'Lib'/v/'ucrt/x64',sdk/'Lib'/v/'um/x64']))
 env['PATH']=str(cl.parent)+';'+str(vc/'bin/HostX64/x64')+';'+env['PATH'];env['TEMP']=str(out);env['TMP']=str(out)

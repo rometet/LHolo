@@ -6,7 +6,7 @@
 #
 # Usage: powershell -NoProfile -ExecutionPolicy Bypass -File tools\Package-SyncRelease.ps1
 param(
-    [string]$Version = '26.60.0-sync-v1-rc.1',
+    [string]$Version = '26.60.0-sync-v1-rc.6',
     [switch]$PackageOnly
 )
 $ErrorActionPreference = 'Stop'
@@ -14,8 +14,7 @@ $root = Split-Path -Parent $PSScriptRoot
 $dist = Join-Path $root 'dist'
 New-Item -ItemType Directory -Force -Path $dist | Out-Null
 
-$toolchain = 'C:\Dev\LL2660Toolchain-20261029\clang+llvm-23.1.4-x86_64-pc-windows-msvc\bin'
-if (Test-Path $toolchain) { $env:PATH = $toolchain + ';' + $env:PATH }
+if ($env:LHOLO_CLANG_CL) { $env:PATH = (Split-Path -Parent $env:LHOLO_CLANG_CL) + ';' + $env:PATH }
 
 function Build-Target([string]$type, [string]$target) {
     Push-Location $root
@@ -41,7 +40,7 @@ function Zip-Folder([string]$folder, [string]$zipName) {
     try {
         $archive = [System.IO.Compression.ZipArchive]::new($stream, [System.IO.Compression.ZipArchiveMode]::Create, $true)
         try {
-            foreach ($file in (Get-ChildItem -LiteralPath $folder -File -Recurse | Sort-Object FullName)) {
+            foreach ($file in (Get-ChildItem -LiteralPath $folder -File -Recurse | Where-Object { $_.Extension -ne '.pdb' } | Sort-Object FullName)) {
                 $relative = $file.FullName.Substring($folder.Length + 1).Replace('\', '/')
                 $entryName = $rootName + '/' + $relative
                 [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(

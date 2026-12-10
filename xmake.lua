@@ -33,6 +33,10 @@ end
 add_repositories("levimc-repo " .. (get_config("levimc_repo") or "https://github.com/LiteLDev/xmake-repo.git"))
 
 add_requires("levilamina 26.60.8", {configs = {target_type = get_config("target_type") or "client"}})
+if (get_config("target_type") or "client") == "client" then
+    add_requires("bedrockdata v26.60.5-client.16")
+    add_requireconfs("**.bedrockdata", {version = "v26.60.5-client.16", override = true})
+end
 add_requires("levibuildscript 0.6.1")
 add_requires("imgui v1.91.9", {configs = {shared = false, win32 = true, dx11 = true, no_demo_windows = true}})
 add_requires("minhook v1.3.4", {configs = {shared = false}})
@@ -156,7 +160,7 @@ target("LHolo")
     add_rules("lholo.i18n.resources")
     add_rules("@levibuildscript/linkrule")
     add_shflags("/PDBALTPATH:LHolo.pdb", {force = true})
-    add_rules("@levibuildscript/modpacker", {modVersion = "26.60.0-sync-v1-rc.5"})
+    add_rules("@levibuildscript/modpacker", {modVersion = "26.60.0-sync-v1-rc.6"})
     add_shflags("/DELAYLOAD:bedrock_runtime.dll", {force = true})
     add_cxflags(
         "/utf-8",

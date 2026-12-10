@@ -1,6 +1,6 @@
 # LHolo
 
-> **26.60 development candidate (2026-12-10).** The source on this branch is an unreleased Windows x64 client candidate for Minecraft 1.26.60.05, using LeviLamina 26.60.8. See [candidate changes](RELEASE_CANDIDATE.md). Historical release instructions below refer to previously published packages, not a new download.
+> **v26.60.0-sync-v1-rc.6 release candidate (2026-12-10).** The source on this branch is an unreleased Windows x64 client candidate for Minecraft 1.26.60.05, using LeviLamina 26.60.8. See [candidate changes](RELEASE_CANDIDATE.md). Historical release instructions below refer to previously published packages, not a new download.
 
 **Minecraft Bedrock Edition 向けの設計図投影・建築支援 Mod**
 
