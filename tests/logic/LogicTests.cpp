@@ -139,6 +139,11 @@ void testEasyPlaceBurstPolicy() {
     LHOLO_CHECK(burstPacketStackCount(4, 0, 1) == 0);
     LHOLO_CHECK(burstPacketStackCount(0, 4, 0) == 0);
     LHOLO_CHECK(burstPacketStackCount(4, 4, -1) == 0);
+    LHOLO_CHECK(burstPacketStackCount(1, 1, 3, true) == 1);
+    LHOLO_CHECK(burstPacketStackCount(1, 1, 3, false) == 0);
+    LHOLO_CHECK(burstPacketStackCount(1, 0, 1, true) == 0);
+    LHOLO_CHECK(burstPacketStackCount(0, 1, 0, true) == 0);
+    LHOLO_CHECK(burstPacketStackCount(1, 1, -1, true) == 0);
     LHOLO_CHECK(burstCanContinue(0, false, false, false, true));
     LHOLO_CHECK(burstCanContinue(1, true, true, true, false));
     LHOLO_CHECK(!burstCanContinue(1, false, true, true, false));
