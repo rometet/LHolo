@@ -86,6 +86,22 @@ void testMaterialGrabRules() {
     check(planGrabBatch({{"a",1}},
         {{2,"a",64}}, {0})[0].amount==1,
         "never exceed one missing item");
+    auto merge=planGrabBatchWithMerges({{"a",80},{"b",8}},
+        {{0,"a",64},{1,"a",32},{2,"b",16}},
+        {{0,0,64,{}},{1,60,64,{0,1}},{2,12,16,{2}}});
+    check(merge.size()==3 && merge[0].destinationSlot==1 && merge[0].amount==4
+        && merge[0].beforeCount==60 && merge[1].destinationSlot==2 && merge[1].amount==4
+        && merge[2].destinationSlot==0 && merge[2].amount==32,
+        "merge existing stacks before allocating empty slots; one source per request");
+    auto full=planGrabBatchWithMerges({{"a",32}},{{0,"a",64}},
+        {{0,63,64,{0}},{1,20,64,{}},{2,64,64,{0}}});
+    check(full.size()==1 && full[0].amount==1 && full[0].destinationSlot==0,
+        "full inventory still fills compatible partial stacks only");
+    check(planGrabBatchWithMerges({{"a",3}},{{0,"a",64}},
+        {{1,5,64,{}}}).empty(),"incompatible metadata never merges");
+    check(grabReceiptCountMatches(60,4,64) && !grabReceiptCountMatches(60,4,4)
+        && !grabReceiptCountMatches(60,4,63) && !grabReceiptCountMatches(250,10,4),
+        "acknowledgement must report final total, not transfer delta");
 
 }
 void testState() {
