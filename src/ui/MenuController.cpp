@@ -467,7 +467,7 @@ void applyStructureMenuModel(MenuModel const& model, float effectiveUiScale) {
     changed = uiState().setProjectionOffsetWheelEnabled(
         model.projectionOffsetWheelEnabled) || changed;
     changed = uiState().setProjectionOffsetModifiers(
-        static_cast<unsigned int>(std::clamp(model.projectionOffsetModifiers, 1, 7))) || changed;
+        static_cast<unsigned int>(std::clamp(model.projectionOffsetModifiers, 0, 7))) || changed;
     if (structure::materialHudEnabled() != model.materialHudEnabled) {
         structure::setMaterialHudEnabled(model.materialHudEnabled);
         changed = true;

@@ -5,6 +5,7 @@
 #include "ui/HotkeyFormat.h"
 #include "ui/FileDialog.h"
 #include "i18n/LanguageStore.h"
+#include "i18n/Translator.h"
 #include "overlay/ImGuiFrameRecovery.h"
 #include "overlay/OverlayFonts.h"
 #include "structure/StructureUiState.h"
@@ -1543,7 +1544,7 @@ void testFeatureHotkeyControls() {
                     +" + Right Click",
             "the grab gesture name follows the selected chord");
     }
-    check(grabGestureIndex(0)==1&&grabGestureIndex(9)==1,
+    check(grabGestureIndex(0)==7&&grabGestureIndex(9)==1,
         "an unsupported grab modifier falls back to the Alt default");
     check(kGrabGestureMasks.size()==kGrabGestureLabels.size(),
         "every grab modifier has exactly one list label");
@@ -1552,9 +1553,13 @@ void testFeatureHotkeyControls() {
             "every grab modifier mask keeps its list position");
     }
     for(unsigned int const mask:kWheelGestureMasks){
-        check((mask&kHotkeyModifierAlt)!=0,"every offered wheel chord keeps Alt mandatory");
+        check(mask==0||(mask&kHotkeyModifierAlt)!=0,"every enabled wheel chord keeps Alt mandatory");
     }
-    check(kWheelGestureMasks.size()==4,"all four Alt-bearing wheel chords stay offered");
+    check(kWheelGestureMasks.size()==5 && kWheelGestureMasks.back()==0,"all four Alt-bearing wheel chords plus disabled are offered");
+    check(grabGestureDisplay(0)==lholo::i18n::tr(lholo::i18n::TextKey::KeyNotSet),"disabled grab has no right-click binding");
+    model.projectionOffsetModifiers=0;
+    check(wheelGestureDisplay(model)==lholo::i18n::tr(lholo::i18n::TextKey::KeyNotSet),"disabled wheel has no binding");
+    model.projectionOffsetModifiers=2;
 
     // ---- narrow screens keep the page usable -------------------------------
     for(auto const& viewportCase:viewports){

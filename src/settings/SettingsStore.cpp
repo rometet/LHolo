@@ -41,6 +41,7 @@ T valueWithLegacyKey(nlohmann::json const& json, char const* currentKey, char co
 int normalizeProjectionOffsetModifiers(int value) {
     // Alt (bit 2) is mandatory: Ctrl-only/Shift-only would claim the wheel
     // while sprinting/sneaking. Invalid masks fall back to the Alt default.
+    if (value == 0) return 0; // Explicitly disabled gesture.
     value = std::clamp(value, 1, 7);
     return (value & 2) != 0 ? value : 2;
 }
@@ -150,7 +151,7 @@ bool loadSettingsFile(std::filesystem::path const& path, Settings& out) {
     if (auto found=json.find("clientOnlyGrabModifiers");
         found!=json.end() && found->is_number_integer()) {
         const int value=found->get<int>();
-        if(value>=1 && value<=7)parsed.clientOnlyGrabModifiers=value;
+        if(value>=0 && value<=7)parsed.clientOnlyGrabModifiers=value;
     }
     parsed.clientOnlyGrabConfigured = false;
     if (auto const value=json.find("clientOnlyGrabEnabled");
@@ -273,7 +274,7 @@ bool loadSettingsFile(std::filesystem::path const& path, Settings& out) {
         auto const value = offsetModifiers->get<int>();
         // Alt (2) is mandatory: Ctrl-only/Shift-only would claim the wheel
         // during sprint/sneak. Anything else keeps the previous/default Alt.
-        if (value >= 1 && value <= 7 && (value & 2) != 0) {
+        if (value == 0 || (value >= 1 && value <= 7 && (value & 2) != 0)) {
             parsed.projectionOffsetModifiers = value;
         }
     }

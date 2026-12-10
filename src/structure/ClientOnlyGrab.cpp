@@ -671,7 +671,7 @@ int clientOnlyGrabModifiers() noexcept {
 }
 bool clientOnlyGrabChordPressed() noexcept { return chordPressed(); }
 void setClientOnlyGrabModifiers(int modifiers) {
-    if(modifiers<1 || modifiers>kSupportedModifiers)modifiers=2;
+    if(modifiers<0 || modifiers>kSupportedModifiers)modifiers=2;
     const int previous=grabModifiers.exchange(modifiers,std::memory_order_acq_rel);
     if(previous!=modifiers)closeSession();
 }

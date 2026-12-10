@@ -405,6 +405,7 @@ bool StructureUiState::setProjectionOffsetModifiers(unsigned int modifiers) {
     // sprinting or sneaking and silently stop hotbar scrolling. The UI only
     // offers Alt-containing chords; this also normalizes old/hand-edited
     // configs to the safe default instead of arming them.
+    if (modifiers == 0) return updateRelaxed(mProjectionOffsetModifiers, 0u);
     if ((modifiers & lholo::ui::kHotkeyModifierAlt) == 0) {
         modifiers = lholo::ui::kHotkeyModifierAlt;
     }
@@ -416,8 +417,9 @@ bool StructureUiState::projectionOffsetModifiersHeld() const {
     // Exact match: an extra held modifier means the user is performing a
     // different chord, so the wheel is left to Minecraft instead of being
     // claimed by a partially matching gesture.
-    return projectionOffsetWheelEnabled()
-        && currentHotkeyModifiers() == projectionOffsetModifiers();
+    auto const configured = projectionOffsetModifiers();
+    return projectionOffsetWheelEnabled() && configured != 0
+        && currentHotkeyModifiers() == configured;
 }
 
 bool StructureUiState::releaseHotkeysForKey(unsigned int key, std::uint64_t now) {
