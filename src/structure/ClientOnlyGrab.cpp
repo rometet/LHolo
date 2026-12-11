@@ -23,6 +23,7 @@
 #include "mc/client/network/ClientNetworkHandler.h"
 #include "mc/world/actor/player/Inventory.h"
 #include "mc/world/item/ItemStack.h"
+#include "mc/world/item/Item.h"
 #include "mc/world/item/NetworkItemStackDescriptor.h"
 #include "mc/world/level/Level.h"
 #include "mc/world/level/BlockSource.h"
@@ -107,14 +108,26 @@ SilentSession sess;
 
 // A name is not stack identity: distinguish aux, block variants, custom data,
 // enchantments and container contents using Bedrock's own descriptor encoding.
-bool sameGrabIdentity(NetworkItemStackDescriptor const& a, NetworkItemStackDescriptor const& b) {
+bool sameGrabIdentity(NetworkItemStackDescriptor const& a, ItemStack const& held) {
+    NetworkItemStackDescriptor b(held);
     if(!a.mImpl || !b.mImpl || !a.mImpl->isValid() || !b.mImpl->isValid()
         || a.mImpl->getType()!=ItemDescriptor::InternalType::Default
         || b.mImpl->getType()!=ItemDescriptor::InternalType::Default) return false;
     auto const ai=a.mImpl->getItem(), bi=b.mImpl->getItem();
-    return ai.mItem && ai.mItem==bi.mItem && ai.mAuxValue==bi.mAuxValue
-        && a.mBlockRuntimeId==b.mBlockRuntimeId
-        && a.mUserDataBuffer.get()==b.mUserDataBuffer.get();
+    if(!ai.mItem || ai.mItem!=bi.mItem || ai.mAuxValue!=bi.mAuxValue
+        || !grabUserDataEquivalent(a.mUserDataBuffer.get(),b.mUserDataBuffer.get()))return false;
+    if(a.mBlockRuntimeId==b.mBlockRuntimeId)return true;
+    // Ordinary inventory block descriptors can use the default block runtime
+    // permutation or zero. Only relax that representation for plain data,
+    // after verifying native item/aux compatibility and stackability.
+    if(!plainGrabUserData(a.mUserDataBuffer.get()) || !plainGrabUserData(b.mUserDataBuffer.get())
+        || held.mUserData || !held.mCanPlaceOn.empty() || !held.mCanDestroy.empty())return false;
+    ItemStack neutral{};
+    neutral.reinit(*ai.mItem,1,ai.mAuxValue);
+    if(neutral.isNull() || !held.matchesItem(neutral) || !held.isStackable(neutral))return false;
+    NetworkItemStackDescriptor canonical(neutral);
+    return (a.mBlockRuntimeId==0 || a.mBlockRuntimeId==canonical.mBlockRuntimeId)
+        && (b.mBlockRuntimeId==0 || b.mBlockRuntimeId==canonical.mBlockRuntimeId);
 }
 bool positiveGrabNetId(ItemStackNetIdVariant const& id) {
     auto const* server=std::get_if<ItemStackNetId>(&id.mVariant.get());
@@ -532,18 +545,24 @@ bool submitBatch(LocalPlayer& player) {
             int const count=static_cast<int>(held.mCount);
             int const capacity=static_cast<int>(held.getMaxStackSize());
             if(count<=0 || count>=capacity || !positiveGrabNetId(held.mNetIdVariant.get()))continue;
-            NetworkItemStackDescriptor live(held);
             GrabBatchDestination destination{i,count,capacity,{}};
             for(auto const& source:sess.slots)
                 if(source.descriptor && source.id==held.getTypeName()
-                    && sameGrabIdentity(*source.descriptor,live))
+                    && sameGrabIdentity(*source.descriptor,held))
                     destination.compatibleSources.push_back(source.index);
             if(!destination.compatibleSources.empty())destinations.push_back(std::move(destination));
         }
         std::vector<GrabBatchSource> sources;
         sources.reserve(sess.slots.size());
-        for(auto const& source:sess.slots)
-            sources.push_back({source.index,source.id,source.amount});
+        for(auto const& source:sess.slots) {
+            int maxStack=64;
+            if(source.descriptor && source.descriptor->mImpl && source.descriptor->mImpl->isValid()
+                && source.descriptor->mImpl->getType()==ItemDescriptor::InternalType::Default) {
+                auto const entry=source.descriptor->mImpl->getItem();
+                if(entry.mItem)maxStack=entry.mItem->getMaxStackSize(*source.descriptor);
+            }
+            sources.push_back({source.index,source.id,source.amount,maxStack});
+        }
         plan=planGrabBatchWithMerges(std::move(budget),sources,destinations,
             std::min(kBatchActions,
                 static_cast<std::size_t>(kMaxRequestsPerActivation-sess.successfulRequests)));
@@ -561,6 +580,9 @@ bool submitBatch(LocalPlayer& player) {
             selectedSources.push_back(*it);
         }
         sourceName=sess.sourceName;
+        int merges=0;
+        for(auto const& move:plan)if(move.beforeCount>0)++merges;
+        log("BATCH_PLAN_MERGES",merges,static_cast<int>(plan.size()));
         sess.batch.clear();
         for(std::size_t i=0;i<plan.size();++i)
             sess.batch.push_back({
@@ -654,8 +676,7 @@ LL_TYPE_INSTANCE_HOOK(SilentTickHook,ll::memory::HookPriority::Low,
                 auto const& existing=inventory.getItem(move.destinationSlot);
                 if(move.beforeCount>0) {
                     if(existing.isNull() || !move.descriptor) {conflicted=true;break;}
-                    NetworkItemStackDescriptor live(existing);
-                    if(!sameGrabIdentity(*move.descriptor,live)) {conflicted=true;break;}
+                    if(!sameGrabIdentity(*move.descriptor,existing)) {conflicted=true;break;}
                     int const count=static_cast<int>(existing.mCount);
                     if(!move.approvedNetId || !grabReceiptCountMatches(move.beforeCount,move.amount,move.approvedAmount)) {
                         complete=false;continue;

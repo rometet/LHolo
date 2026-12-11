@@ -813,6 +813,39 @@ void reset(Player& p) {
 #include "EasyMultiZeroSwapChecks.h"
 int main() {
     Player player;Block stone;reset(player);
+    // Protected utility names win even when the SDK's generic flags miss them.
+    {
+        reset(player);
+        for(int i=0;i<9;++i)player.inventory.items[i]={i+1,0,64};
+        player.inventory.items[0].itemName="minecraft:firework_rocket";
+        check(chooseHotbarSwapTarget(player,false)==1 && chooseHotbarSwapTarget(player,true)!=0,
+            "full bar never evicts selected rocket in either exchange policy");
+        for(int i=1;i<9;++i)player.inventory.items[i].nonBuildingItem=true;
+        check(chooseHotbarSwapTarget(player,false)==-1 && chooseHotbarSwapTarget(player,true)==-1,
+            "all utility bar refuses exchange rather than evicting tools");
+        player.inventory.items[5]={};
+        check(chooseHotbarSwapTarget(player,false)==5,"empty slot remains eligible");
+    }
+    for(uchar sf=0;sf<6;++sf) {
+        reset(player);
+        int const bit=detail::glowLichenSupportBit(sf);
+        Block lichen{.name="minecraft:glow_lichen",.states={{"multi_face_direction_bits",std::to_string(bit)}},.mNetworkId=2};
+        suppliedPrediction=&lichen;
+        auto at=neighborOf({},sf);
+        player.region.cells[at]=stone;
+        ProjectionTarget target;
+        check(resolveOrientedPlacementActual(player,player.region,makePlacementContext({.5f,.5f,.5f}, {},4),{},lichen,0,&lichen,target)
+            && target.at==at && target.face==oppositeFace(sf),"lichen face matches real support");
+        Block expected=lichen;expected.states["multi_face_direction_bits"]=std::to_string(bit|detail::glowLichenSupportBit(oppositeFace(sf)));
+        player.region.cells[{}]=lichen;
+        player.region.cells[neighborOf({},oppositeFace(sf))]=stone;
+        suppliedPrediction=&expected;
+        check(resolveOrientedPlacementActual(player,player.region,makePlacementContext({.5f,.5f,.5f}, {},4),{},expected,0,&lichen,target)
+            && target.face==sf,"add a missing face without removing existing faces");
+        check(!canAddGlowLichenFace(stone,expected) && !canAddGlowLichenFace(expected,expected),
+            "lichen cannot replace foreign or complete block");
+    }
+    reset(player);
     // Native predictor boundary inputs, all support faces and +/-section edges.
     // A matching predictor output is SUPPLIED, not claimed to be engine-proven.
     for(auto cell:{BlockPos{-17,64,16},BlockPos{16,-4,-17}}) for(uchar sf=0;sf<6;++sf) {

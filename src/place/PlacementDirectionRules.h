@@ -67,6 +67,37 @@ inline constexpr bool isTrapdoor(std::string_view name) noexcept {
 inline constexpr bool suppressRepeatedTrapdoorUse(bool assisted,bool freshPress,bool owned,bool recent,std::string_view name) noexcept {
     return assisted && !freshPress && !owned && recent && isTrapdoor(name);
 }
+// Bedrock multiface bits use a different ordering than Facing::Name.
+inline constexpr int glowLichenMask(std::string_view s) noexcept {
+    if(s.empty() || s.size()>2)return -1;
+    int n=0;
+    for(char c:s) {if(c<'0'||c>'9')return -1;n=n*10+c-'0';}
+    if(n>63)return -1;
+    // The stored zero permutation renders all six faces.
+    return n==0?63:n;
+}
+inline constexpr int glowLichenSupportBit(unsigned face) noexcept {
+    constexpr int bits[]{1,2,16,4,8,32};
+    return face<6?bits[face]:0;
+}
+inline constexpr bool glowLichenNeedsFace(int current,int expected) noexcept {
+    return current>=0 && expected>0 && expected<=63
+        && (current&~expected)==0 && current!=expected;
+}
+inline constexpr bool glowLichenNextFaceMatches(int current,int expected,int predicted,unsigned supportFace) noexcept {
+    int const bit=glowLichenSupportBit(supportFace);
+    return glowLichenNeedsFace(current,expected) && bit!=0
+        && (expected&bit)!=0 && (current&bit)==0 && predicted==(current|bit);
+}
+inline constexpr bool isProtectedUtilityName(std::string_view name) noexcept {
+    return name=="minecraft:firework_rocket" || name=="minecraft:fireworks"
+        || name=="minecraft:elytra" || name=="minecraft:ender_pearl"
+        || name=="minecraft:shield" || name=="minecraft:bow"
+        || name=="minecraft:crossbow" || name=="minecraft:trident"
+        || name=="minecraft:fishing_rod" || name=="minecraft:flint_and_steel"
+        || name=="minecraft:shears" || name=="minecraft:totem_of_undying"
+        || name=="minecraft:spyglass" || name=="minecraft:brush";
+}
 inline constexpr bool isEnvironmentOnlyPlacementBlock(std::string_view name) {
     return name == "minecraft:redstone_wire"
         || name == "minecraft:trip_wire"

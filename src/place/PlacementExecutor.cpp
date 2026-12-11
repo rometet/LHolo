@@ -232,6 +232,8 @@ bool matchesPlacementItem(ItemStack const& held, Block const& ghost,
     ItemStack const& exactWant, ItemStack const& neutralWant) {
     if (ghost.getTypeName() == "minecraft:sticky_piston")
         return matchesStickyPistonInventoryName(held, ghost);
+    if (ghost.getTypeName()=="minecraft:glow_lichen")
+        return !held.isNull() && held.getTypeName()=="minecraft:glow_lichen";
     return !held.isNull() &&
         ((!exactWant.isNull() && held.getIdAux() == exactWant.getIdAux()) ||
          (!neutralWant.isNull() && held.getIdAux() == neutralWant.getIdAux()));
@@ -294,10 +296,10 @@ ItemFind findItemSlot(Player& player, Block const& block) {
     // Sticky pistons must not accidentally match an ordinary piston through a
     // runtime combined-ID collision or a bad block->item conversion. Resolve
     // the one exact canonical vanilla name, preferring the hotbar.
-    if (block.getTypeName() == "minecraft:sticky_piston") {
+    if (block.getTypeName() == "minecraft:sticky_piston" || block.getTypeName()=="minecraft:glow_lichen") {
         for (int slot = 0; slot < kInventorySlots; ++slot) {
             auto const& item = inventory.getItem(slot);
-            if (matchesStickyPistonInventoryName(item, block)) return {slot, &item};
+            if (matchesPlacementItem(item, block, exactWant, neutralWant)) return {slot, &item};
         }
         return {-1, nullptr};
     }
@@ -373,11 +375,11 @@ ItemFind findItemSlot(InventorySnapshot const& snapshot, Block const& block,
 
     // Range placement uses the same canonical sticky-piston identity as
     // single-cell Easy Place. Do not accept an ordinary piston by ID accident.
-    if (block.getTypeName() == "minecraft:sticky_piston") {
+    if (block.getTypeName() == "minecraft:sticky_piston" || block.getTypeName()=="minecraft:glow_lichen") {
         ItemFind best{-1, nullptr};
         for (auto const& [key, candidate] : snapshot) {
             (void)key;
-            if (candidate.item && matchesStickyPistonInventoryName(*candidate.item, block)
+            if (candidate.item && matchesPlacementItem(*candidate.item, block, exactWant, neutralWant)
                 && (best.slot < 0 || candidate.slot < best.slot)) best = candidate;
         }
         return best;
@@ -475,6 +477,7 @@ int hotbarCopyCount(Player& player, ItemStack const& item) {
 // (falls back to the old held-slot behaviour) rather than guessed as evictable.
 bool isNonBuildingHotbarItem(ItemStack const& item) {
     if (item.isNull()) return true;
+    if(detail::isProtectedUtilityName(item.getTypeName()))return true;
     auto const descriptor = item.getDescriptor();
     if (descriptor.getBlock()) return false;
     Item const* const definition = descriptor.getItem();
@@ -510,13 +513,17 @@ int chooseHotbarSwapTarget(Player& player, bool preferRecentFreeSlot) {
     for (int slot = 0; slot < kHotbarSlots; ++slot) {
         if (inventory.getItem(slot).isNull()) return slot;
     }
-    if (!preferRecentFreeSlot) return selected;
+    if (!preferRecentFreeSlot) {
+        // Preserve the established selected-slot route when it is safe.
+        if(selected>=0 && selected<kHotbarSlots && !isNonBuildingHotbarItem(inventory.getItem(selected)))return selected;
+        for(int slot=0;slot<kHotbarSlots;++slot)
+            if(!isNonBuildingHotbarItem(inventory.getItem(slot)))return slot;
+        return -1;
+    }
     int losslessSlot = -1;
     int otherSlot = -1;
-    int duplicateToolSlot = -1;
     std::uint64_t losslessUsed = 0;
     std::uint64_t otherUsed = 0;
-    std::uint64_t duplicateToolUsed = 0;
     for (int slot = 0; slot < kHotbarSlots; ++slot) {
         if (slot == selected) continue;
         auto const& item = inventory.getItem(slot);
@@ -533,19 +540,11 @@ int chooseHotbarSwapTarget(Player& player, bool preferRecentFreeSlot) {
                 otherSlot = slot;
                 otherUsed = used;
             }
-        } else if (duplicate) {
-            // Only a duplicated tool is lossless enough to evict; a unique tool
-            // is never preferred over the held building stack.
-            if (duplicateToolSlot < 0 || used < duplicateToolUsed) {
-                duplicateToolSlot = slot;
-                duplicateToolUsed = used;
-            }
         }
     }
     if (losslessSlot >= 0) return losslessSlot;
     if (otherSlot >= 0) return otherSlot;
-    if (duplicateToolSlot >= 0) return duplicateToolSlot;
-    return selected;
+    return selected>=0 && selected<kHotbarSlots && !isNonBuildingHotbarItem(inventory.getItem(selected)) ? selected : -1;
 }
 
 // As soon as a server-synchronized transfer is sent to a spare empty hotbar
@@ -966,6 +965,20 @@ ProjectionTarget selectPlacementTarget(BlockSource& region, BlockPos const& cell
 // Shared by the full placement predictor below. For a placed top cell, its
 // non-connection states must still match before it can anchor a column.
 bool manualSerializedPlacementMatches(Block const& predicted, Block const& ghost);
+std::string serializedState(Block const& block, char const* key);
+
+// Only glow lichen can be extended in an occupied destination. A foreign
+// block or a lichen with extra unwanted faces is never replaced.
+int currentGlowLichenMask(Block const& live) {
+    if(live.isAir())return 0;
+    if(live.getTypeName()!="minecraft:glow_lichen")return -1;
+    return detail::glowLichenMask(serializedState(live,"multi_face_direction_bits"));
+}
+bool canAddGlowLichenFace(Block const& live,Block const& ghost) {
+    return ghost.getTypeName()=="minecraft:glow_lichen" &&
+        detail::glowLichenNeedsFace(currentGlowLichenMask(live),
+            detail::glowLichenMask(serializedState(ghost,"multi_face_direction_bits")));
+}
 
 // Voxel raycast (Amanatides & Woo) against the real world plus the projection's
 // virtual grid. The vanilla crosshair hit result never sees LHolo's drawn ghost
@@ -1106,6 +1119,12 @@ std::optional<ProjectionTarget> findProjectionTarget(
 
         BlockPos const cell{x, y, z};
         if (!region.getBlock(cell).isAir()) {
+            if(!pickMode && cell!=originCell && region.getBlock(cell).getTypeName()=="minecraft:glow_lichen") {
+                auto const ghost=projection::queryProjection(player,cell);
+                if(ghost.block && canAddGlowLichenFace(region.getBlock(cell),*ghost.block)
+                    && !recentlyPlaced(cell,GetTickCount64()))
+                    return selectPlacementTarget(region,cell,dir,ghost.block);
+            }
             if (farRay) break;
             // A real block blocks the ray. Placing into the camera-side cell
             // (the vanilla placement position) fills an adjacent ghost. Never
@@ -1436,7 +1455,18 @@ detail::PlacementDispatchResult placeBlock(LocalPlayer& player, ProjectionTarget
         return detail::PlacementDispatchResult::Rejected;
     }
     auto& region = player.getDimensionBlockSource();
-    if (!region.getBlock(target.cell).isAir()) return detail::PlacementDispatchResult::Rejected;
+    if (!region.getBlock(target.cell).isAir()
+        && (!target.block || !canAddGlowLichenFace(region.getBlock(target.cell),*target.block)))
+        return detail::PlacementDispatchResult::Rejected;
+    if(target.block && target.block->getTypeName()=="minecraft:glow_lichen") {
+        auto const current=currentGlowLichenMask(region.getBlock(target.cell));
+        auto const expected=detail::glowLichenMask(serializedState(*target.block,"multi_face_direction_bits"));
+        auto const bit=detail::glowLichenSupportBit(oppositeFace(target.face));
+        if(!detail::glowLichenNeedsFace(current,expected) || target.at==target.cell
+            || neighborOf(target.at,target.face)!=target.cell
+            || region.getBlock(target.at).isAir() || !(expected&bit) || (current&bit))
+            return detail::PlacementDispatchResult::Rejected;
+    }
 
     // One native dispatch engine for Manual, ordinary Easy, EasyMulti and
     // Range. In the normal build the route is a property of the target and the
@@ -1870,6 +1900,7 @@ bool isFastOpaquePlacementCandidate(Block const& ghost) {
 bool isDoubleSlab(Block const& block);
 bool canNativeBurstPlace(ProjectionTarget const& target) {
     if (!target.block) return false;
+    if(target.block->getTypeName()=="minecraft:glow_lichen")return false;
     if (isFastOpaquePlacementCandidate(*target.block)) return true;
     if (target.orientationClass == detail::NativeOrientationClass::Stable
         && !target.interactionRotation && !target.requireNativeRotationSync
@@ -2040,7 +2071,39 @@ bool resolveOrientedPlacement(
     out.orientationClass = detail::NativeOrientationClass::NoLegalCandidate;
     out.itemSpecificPrediction = itemBlock != nullptr;
     // Reject stale projection targets before any orientation search.
-    if (!region.getBlock(cell).isAir()) return false;
+    bool const lichen=ghost.getTypeName()=="minecraft:glow_lichen";
+    if (!region.getBlock(cell).isAir() && !canAddGlowLichenFace(region.getBlock(cell),ghost)) return false;
+    if(lichen) {
+        int const current=currentGlowLichenMask(region.getBlock(cell));
+        int const expected=detail::glowLichenMask(serializedState(ghost,"multi_face_direction_bits"));
+        if(!detail::glowLichenNeedsFace(current,expected))return false;
+        // One missing face per action, verified by the genuine native predictor.
+        // This is a dedicated non-burst route, not a change to rotation delivery.
+        for(uchar sf=0;sf<6;++sf) {
+            int const bit=detail::glowLichenSupportBit(sf);
+            if(!(expected&bit)||(current&bit))continue;
+            auto const at=neighborOf(cell,sf);
+            if(region.getBlock(at).isAir() || region.getBlock(at).getBlockType().isInteractiveBlock())continue;
+            uchar const face=oppositeFace(sf);
+            bool matched=false;
+            forEachClickCandidate(cell,sf,[&](Vec3 const& clickPos){
+                if(matched || !isWithinPlacementReach(context,clickPos)
+                    || !placementPathVisible(region,context.eye,clickPos,cell,at))return;
+                Vec3 const relative{clickPos.x-at.x,clickPos.y-at.y,clickPos.z-at.z};
+                auto const& source=itemBlock?*itemBlock:ghost;
+                auto const& predicted=source.getBlockType().getPlacementBlock(player,cell,face,relative,itemAux);
+                if(predicted.getTypeName()!="minecraft:glow_lichen"
+                    || !detail::glowLichenNextFaceMatches(current,expected,
+                        detail::glowLichenMask(serializedState(predicted,"multi_face_direction_bits")),sf))return;
+                out=ProjectionTarget{cell,at,face,&ghost,clickPos};
+                out.orientationClass=detail::NativeOrientationClass::Stable;
+                out.itemSpecificPrediction=itemBlock!=nullptr;
+                matched=true;
+            });
+            if(matched)return true;
+        }
+        return false;
+    }
 
     Block const* expectedDoorUpper = nullptr;
     bool const   isDoor = isTwoBlockDoor(ghost);
@@ -2504,6 +2567,7 @@ void tickRangePlaceImpl(LocalPlayer& player, PlacementContext const& placementCo
             if (!canSendAnotherInventorySwap(player, now,/*trustTargetAfterImage=*/false)) continue;
             auto& inventory = player.getInventory();
             int const hotbarSlot = chooseHotbarSwapTarget(player,/*preferRecentFreeSlot=*/false);
+            if(hotbarSlot<0)continue;
             auto const& toItem = inventory.getItem(hotbarSlot);
             auto const receipt=makeSwapReceipt(found.slot,hotbarSlot,*found.item,toItem,now);
             if (!sendInventorySwap(found.slot, hotbarSlot, *found.item, toItem)) {
@@ -2647,6 +2711,7 @@ AimPrepare prepareOrdinaryAimSelection(LocalPlayer& player, ProjectionTarget con
         }
         auto& inventory = player.getInventory();
         int const hotbarSlot = chooseHotbarSwapTarget(player, /*preferRecentFreeSlot=*/true);
+        if(hotbarSlot<0)return finish(AimPrepare::TickConsumed);
         bool const nativeEnabled = detail::native_inventory_swap::nativeSwapEnabled(player);
         if (nativeEnabled) {
             // Native Legacy swap runs on the first eligible aim tick; its
@@ -3184,7 +3249,8 @@ void tickEasyPlaceImpl(
     // Set when this call performed a completed native exchange; the checks
     // outside the 1..4 burst then belong to the arriving stack instead.
     bool nativeExchangeThisCall = false;
-    if (trackNativeIdentity && found.slot >= kHotbarSlots) {
+    if (trackNativeIdentity && found.slot >= kHotbarSlots
+        && target->block->getTypeName()!="minecraft:glow_lichen") {
         // Only a locally verifiable native candidate can spend a zero-tick
         // exchange. A failed/ambiguous native attempt must never fall through
         // to the conventional NormalTransaction path.
@@ -3210,7 +3276,8 @@ void tickEasyPlaceImpl(
                 if (!sentPerSlot[slot] && inv.getItem(slot).isNull()) { destination = slot; break; }
             if (destination < 0)
                 for (int slot = 0; slot < kHotbarSlots; ++slot)
-                    if (!sentPerSlot[slot] && slot != player->getSelectedItemSlot()) {
+                    if (!sentPerSlot[slot] && slot != player->getSelectedItemSlot()
+                        && !isNonBuildingHotbarItem(inv.getItem(slot))) {
                         destination = slot; break;
                     }
         }
@@ -3321,6 +3388,7 @@ void tickEasyPlaceImpl(
         // single-packet fast path.
         auto& inventory = player->getInventory();
         int const hotbarSlot = chooseHotbarSwapTarget(*player,ordinaryEasy);
+        if(hotbarSlot<0)return;
         auto const& toItem = inventory.getItem(hotbarSlot);
         auto const receipt=makeSwapReceipt(found.slot,hotbarSlot,*found.item,toItem,now);
         if (!sendInventorySwap(found.slot, hotbarSlot, *found.item, toItem)) return;
