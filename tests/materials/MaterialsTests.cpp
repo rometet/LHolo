@@ -89,10 +89,17 @@ void testMaterialGrabRules() {
     auto merge=planGrabBatchWithMerges({{"a",80},{"b",8}},
         {{0,"a",64},{1,"a",32},{2,"b",16}},
         {{0,0,64,{}},{1,60,64,{0,1}},{2,12,16,{2}}});
-    check(merge.size()==3 && merge[0].destinationSlot==1 && merge[0].amount==4
-        && merge[0].beforeCount==60 && merge[1].destinationSlot==2 && merge[1].amount==4
-        && merge[2].destinationSlot==0 && merge[2].amount==32,
-        "merge existing stacks before allocating empty slots; one source per request");
+    check(merge.size()==2 && merge[0].destinationSlot==1 && merge[0].amount==4
+        && merge[0].beforeCount==60 && merge[1].destinationSlot==2 && merge[1].amount==4,
+        "merge phase completes before allocating empty slots");
+    auto partialBatch=planGrabBatchWithMerges({{"a",64}},{{0,"a",16},{1,"a",16},{2,"a",32}},{{0,0,64,{}},{1,0,64,{}},{2,0,64,{}}});
+    check(partialBatch.size()==1 && partialBatch[0].amount==16,"one partial new stack before next confirmed merge");
+    check(grabUserDataEquivalent({},std::string(10,'\0'))
+        && !grabUserDataEquivalent({},std::string(10,'x'))
+        && !grabUserDataEquivalent({},std::string(2,'\0')),
+        "normalize only empty protocol metadata encoding");
+    check(planGrabBatchWithMerges({{"a",32}},{{0,"a",16,16},{1,"a",16,16}},{{0,0,64,{}},{1,0,64,{}}}).size()==2,
+        "native 16-stack limit preserves full-stack batching");
     auto full=planGrabBatchWithMerges({{"a",32}},{{0,"a",64}},
         {{0,63,64,{0}},{1,20,64,{}},{2,64,64,{0}}});
     check(full.size()==1 && full[0].amount==1 && full[0].destinationSlot==0,

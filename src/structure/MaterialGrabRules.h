@@ -46,8 +46,16 @@ inline int grabAmountForSlot(MaterialGrabBudget const& budget,
     return static_cast<int>(std::min(cap,it->second));
 }
 
+inline bool plainGrabUserData(std::string_view data) {
+    // Bedrock wire: int16 NBT marker, two uint32 empty restriction counts.
+    return data.empty() || (data.size()==10 &&
+        std::all_of(data.begin(),data.end(),[](char c){return c==0;}));
+}
+inline bool grabUserDataEquivalent(std::string_view a,std::string_view b) {
+    return a==b || (plainGrabUserData(a) && plainGrabUserData(b));
+}
 // Every action owns a distinct source and destination until server confirmation.
-struct GrabBatchSource {int slot{}; std::string itemId; int amount{};};
+struct GrabBatchSource {int slot{}; std::string itemId; int amount{}; int maxStack{64};};
 struct GrabBatchDestination {
     int slot{}, count{}, capacity{};
     // Runtime verifies full descriptor identity and a positive server NetId.
@@ -73,7 +81,11 @@ inline std::vector<GrabBatchMove> planGrabBatchWithMerges(
     bool usedDestination[36]{};
     // Fill compatible occupied slots before allocating any empty slot.
     // A split remainder may be used only in a later acknowledged batch.
+    std::map<std::string,bool> partialNewStack;
     for(bool merge : {true,false}) {
+        // Wait for the authoritative receipt before spending a source twice or
+        // allocating another stack while an existing one can still be filled.
+        if(!merge && !result.empty())return result;
         for(auto const& dest:destinations) {
             if(result.size()>=maxActions) return result;
             if(dest.slot<0 || dest.slot>=36 || usedDestination[dest.slot]
@@ -84,9 +96,12 @@ inline std::vector<GrabBatchMove> planGrabBatchWithMerges(
                     || source.amount<=0 || source.itemId.empty())continue;
                 if(merge && std::find(dest.compatibleSources.begin(),
                     dest.compatibleSources.end(),source.slot)==dest.compatibleSources.end())continue;
-                const int amount=grabAmountForSlot(remaining,source.itemId,source.amount,
-                    dest.capacity-dest.count);
+                if(source.maxStack<=0 || source.maxStack>255)continue;
+                int const room=std::min(dest.capacity,source.maxStack)-dest.count;
+                const int amount=grabAmountForSlot(remaining,source.itemId,source.amount,room);
+                if(!merge && amount<room && partialNewStack.contains(source.itemId))continue;
                 if(amount<=0)continue;
+                if(!merge && amount<room)partialNewStack[source.itemId]=true;
                 usedSource[source.slot]=true;
                 usedDestination[dest.slot]=true;
                 result.push_back({source.slot,dest.slot,amount,source.itemId,dest.count});
