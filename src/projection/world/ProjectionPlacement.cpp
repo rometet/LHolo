@@ -151,6 +151,7 @@ bool rebuildProjectionPlacement(
         // without allocating one hash node per cell, and resolves every
         // distinct palette state once on this thread.
         auto actors = std::make_shared<ExpectedBlockActorMap>();
+        auto armBases = std::make_shared<std::unordered_map<std::size_t, SubChunkKey>>();
         actors->reserve(std::min<std::size_t>(
             state.structure->renderBlocks.size(), 1024
         ));
@@ -183,6 +184,7 @@ bool rebuildProjectionPlacement(
         state.blockTessellator = std::move(blockTessellator);
         state.worldLookup = std::move(worldLookup);
         state.expectedWorldBlockActors = std::move(actors);
+        state.pistonArmBases = std::move(armBases);
         std::fill(
             state.blockActorRendererAvailable.begin(),
             state.blockActorRendererAvailable.end(),
@@ -271,6 +273,8 @@ bool rebuildProjectionPlacement(
                                     : "minecraft:piston_arm_collision")) {
                                 piston->mState = piston->mOldState = piston->mNewState = PistonState::Expanded;
                                 piston->mProgress = piston->mLastProgress = 1.0f;
+                                if (auto const armIndex = fullView.indexAt(armKey))
+                                    state.pistonArmBases->insert_or_assign(*armIndex, worldKey);
                             }
                         }
                         if (entry.blockEntityNbt || blockActor->mType == BlockActorType::PistonArm) {

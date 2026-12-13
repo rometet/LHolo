@@ -36,6 +36,7 @@
 #include <optional>
 #include <set>
 #include <variant>
+#include <unordered_map>
 #include <vector>
 
 #include "mc/client/renderer/block/BlockTessellator.h"
@@ -212,6 +213,17 @@ struct ProjectionState {
     // a worker retains a bounded, immutable neighborhood instead of all cells.
     CorrectionState renderCorrectionState(std::size_t index) const {
         return correctionSnapshot ? correctionSnapshot->renderState(index) : correctionStates.renderState(index);
+    }
+    // Suppress only the visual missing-arm marker, never progress or material truth.
+    CorrectionState overlayCorrectionState(std::size_t index) const {
+        auto const correction = renderCorrectionState(index);
+        if (correction != CorrectionState::Missing || !pistonArmBases || pistonArmBases->empty() || !worldLookup) return correction;
+        auto const arm = pistonArmBases->find(index);
+        if (arm == pistonArmBases->end()) return correction;
+        auto const base = worldLookup->indexAt(arm->second);
+        if (base && hasBuildBlockState(*base) && buildCorrectionState(*base) == CorrectionState::Correct)
+            return CorrectionState::Correct;
+        return correction;
     }
     // Component absence from the same bounded correction read; overall
     // CorrectionState remains the authoritative progress/Verifier result.
@@ -407,6 +419,10 @@ struct ProjectionState {
     };
     std::shared_ptr<ExpectedBlockActorMap>   expectedWorldBlockActors{
         std::make_shared<ExpectedBlockActorMap>()
+    };
+    // Immutable after incremental placement preparation; retained by mesh snapshots.
+    std::shared_ptr<std::unordered_map<std::size_t, SubChunkKey>> pistonArmBases{
+        std::make_shared<std::unordered_map<std::size_t, SubChunkKey>>()
     };
     std::vector<ProjectedBlockActor>         projectedBlockActors;
 

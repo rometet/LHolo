@@ -8,6 +8,9 @@
 
 #include "projection/core/ProjectionRules.h"
 #include "structure/NativeBlockTransform.h"
+#include "projection/correction/StairShapeComparison.h"
+#include "mc/world/level/block/states/BuiltInBlockStates.h"
+#include <vector>
 
 #include <array>
 #include <string>
@@ -198,6 +201,34 @@ bool projectionStatesMatch(Block const& expected, Block const& actual) {
     }
 
     return false;
+}
+
+bool projectionStatesMatch(
+    Block const& expected, Block const& actual, IConstBlockSource const& region, BlockPos const& position
+) {
+    if (projectionStatesMatch(expected, actual)) return true;
+    if (expected.getTypeName() != actual.getTypeName()
+        || !expected.getTypeName().starts_with("minecraft:")
+        || !expected.hasProperty(BlockProperty::Stair)
+        || !actual.hasProperty(BlockProperty::Stair)) return false;
+
+    auto const expectedCorner = expected.getState<CornerShape>(BuiltInBlockStates::Corner());
+    auto const actualCorner = actual.getState<CornerShape>(BuiltInBlockStates::Corner());
+    if (!expectedCorner || !actualCorner
+        || *expectedCorner == CornerShape::None || *actualCorner == CornerShape::None) return false;
+    auto const actualDirection = actual.getState<int>(VanillaStates::WeirdoDirection());
+    if (!actualDirection) return false;
+    // Only the direction/corner representation may differ. Palette setters
+    // preserve the upside-down flag and every other present or future state.
+    auto const alignedDirection = expected.setState(VanillaStates::WeirdoDirection(), *actualDirection);
+    if (!alignedDirection) return false;
+    auto const aligned = alignedDirection->setState(BuiltInBlockStates::Corner(), static_cast<int>(*actualCorner));
+    if (!aligned || !(*aligned == actual)) return false;
+
+    std::vector<AABB> expectedShape, actualShape;
+    expected.getBlockType().addAABBs(expected, region, position, nullptr, expectedShape);
+    actual.getBlockType().addAABBs(actual, region, position, nullptr, actualShape);
+    return sameStairShape(expectedShape, actualShape);
 }
 
 // Front face (Facing 0-5) for a block-entity placeholder, read from whichever

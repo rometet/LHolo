@@ -224,6 +224,7 @@
   "captureStatus.singleplayerUnsupported": "Режим одиночной игры ещё не реализован",
   "captureStatus.needBothPoints": "Сначала задайте точки выделения 1 и 2",
   "captureStatus.regionNotLoaded": "Выделенная область содержит участки, не полностью загруженные клиентом",
+  "captureStatus.chunkProgress": "Сбор чанков %s/%s — приблизьтесь к оставшимся участкам",
   "captureStatus.templateFailed": "Ванильный StructureTemplate не смог захватить эту область",
   "captureStatus.writeFailed": "Не удалось записать файл .mcstructure",
   "captureStatus.exported": "Структура успешно экспортирована",

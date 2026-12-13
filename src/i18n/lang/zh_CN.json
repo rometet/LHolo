@@ -224,6 +224,7 @@
   "captureStatus.singleplayerUnsupported": "单人存档模式尚未实现",
   "captureStatus.needBothPoints": "请先设置选区点 1 和点 2",
   "captureStatus.regionNotLoaded": "选区包含客户端尚未完整加载的区域",
+  "captureStatus.chunkProgress": "正在采集区块 %s/%s，请靠近未采集区域",
   "captureStatus.templateFailed": "原版 StructureTemplate 无法捕获该选区",
   "captureStatus.writeFailed": "写入 .mcstructure 文件失败",
   "captureStatus.exported": "结构已成功导出",

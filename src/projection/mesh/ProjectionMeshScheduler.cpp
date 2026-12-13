@@ -293,6 +293,7 @@ void scheduleProjectionMeshBuild(
         state.correctionStates, state.blockActorRendererAvailable);
     snapshot->worldLookup = state.worldLookup;
     snapshot->expectedWorldBlockActors = state.expectedWorldBlockActors;
+    snapshot->pistonArmBases = state.pistonArmBases;
     snapshot->sections.resize(1);
     snapshot->sections[0].meshBounds = state.sections[section].meshBounds;
     snapshot->warningFillSectionMeshes.resize(1);
