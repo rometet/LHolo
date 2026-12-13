@@ -34,7 +34,7 @@ ItemStack makeManualPlacementItem(Block const& block) {
     if (placeableBaseName(name) == name && placementItemName(name).empty()) {
         ItemStack gameItem{ItemStack::EMPTY_ITEM()};
         gameItem.reinit(block, 1);
-        if (!gameItem.isNull()) return gameItem;
+        if (hasUsableItem(gameItem)) return gameItem;
     }
     return makePlacementItem(block);
 }
@@ -57,7 +57,7 @@ std::string stripMinecraftFormatting(std::string_view text) {
 
 PlacementItem resolvePlacementItem(Block const& block) {
     ItemStack const placeItem = makePlacementItem(block);
-    if (!placeItem.isNull()) {
+    if (hasUsableItem(placeItem)) {
         int const size = static_cast<int>(placeItem.getMaxStackSize());
         return {
             stripMinecraftFormatting(placeItem.getHoverName()),
@@ -71,7 +71,7 @@ PlacementItem resolvePlacementItem(Block const& block) {
     // inventory form through Bedrock's own Block -> ItemInstance conversion.
     ItemStack gameItem{ItemStack::EMPTY_ITEM()};
     gameItem.reinit(block, 1);
-    if (gameItem.isNull()) return {};
+    if (!hasUsableItem(gameItem)) return {};
     int const size = static_cast<int>(gameItem.getMaxStackSize());
     return {
         stripMinecraftFormatting(gameItem.getHoverName()),

@@ -2545,7 +2545,7 @@ void buildCorrectionSectionMeshes(
     std::vector<CorrectionCell> wrongCells;
     if (normalizeComparisonStrength(settings.comparisonStrength) != 0.0f) {
         for (auto const index : state.sectionBlockIndices[section]) {
-            auto const correction = state.renderCorrectionState(index);
+            auto const correction = state.overlayCorrectionState(index);
             if (correctionPriority(correction) == 0) continue;
             auto const& entry = state.structure->renderBlocks[index];
             if (correction == CorrectionState::Missing && !entry.block && entry.liquid) {
@@ -2614,7 +2614,7 @@ void buildCorrectionSectionMeshes(
                         // otherwise a hidden upper layer culls the top face of
                         // the selected layer (also at section boundaries).
                         auto const priority = correctionPriority(
-                            state.renderCorrectionState(index));
+                            state.overlayCorrectionState(index));
                         if (!priority) return;
                         auto const transformed = transformStructurePosition(
                             state.structure->renderBlocks[index], *state.structure,
@@ -2819,7 +2819,7 @@ void buildCorrectionSectionMeshes(
             });
             auto priority = !expected
                     || !state.hasBuildBlockState(*expected)
-                ? 0 : correctionPriority(state.renderCorrectionState(*expected));
+                ? 0 : correctionPriority(state.overlayCorrectionState(*expected));
             auto const local = inverseTransformStructurePosition(
                 BlockPos{p.x + dx, p.y + dy, p.z + dz},
                 *state.structure,

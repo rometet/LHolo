@@ -7,6 +7,13 @@
 #include "structure/capture/McstructureExporter.h"
 #include "structure/capture/CaptureBounds.h"
 #include "structure/capture/CaptureRequests.h"
+#include "structure/capture/CaptureChunkLayout.h"
+#include "structure/capture/ChunkStructureMerger.h"
+#include "structure/capture/BedrockStructureCapture.h"
+#include <chrono>
+#include <thread>
+#include <stdexcept>
+#include <utility>
 #include "projection/core/ProjectionCoordinateBounds.h"
 #include "app/ListenerRetirement.h"
 #include "ll/api/service/Bedrock.h"
@@ -39,6 +46,32 @@ Dimension*    gDimension{};
 std::uint64_t gRevision{};
 structure::detail::ClientViewState gClientView;
 
+// Owned exclusively by the lifecycle/tick thread. UI only invalidates the
+// request revision; it cannot destroy a session while the game is capturing.
+struct ChunkCaptureJob {
+    detail::CaptureRequests::Export request;
+    std::uint64_t revision;
+    CaptureChunkGrid grid;
+    ChunkStructureMerger merger;
+    std::chrono::steady_clock::time_point nextProbe{};
+    ChunkCaptureJob(detail::CaptureRequests::Export r, std::uint64_t rev, Bounds bounds, std::array<int,3> size)
+        : request(std::move(r)), revision(rev), grid(bounds,size), merger(bounds,size,false) {}
+};
+std::optional<ChunkCaptureJob> gChunkCapture;
+
+BlockPos toBlockPos(Point const& p) { return {p.x,p.y,p.z}; }
+
+bool jobCurrent(ChunkCaptureJob const& job) {
+    std::lock_guard lock(gMutex);
+    return gRequests.session() == job.request.session && gRevision == job.revision;
+}
+
+void jobStatus(ChunkCaptureJob const& job, i18n::Message message) {
+    std::lock_guard lock(gMutex);
+    if (gRequests.session() == job.request.session && gRevision == job.revision)
+        gStatus = std::move(message);
+}
+
 void resetLocked();
 
 // Capture works even without an active projection. Its own level listener
@@ -48,6 +81,7 @@ public:
     void onLevelDestruction(std::string const&) override {
         resourcepacks::state().invalidate();
         std::lock_guard lifecycleLock(gLifecycleMutex);
+        gChunkCapture.reset();
         std::lock_guard lock(gMutex);
         gLevel = nullptr;
         gDimension = nullptr;
@@ -206,6 +240,7 @@ void tick(LocalPlayer& player) {
     }
 
     std::optional<detail::CaptureRequests::Export> request;
+    std::uint64_t requestRevision{};
     // Native queries stay in the owning player's tick. Immediate text focus
     // is tracked by HID callbacks, independently of this copied tick state.
     auto const client=ll::service::getClientInstance();
@@ -242,54 +277,108 @@ void tick(LocalPlayer& player) {
             }
         }
         request = gRequests.takeExport();
+        if (request && request->draft != gDraft) {
+            request.reset();
+            gStatus = i18n::Message{i18n::TextKey::CaptureStatusSelectionChanged};
+        }
+        requestRevision = gRevision;
     }
-    if (!request) return;
-    auto const& draft = request->draft;
-    if (!draft.first || !draft.second || !detail::captureBoundsSupported(*draft.first, *draft.second)) {
-        setStatus(i18n::Message{i18n::TextKey::CaptureStatusBoundsInvalid});
-        return;
-    }
-    auto const bounds = normalizedBounds(draft);
-    auto status = [&](i18n::TextKey key) {
-        std::lock_guard lock(gMutex);
-        // Clear/world replacement may cancel a request during a slow export.
-        if (gRequests.session() == request->session) gStatus = i18n::Message{key};
-    };
-
-    try {
-    BlockPos const min{bounds.min.x, bounds.min.y, bounds.min.z};
-    BlockPos const max{bounds.max.x, bounds.max.y, bounds.max.z};
+    if (gChunkCapture && (!jobCurrent(*gChunkCapture) || request)) gChunkCapture.reset();
     auto& region = player.getDimensionBlockSource();
-    // BlockSource read queries mutate the owner-thread chunk cache.
-    if(region.mOwnerThreadID.get() != std::this_thread::get_id()) {
-        LHolo::getInstance().getSelf().getLogger().error("Capture outside BlockSource owner thread");
-        status(i18n::TextKey::CaptureStatusTemplateFailed);
-        return;
-    }
-    if (!region.areChunksFullyLoaded(min, max)) {
-        status(i18n::TextKey::CaptureStatusRegionNotLoaded);
-        return;
+
+    // A new export supersedes an old one; selection edits, world/dimension
+    // changes or Clear invalidate its revision. One chunk per tick, no
+    // world access from a worker. Do not publish a partial file.
+    if (request) {
+        auto const& draft = request->draft;
+        auto status = [&](i18n::TextKey key) {
+            std::lock_guard lock(gMutex);
+            if (gRequests.session() == request->session && gRevision == requestRevision)
+                gStatus = i18n::Message{key};
+        };
+        if (!draft.first || !draft.second || !detail::captureBoundsSupported(*draft.first, *draft.second)) {
+            status(i18n::TextKey::CaptureStatusBoundsInvalid);
+            return;
+        }
+        auto const bounds = normalizedBounds(draft);
+        auto const min = toBlockPos(bounds.min);
+        auto const max = toBlockPos(bounds.max);
+        if (region.mOwnerThreadID.get() != std::this_thread::get_id()) {
+            status(i18n::TextKey::CaptureStatusTemplateFailed);
+            return;
+        }
+        if (bounds.min.y < region.getMinHeight() || bounds.max.y >= region.getMaxHeight()) {
+            status(i18n::TextKey::CaptureStatusBoundsInvalid);
+            return;
+        }
+        try {
+            auto const dims = detail::captureSize(bounds.min, bounds.max);
+            std::array<int,3> size{static_cast<int>(dims[0]),static_cast<int>(dims[1]),static_cast<int>(dims[2])};
+            // Keep the old entity-enabled export route. Split captures are
+            // block/block-entity only; never silently omit requested entities.
+            bool const singleChunk = captureChunkCoordinate(min.x) == captureChunkCoordinate(max.x)
+                && captureChunkCoordinate(min.z) == captureChunkCoordinate(max.z);
+            if (draft.includeEntities || singleChunk) {
+                if (clientCaptureBlocksReady(region,min,max)) {
+                    auto structure = captureBedrockStructure(region,min,{size[0],size[1],size[2]},draft.includeEntities);
+                    status(structure && exportMcstructure(*structure,request->output)
+                        ? i18n::TextKey::CaptureStatusExported : i18n::TextKey::CaptureStatusWriteFailed);
+                    return;
+                }
+                if (draft.includeEntities) {
+                    status(i18n::TextKey::CaptureStatusRegionNotLoaded);
+                    return;
+                }
+            }
+            gChunkCapture.emplace(std::move(*request),requestRevision,bounds,size);
+        } catch (...) {
+            status(i18n::TextKey::CaptureStatusExportFailed);
+            throw;
+        }
     }
 
-    auto structure = StructureTemplate::create(
-        "lholo:client_export",
-        region,
-        BoundingBox{min, max},
-        false,
-        !draft.includeEntities
-    );
-    if (!structure) {
-        status(i18n::TextKey::CaptureStatusTemplateFailed);
+    if (!gChunkCapture) return;
+    auto& job = *gChunkCapture;
+    if (!jobCurrent(job)) { gChunkCapture.reset(); return; }
+    if (region.mOwnerThreadID.get() != std::this_thread::get_id()) {
+        jobStatus(job,{i18n::TextKey::CaptureStatusTemplateFailed});
+        gChunkCapture.reset();
         return;
     }
-    if (!exportMcstructure(*structure, request->output)) {
-        status(i18n::TextKey::CaptureStatusWriteFailed);
-        return;
-    }
-    status(i18n::TextKey::CaptureStatusExported);
+    auto const now = std::chrono::steady_clock::now();
+    if (now < job.nextProbe) return;
+    try {
+        auto const feet = player.getFeetPos();
+        auto const cell = projection::detail::checkedBlockCell({feet.x,feet.y,feet.z},1);
+        if (!cell) { job.nextProbe = now + std::chrono::milliseconds{200}; return; }
+        bool captured = false;
+        for (auto const& slice : job.grid.candidatesNear((*cell)[0],(*cell)[2],8)) {
+            auto const min = toBlockPos(slice.min);
+            if (!clientCaptureBlocksReady(region,min,toBlockPos(slice.max))) continue;
+            auto part = captureBedrockStructure(region,min,
+                {slice.partSize[0],slice.partSize[1],slice.partSize[2]},false);
+            auto nbt = part ? part->save() : nullptr;
+            if (!nbt) throw std::runtime_error("Failed to serialize captured chunk");
+            job.merger.merge(*nbt,slice.min,slice.partSize);
+            job.grid.markCaptured(slice.id);
+            captured = true;
+            break;
+        }
+        if (!jobCurrent(job)) { gChunkCapture.reset(); return; }
+        if (job.grid.complete()) {
+            StructureTemplate result{"lholo:client_export",region.getLevel().getUnknownBlockTypeRegistry()};
+            auto const ok = result.load(job.merger.assembled()) && exportMcstructure(result,job.request.output);
+            jobStatus(job,{ok ? i18n::TextKey::CaptureStatusExported : i18n::TextKey::CaptureStatusWriteFailed});
+            gChunkCapture.reset();
+        } else {
+            jobStatus(job,{i18n::TextKey::CaptureStatusChunkProgress,
+                {std::to_string(job.grid.done),std::to_string(job.grid.total())}});
+            if (!captured) job.nextProbe = now + std::chrono::milliseconds{200};
+        }
     } catch (...) {
-        status(i18n::TextKey::CaptureStatusExportFailed);
-        throw; // The native callback boundary logs the original exception.
+        jobStatus(job,{i18n::TextKey::CaptureStatusExportFailed});
+        gChunkCapture.reset();
+        throw;
     }
 }
 
@@ -300,6 +389,7 @@ void clear() {
 
 void shutdown() {
     std::lock_guard lifecycleLock(gLifecycleMutex);
+    gChunkCapture.reset();
     Level* previous{};
     {
         std::lock_guard lock(gMutex);

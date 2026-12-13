@@ -86,6 +86,7 @@
 #include "ui/VerifierHudConsistency.h"
 #include "structure/LoadIntent.h"
 #include "structure/capture/CaptureBounds.h"
+#include "structure/capture/CaptureChunkLayout.h"
 #include "structure/capture/CaptureRequests.h"
 #include "structure/StructureUiState.h"
 #include "structure/java_to_bedrock/JavaBlockEntityToBedrock.h"
@@ -3422,6 +3423,7 @@ void testRedstoneNativeRenderPass() {
     }
 }
 
+int runStairShapeComparisonTests();
 int runMcstructureInputTests();
 int runStructureBlocksCompactTests();
 int runCorrectionBulkEventTests();
@@ -3462,6 +3464,34 @@ int main() {
     testMaterialHudPublicationRetirement();
     testMaterialHudImmutableView();
     testCaptureRequestsAndBounds();
+    LHOLO_CHECK(runStairShapeComparisonTests() == 0);
+    {
+        using namespace lholo::structure::capture;
+        CaptureChunkGrid grid({{-17,10,-1},{17,11,16}}, {35,2,18});
+        LHOLO_CHECK(grid.total() == 12);
+        LHOLO_CHECK(captureChunkCoordinate(-17) == -2);
+        LHOLO_CHECK(captureChunkCoordinate(-16) == -1);
+        LHOLO_CHECK(captureChunkCoordinate(-1) == -1);
+        LHOLO_CHECK(captureChunkCoordinate(0) == 0);
+        auto const nearChunks = grid.candidatesNear(0,0,8);
+        LHOLO_CHECK(nearChunks.size() == grid.total());
+        std::vector<unsigned char> seen(35*2*18,0);
+        for (auto const& slice : nearChunks) {
+            std::array<int,3> offset{slice.min.x + 17,slice.min.y-10,slice.min.z+1};
+            auto const n = static_cast<std::size_t>(slice.partSize[0])*slice.partSize[1]*slice.partSize[2];
+            for (std::size_t index=0;index<n;++index) {
+                auto const dest=captureDestinationIndex(index,slice.partSize,offset,grid.size);
+                LHOLO_CHECK(dest<seen.size());
+                if(dest<seen.size()) ++seen[dest];
+            }
+            grid.markCaptured(slice.id);
+            grid.markCaptured(slice.id);
+        }
+        LHOLO_CHECK(grid.complete());
+        LHOLO_CHECK(grid.done==grid.total());
+        LHOLO_CHECK(grid.candidatesNear(0,0,8).empty());
+        LHOLO_CHECK(std::all_of(seen.begin(),seen.end(),[](auto c){return c==1;}));
+    }
     testEpochFailure();
     testImGuiFrameRecovery();
     testSingleTaskWorker();

@@ -246,7 +246,7 @@ CorrectionProgressChanges updateCorrectionTracker(ProjectionState& state, BlockS
                 && !liquidCellOccupiedBySolid) {
                 if (expected)
                     bodyMatches = projectionStatesMatch(
-                        withFlattenedConnections(*expected, region, position), actual);
+                        withFlattenedConnections(*expected, region, position), actual, region, position);
                 if (expectedLiquid)
                     liquidMatches = projectionStatesMatch(*expectedLiquid, actualLiquid);
             }

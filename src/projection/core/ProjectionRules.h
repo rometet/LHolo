@@ -25,6 +25,7 @@
 
 class Block;
 class BlockSource;
+class IConstBlockSource;
 class LegacyStructureSettings;
 
 namespace lholo::projection::detail {
@@ -82,6 +83,7 @@ Block const& withFlattenedConnections(
 );
 
 bool projectionStatesMatch(Block const& expected, Block const& actual);
+bool projectionStatesMatch(Block const& expected, Block const& actual, IConstBlockSource const& region, BlockPos const& position);
 
 [[nodiscard]] constexpr bool isVanillaSaplingType(std::string_view blockTypeName) {
     return blockTypeName.starts_with("minecraft:") && blockTypeName.ends_with("_sapling");

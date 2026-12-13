@@ -224,6 +224,7 @@
   "captureStatus.singleplayerUnsupported": "シングルプレイモードはまだ実装されていません",
   "captureStatus.needBothPoints": "先に選択ポイント 1 と 2 を設定してください",
   "captureStatus.regionNotLoaded": "選択範囲にクライアントがまだ完全に読み込んでいない領域が含まれています",
+  "captureStatus.chunkProgress": "チャンク収集中 %s/%s - 未収集の範囲に近づいてください",
   "captureStatus.templateFailed": "バニラの StructureTemplate でこの範囲を取得できませんでした",
   "captureStatus.writeFailed": ".mcstructure ファイルの書き込みに失敗しました",
   "captureStatus.exported": "構造をエクスポートしました",

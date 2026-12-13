@@ -224,6 +224,7 @@
   "captureStatus.singleplayerUnsupported": "Single-player mode is not implemented yet",
   "captureStatus.needBothPoints": "Set selection points 1 and 2 first",
   "captureStatus.regionNotLoaded": "The selection includes areas the client has not fully loaded",
+  "captureStatus.chunkProgress": "Capturing chunks %s/%s - move toward uncaptured areas",
   "captureStatus.templateFailed": "The vanilla StructureTemplate could not capture this selection",
   "captureStatus.writeFailed": "Failed to write the .mcstructure file",
   "captureStatus.exported": "Structure exported",
