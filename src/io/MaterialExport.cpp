@@ -2,6 +2,7 @@
 #include "io/AtomicOutput.h"
 #include "io/MaterialJeExport.h"
 #include <chrono>
+#include <algorithm>
 #include <fstream>
 #include <stdexcept>
 
@@ -54,12 +55,20 @@ bool writeMaterialTsv(std::filesystem::path const& output, MaterialExportRequest
         stream << "captured_at\t" << field(request.capturedAt) << "\r\nsource\t" << field(snapshot.source);
         stream << "\r\ngeneration\t" << snapshot.scope.generation << "\r\nsnapshot_revision\t" << snapshot.revision;
         stream << "\r\nfilter\t" << (request.filter==structure::detail::MaterialFilter::Shortage ? "inventory_shortage" :
-            request.filter==structure::detail::MaterialFilter::Ignored ? "ignored" : "all");
+            request.filter==structure::detail::MaterialFilter::Ignored ? "ignored" : request.filter==structure::detail::MaterialFilter::Remaining ? "remaining" : "all");
         stream << "\r\noriginal_total\t" << summary.original << "\r\nworking_total\t" << summary.working
             << "\r\nexcluded_total\t" << summary.excluded << "\r\nexcluded_kinds\t" << summary.excludedKinds;
         stream << "\r\nunknown_inventory_kinds\t" << summary.unknownKinds;
+        bool const ledger=std::any_of(snapshot.requirements.begin(),snapshot.requirements.end(),[](auto const& r){return r.progressKnown;});
+        if(ledger) {
+            stream << "\r\nscope\t" << (snapshot.visibleScope?"visible":"whole")
+                << "\r\nlive_progress\t" << (snapshot.liveProgress?"true":"false");
+            stream << "\r\nmeaning\t\"Remaining = total - placed; shortage = max(remaining - available,0). Unconfirmed is included in remaining. Empty inventory fields mean unknown.\"\r\n";
+            stream << "材料名\t材料キー\tブロックID\tアイテムID\t必要数\t所持数\t不足数\t除外\t作業必要数\t設置済み\t残り\t未確認\taux\r\n";
+        } else {
         stream << "\r\nmeaning\t\"Inventory shortage compares whole-blueprint requirements to carried inventory; it is not Verifier missing blocks. Unknown counts are empty fields. Counts include decoded local shulker contents; absent box NBT cannot distinguish empty from unavailable. Ignore is a session work selection.\"\r\n";
         stream << "材料名\t材料キー\tブロックID\tアイテムID\t元必要数\t所持数\t在庫不足\t除外\t作業必要数\r\n";
+        }
         for (std::size_t index=0; index<snapshot.requirements.size(); ++index) {
             if (cancelled()) return false;
             if (!snapshot.matches(index, request.filter)) continue;
@@ -68,7 +77,9 @@ bool writeMaterialTsv(std::filesystem::path const& output, MaterialExportRequest
                 << '\t' << field(row.itemId) << '\t' << row.count << '\t';
             if (index<snapshot.available.size() && snapshot.available[index]) stream << std::max(0, *snapshot.available[index]);
             stream << '\t'; if (auto const shortage=snapshot.shortage(index)) stream << *shortage;
-            stream << '\t' << (ignored ? "true" : "false") << '\t' << (ignored ? 0 : row.count) << "\r\n";
+            stream << '\t' << (ignored ? "true" : "false") << '\t' << (ignored ? 0 : (ledger?row.remaining():row.count));
+            if(ledger)stream << '\t' << row.placed << '\t' << row.remaining() << '\t' << row.unknown << '\t' << row.itemAux;
+            stream << "\r\n";
         }
         stream.flush(); stream.close(); return !cancelled();
     });

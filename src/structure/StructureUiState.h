@@ -23,6 +23,7 @@
 #include <optional>
 #include <string>
 #include <vector>
+#include <utility>
 
 namespace lholo::structure::detail {
 
@@ -40,6 +41,7 @@ struct MaterialHudSnapshot {
     std::uint64_t                    revision{};
     // A failed nested inventory read must not be shown as zero owned items.
     bool                             availabilityComplete{true};
+    std::vector<bool> availabilityKnown;
 };
 
 struct HudStateSnapshot {
@@ -198,6 +200,13 @@ public:
     [[nodiscard]] std::vector<MaterialRequirement> materialRequirements() const;
     [[nodiscard]] std::uint64_t materialListToken() const;
     [[nodiscard]] std::shared_ptr<MaterialListSnapshot const> materialListView() const;
+    [[nodiscard]] std::shared_ptr<MaterialListSnapshot const> visibleMaterialListView() const;
+    [[nodiscard]] std::pair<std::shared_ptr<MaterialListSnapshot const>,std::shared_ptr<MaterialListSnapshot const>> materialLedgerViews() const;
+    bool publishMaterialLedger(MaterialListSnapshot whole, MaterialListSnapshot visible,
+        std::uint64_t expectedToken, std::uint64_t expectedHudRevision, bool ready, bool inventoryComplete);
+    bool materialHudWhole() const { return mMaterialHudWhole.load(std::memory_order_acquire); }
+    void setMaterialHudWhole(bool value);
+    void retireMaterialLedgerProgress();
     bool publishMaterialList(std::vector<MaterialRequirement> materials, std::vector<std::optional<int>> available,
         std::uint64_t generation, std::string source, std::uint64_t expectedToken);
     bool setMaterialListAvailability(MaterialListScope scope, std::vector<std::optional<int>> counts);
@@ -300,6 +309,8 @@ private:
     std::atomic_bool                  mMaterialListReady{false};
     std::atomic_bool                  mMaterialAvailabilityRequested{false};
     std::shared_ptr<MaterialListSnapshot const> mMaterialList;
+    std::shared_ptr<MaterialListSnapshot const> mVisibleMaterialList;
+    std::atomic_bool mMaterialHudWhole{false};
     std::uint64_t mMaterialListToken{}, mMaterialListRevision{};
     std::shared_ptr<MaterialHudSnapshot const> mMaterialHud;
     std::uint64_t                     mMaterialHudRevision{};

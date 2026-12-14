@@ -19,6 +19,8 @@
 #include "projection/runtime/ProjectionWorldEvents.h"
 #include "structure/StructureLoader.h"
 #include "structure/MaterialTypePresence.h"
+#include "structure/MaterialObservation.h"
+#include "structure/NativeMaterialQuantity.h"
 #include "structure/Verification.h"
 
 #include <algorithm>
@@ -206,6 +208,7 @@ CorrectionProgressChanges updateCorrectionTracker(ProjectionState& state, BlockS
         auto const transformed = transformStructurePosition(entry, *state.structure, mirrorMode, rotationTurns);
         BlockPos const position{state.anchor.x + offsetX + transformed.x, state.anchor.y + offsetY + transformed.y,
                                 state.anchor.z + offsetZ + transformed.z};
+        std::uint8_t observation = state.progressMaterialTypePresent[index];
         auto classify = [&]() -> ClassifiedCorrectionCell {
             auto const* expected = transformExpectedBlock(entry.block, transformSettings, identityTransform);
             auto const* expectedLiquid = transformExpectedBlock(entry.liquid, transformSettings, identityTransform);
@@ -216,6 +219,7 @@ CorrectionProgressChanges updateCorrectionTracker(ProjectionState& state, BlockS
                 bool const ready = region.areChunksFullyLoaded(position, 0)
                     && (!expected || !structure::placeholderBlock(expected->getTypeName()))
                     && (!expectedLiquid || !structure::placeholderBlock(expectedLiquid->getTypeName()));
+                if (ready) observation = structure::materialObservation(0, false);
                 bool const bodyMissing = expected != nullptr;
                 bool const liquidMissing = expectedLiquid != nullptr;
                 return classifyCorrectionCell({ready, expected != nullptr, expectedLiquid != nullptr,
@@ -241,6 +245,15 @@ CorrectionProgressChanges updateCorrectionTracker(ProjectionState& state, BlockS
                 && (!expectedLiquid || !structure::placeholderBlock(actualLiquid.getTypeName()))
                 && (!expected || !structure::placeholderBlock(expected->getTypeName()))
                 && (!expectedLiquid || !structure::placeholderBlock(expectedLiquid->getTypeName()));
+            if (ready) {
+                auto const body = structure::observedBodyMaterial(expected, actual, !bodyTypeWrong && !bodyMissing);
+                bool const liquid = expectedLiquid && !liquidMissing && !liquidCellOccupiedBySolid &&
+                    (structure::materialFluid(expectedLiquid->getTypeName())
+                        ? structure::materialFluidSource(actualLiquid) &&
+                          block::materialKey(expectedLiquid->getTypeName()) == block::materialKey(actualLiquid.getTypeName())
+                        : !liquidTypeWrong);
+                observation = structure::materialObservation(body, liquid);
+            }
             bool bodyMatches = true, liquidMatches = true;
             if (ready && !bodyMissing && !liquidMissing && !bodyTypeWrong && !liquidTypeWrong
                 && !liquidCellOccupiedBySolid) {
@@ -259,7 +272,7 @@ CorrectionProgressChanges updateCorrectionTracker(ProjectionState& state, BlockS
         auto const classification = classify();
         auto const nextState = classification.correction;
         auto const previousMaterial = state.progressMaterialTypePresent[index];
-        auto const materialPresent = classification.materialPresent;
+        auto const materialPresent = observation;
         if (previousMaterial != materialPresent) {
             state.progressMaterialTypePresent[index] = materialPresent;
             ++state.progressRevision;

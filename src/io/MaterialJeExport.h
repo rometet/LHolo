@@ -113,6 +113,18 @@ struct JeExportOptions {
         if (!snapshot.matches(index, options.filter)) continue;
         if (options.filter != detail::MaterialFilter::Ignored && snapshot.isIgnored(index)) continue;
         auto const& row = snapshot.requirements[index];
+        if(row.progressKnown) {
+            auto total=saturatingScale(row.count,multiplier);
+            auto remaining=total-std::min(total,row.placed);
+            auto unknown=std::min(remaining,row.unknown);
+            auto owned=index<snapshot.available.size()?snapshot.available[index]:std::optional<int>{};
+            data += csvTextCell(row.itemId.empty()?row.typeName:row.itemId)+","+std::to_string(row.itemAux)+","+csvTextCell(label(index));
+            for(auto n:{total,remaining-unknown,std::uint64_t{0},std::uint64_t{0},unknown})data+=","+std::to_string(n);
+            if(owned){auto available=static_cast<std::uint64_t>(std::max(0,*owned));
+                data+=","+std::to_string(available)+","+std::to_string(remaining>available?remaining-available:0);}
+            else data+=",,"; // unknown is not zero
+            data+="\r\n";continue;
+        }
         MaterialShortfall counts;
         counts.total   = row.count;
         counts.missing = snapshot.shortage(index).value_or(row.count);
@@ -157,6 +169,25 @@ struct JeExportOptions {
     for (std::size_t position = 0; position < included.size(); ++position) {
         auto const index = included[position];
         auto const& row  = snapshot.requirements[index];
+        if(row.progressKnown){
+            auto total=saturatingScale(row.count,multiplier);
+            auto remaining=total-std::min(total,row.placed);
+            auto unknown=std::min(remaining,row.unknown);
+            auto owned=index<snapshot.available.size()?snapshot.available[index]:std::optional<int>{};
+            auto available=owned?static_cast<std::uint64_t>(std::max(0,*owned)):0;
+            data+="  {\"item\": "+jsonQuote(row.itemId.empty()?row.typeName:row.itemId)
+                +", \"aux\": "+std::to_string(row.itemAux)+", \"label\": "+jsonQuote(label(index))
+                +", \"total\": "+std::to_string(total)
+                +", \"missing\": "+std::to_string(remaining-unknown)
+                +", \"placed\": "+std::to_string(row.placed)
+                +", \"remaining\": "+std::to_string(remaining)
+                +", \"unknown\": "+std::to_string(unknown)
+                +", \"available\": "+(owned?std::to_string(available):"null")
+                +", \"to_gather\": "+(owned?std::to_string(remaining>available?remaining-available:0):"null")
+                +", \"scope\": "+jsonQuote(snapshot.visibleScope?"visible":"whole")+"}"
+                +(position+1<included.size()?",\n":"\n");
+            continue;
+        }
         auto const missing = snapshot.shortage(index).value_or(row.count);
         std::uint64_t const available = index < snapshot.available.size() && snapshot.available[index]
             ? static_cast<std::uint64_t>(std::max(0, *snapshot.available[index]))

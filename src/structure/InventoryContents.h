@@ -82,9 +82,10 @@ inline bool addInventoryStackRecursive(
     InventoryReadContext& context, int depth
 ) {
     if (stack.isNull()) return true;
+    if(!stack.mItem.get() || stack.mCount==0)return false;
     auto const itemId = stack.getTypeName();
-    if (itemId.empty() || stack.mCount == 0) return false;
-    addInventoryItemCount(counts, itemId, static_cast<int>(stack.mCount));
+    if (itemId.empty()) return false;
+    addInventoryItemCount(counts, materialInventoryKey(itemId,stack.getAuxValue()), static_cast<int>(stack.mCount));
 
     if (isShulkerInventoryContainer(itemId)) {
         if (!stack.mUserData) return true;

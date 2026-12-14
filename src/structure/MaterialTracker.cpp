@@ -1,507 +1,326 @@
-// LHolo - Client-side projection renderer for Minecraft Bedrock Windows
-// Copyright (C) 2026  MarmieQi
-
+// LHolo - shared material ledger. Native registry access stays on the game
+// thread; the worker consumes immutable palette metadata and correction deltas.
 #include "structure/MaterialTracker.h"
 #include "structure/InventoryContents.h"
-#include "structure/SchematicRuntime.h"
-#include "structure/PlacementTransform.h"
-#include "structure/Verification.h"
-#include "structure/MaterialTypePresence.h"
-#include "structure/MaterialCountDelta.h"
-#include "structure/MaterialBucketConverter.h"
-#include "block/BlockStateRead.h"
-#include "app/FutureResult.h"
-#include "app/NativeCallbackBoundary.h"
-
-#include "block/BlockPlacementRules.h"
-#include "projection/Projection.h"
+#include "structure/NativeMaterialQuantity.h"
+#include "structure/MaterialObservation.h"
 #include "structure/StructureLoader.h"
 #include "structure/StructureSession.h"
 #include "structure/StructureUiState.h"
-
+#include "structure/PlacementTransform.h"
+#include "structure/SchematicRuntime.h"
+#include "structure/ClientOnlyGrab.h"
+#include "projection/Projection.h"
+#include "app/FutureResult.h"
+#include "app/NativeCallbackBoundary.h"
 #include "mc/client/player/LocalPlayer.h"
-#include "mc/locale/I18n.h"
-#include "mc/world/actor/player/Inventory.h"
 #include "mc/world/item/ItemStack.h"
-#include "mc/world/item/registry/ItemRegistry.h"
-#include "mc/world/item/registry/ItemRegistryManager.h"
-#include "mc/world/level/block/Block.h"
-
 #include <Windows.h>
-
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
-#include <cstdint>
 #include <future>
-#include <iterator>
-#include <limits>
 #include <map>
-#include <optional>
-#include <string>
-#include <string_view>
 #include <unordered_map>
 #include <utility>
-#include <vector>
+#include <stdexcept>
 
 namespace lholo::structure::detail {
 namespace {
-
-constexpr std::uint64_t kAvailabilityRefreshMs = 400;
-constexpr std::uint64_t kMaterialHudRecountIntervalMs = 400;
-std::atomic_bool gMaterialListInvalidated{};
-std::atomic_bool gHudAvailabilityRefreshRequested{};
-
-using BlockCounts = std::unordered_map<Block const*, std::uint64_t>;
-
-struct RawMaterialCounts {
-    BlockCounts body;
-    BlockCounts liquid;
+using Key=projection::MaterialProgressKey;
+using Input=projection::MaterialProgressSnapshot;
+constexpr std::uint64_t interval=400;
+std::atomic_bool invalidated{}, inventoryRequested{};
+struct Definition {
+    std::size_t bucket{};
+    unsigned quantity{};
+    std::array<int,3> partner{};
+    bool paired{};
+    std::string family;
 };
-
-using MaterialHudKey = projection::MaterialProgressKey;
-using MaterialHudInput = projection::MaterialProgressSnapshot;
-
-struct MaterialHudResult {
-    MaterialHudKey   key;
-    RawMaterialCounts counts;
-    // False means the captured mask/history disagreed with the baseline. The
-    // caller must keep the old HUD and force a full recount next time instead
-    // of publishing a partial or underflowed count.
-    bool             valid{true};
+struct Palette {
+    std::shared_ptr<LoadedStructure const> source;
+    std::unordered_map<Block const*,Definition> definitions;
+    std::vector<MaterialRequirement> rows;
 };
-
-struct MaterialHudWorkerState {
-    std::optional<std::future<MaterialHudResult>> inFlight;
-    std::optional<MaterialHudKey>                 published;
-    // Counts belong to published. Keep them for the next bounded delta; a
-    // generation, layer or history mismatch requests a full baseline instead.
-    std::optional<RawMaterialCounts>              publishedCounts;
-    std::uint64_t                                 nextScheduleAt{};
+struct ScopeCounts {
+    std::vector<MaterialUnits> rows;
 };
-
-MaterialHudWorkerState& materialHudWorkerState() {
-    static MaterialHudWorkerState state;
-    return state;
+struct Ledger {
+    Key key{};
+    bool live{};
+    std::shared_ptr<Palette const> palette;
+    ScopeCounts whole,visible;
+    std::vector<std::uint8_t> observations;
+    // Only multi-cell objects need an explicit relationship.
+    std::unordered_map<std::size_t,std::size_t> partners;
+};
+struct Worker {
+    std::optional<std::future<Ledger>> pending;
+    std::optional<Ledger> baseline;
+    std::shared_ptr<Palette const> palette;
+    InventoryItemCounts inventory;
+    bool inventoryComplete{};
+    std::uint64_t nextScan{},nextInventory{},publishedToken{},publishedHudRevision{};
+    bool dirty{true}, requested{};
+    std::optional<Key> publishedKey;
+};
+Worker& worker(){static Worker value;return value;}
+bool sameScope(Key const& a,Key const& b) {
+    auto copy=a;copy.progressRevision=b.progressRevision;return copy==b;
 }
-
-void countBlock(BlockCounts& counts, Block const* blockValue, std::uint64_t quantity=1) {
-    if (!blockValue || quantity==0) return;
-    auto& count = counts[blockValue];
-    auto const limit=std::numeric_limits<std::uint64_t>::max();
-    count = quantity>limit-count ? limit : count+quantity;
+Definition const* definition(Palette const& p,Block const* b) {
+    auto it=p.definitions.find(b);return it==p.definitions.end()?nullptr:&it->second;
 }
-
-RawMaterialCounts collectRawMaterials(
-    StructureBlocks const& renderBlocks
-) {
-    RawMaterialCounts counts;
-    // Palette cardinality is normally tiny compared with the block count. Do
-    // not reserve one hash bucket per projected cell for very large structures.
-    counts.body.reserve(std::min<std::size_t>(renderBlocks.size(), 4096));
-    counts.liquid.reserve(std::min<std::size_t>(renderBlocks.size(), 64));
-    renderBlocks.forEachCountedValue([&](StructureBlock const& entry,std::uint64_t quantity) {
-        countBlock(counts.body,entry.block,quantity);
-        countBlock(counts.liquid,entry.liquid,quantity);
+std::shared_ptr<Palette const> makePalette(std::shared_ptr<LoadedStructure const> const& loaded) {
+    auto p=std::make_shared<Palette>();p->source=loaded;
+    std::map<std::string,std::size_t> identities;
+    auto add=[&](Block const* b){
+        if(!b || p->definitions.contains(b))return;
+        Definition def{};
+        auto const name=b->getTypeName();
+        auto const q=nativeMaterialQuantity(*b);
+        if(!q || block::materialKey(name).empty()) {p->definitions.emplace(b,def);return;}
+        MaterialRequirement row;
+        row.typeName=name;
+        row.autoGrab=!materialFluid(name);
+        auto substitution=material_rules::substituteItem(name,{{"liquid_depth",block::serializedIntState(*b,"liquid_depth").value_or(0)}});
+        if(substitution && substitution->empty()){p->definitions.emplace(b,def);return;}
+        // The manual resolver retains material variants in native aux values,
+        // while runtime aliases still map to their collectible item.
+        auto stack=block::makeManualPlacementItem(*b);
+        if(substitution)stack.reinit(*substitution,1,0);
+        else if(materialDoubleSlab(name)){
+            auto const aux=block::hasUsableItem(stack)?stack.getAuxValue():0;
+            auto target=slabFamily(name);
+            if(!block::hasUsableItem(stack) || materialDoubleSlab(stack.getTypeName()))
+                stack.reinit(target,1,aux);
+        }
+        if(block::hasUsableItem(stack)){
+            row.itemId=stack.getTypeName();row.itemAux=stack.getAuxValue();
+            row.displayName=block::stripMinecraftFormatting(stack.getHoverName());
+            row.stackSize=std::max(1,static_cast<int>(stack.getMaxStackSize()));
+        }else {row.displayName=b->getDisplayName();row.autoGrab=false;}
+        if(row.displayName.empty())row.displayName=row.typeName;
+        if(materialFluid(name)){
+            row.nameKey=(name=="minecraft:water" || name=="minecraft:flowing_water")?i18n::TextKey::MaterialWater:i18n::TextKey::MaterialLava;
+            // A bucket can be reused. Count source cells, not a mandatory
+            // number of consumable buckets; automatic acquisition is disabled.
+            row.itemId.clear();row.itemAux=0;row.autoGrab=false;
+        }
+        row.key=row.itemId.empty()?block::materialKey(name):"item:"+materialInventoryKey(row.itemId,row.itemAux);
+        auto [it,inserted]=identities.try_emplace(row.key,p->rows.size());
+        if(inserted)p->rows.push_back(row);
+        else p->rows[it->second].autoGrab &= row.autoGrab;
+        def.bucket=it->second;def.quantity=q;
+        if(auto upper=block::serializedBoolState(*b,"upper_block_bit")){
+            def.paired=true;def.partner={0,*upper?-1:1,0};
+        } else if(auto head=block::serializedBoolState(*b,"head_piece_bit")){
+            int d=nativeMaterialDirection(*b);
+            if(d>=0 && d<4){
+                constexpr int x[]{0,-1,0,1},z[]{1,0,-1,0};
+                int sign=*head?-1:1;def.paired=true;def.partner={x[d]*sign,0,z[d]*sign};
+            }
+        }
+        if(def.paired)def.family=name;
+        p->definitions.emplace(b,def);
+    };
+    loaded->renderBlocks.forEachStoredValue([&](auto const& cell){add(cell.block);add(cell.liquid);});
+    return p;
+}
+bool visibleCell(Ledger const& l,StructureBlock const& entry){
+    if(!l.live)return true;
+    auto const& s=*l.palette->source;
+    auto layer=layerOf({{s.sizeX,s.sizeY,s.sizeZ},{},l.key.rotation,l.key.mirror},
+        {entry.x,entry.y,entry.z},l.key.layerAxis);
+    return projection::isLayerVisible(layer,l.key.layerDisplayMode,l.key.displayLayer,
+        entry.materialIndex,entry.liquidMaterialIndex,l.key.layerAxis);
+}
+void accumulate(Ledger& l,std::size_t index,bool add,bool body=true,bool liquid=true){
+    auto const& cells=l.palette->source->renderBlocks;
+    auto entry=cells[index];
+    auto apply=[&](Definition const* d,MaterialUnits value,bool visible){
+        if(!d || !d->quantity)return;
+        auto update=[&](ScopeCounts& counts){
+            auto& row=counts.rows[d->bucket];
+            if(add)addUnits(row,value);
+            else if(!subtractUnits(row,value))throw std::runtime_error("material ledger delta mismatch");
+        };
+        update(l.whole);if(visible)update(l.visible);
+    };
+    if(body)if(auto d=definition(*l.palette,entry.block);d && d->quantity){
+        auto it=l.partners.find(index);
+        if(it==l.partners.end())apply(d,observedUnits(d->quantity,l.observations[index],false),visibleCell(l,entry));
+        else {
+            auto peer=it->second;
+            if(index<peer)apply(d,pairedUnits(l.observations[index],l.observations[peer]),
+                visibleCell(l,entry)||visibleCell(l,cells[peer]));
+        }
+    }
+    if(liquid)if(auto d=definition(*l.palette,entry.liquid);d && d->quantity)
+        apply(d,observedUnits(d->quantity,l.observations[index],true),visibleCell(l,entry));
+}
+Ledger buildLedger(std::shared_ptr<Palette const> palette, std::optional<Input> input, std::optional<Ledger> old) {
+    if(input && input->incremental && old && old->palette==palette && sameScope(old->key,input->key)) {
+        auto l=std::move(*old);
+        auto const& cells=palette->source->renderBlocks;
+        for(auto const& change:input->changes){
+            if(change.index>=cells.size() || l.observations[change.index]!=change.before)
+                throw std::runtime_error("material observation history mismatch");
+            auto pair=l.partners.find(change.index);
+            auto owner=pair==l.partners.end()?change.index:std::min(change.index,pair->second);
+            accumulate(l,owner,false,true,false);
+            accumulate(l,change.index,false,false,true);
+            l.observations[change.index]=change.after;
+            accumulate(l,owner,true,true,false);
+            accumulate(l,change.index,true,false,true);
+        }
+        l.key=input->key;return l;
+    }
+    Ledger l;l.palette=std::move(palette);l.live=input.has_value();
+    if(input)l.key=input->key;
+    auto const& cells=l.palette->source->renderBlocks;
+    l.observations=input?std::move(input->materialTypePresent):std::vector<std::uint8_t>(cells.size(),0);
+    if(l.observations.size()!=cells.size())throw std::runtime_error("material observation size mismatch");
+    l.whole.rows.resize(l.palette->rows.size());l.visible.rows.resize(l.palette->rows.size());
+    for(std::size_t i=0;i<cells.size();++i){
+        auto e=cells[i];auto d=definition(*l.palette,e.block);
+        if(!d || !d->quantity || !d->paired || l.partners.contains(i))continue;
+        auto peer=cells.find(e.x+d->partner[0],e.y+d->partner[1],e.z+d->partner[2]);
+        if(!peer || *peer==i || l.partners.contains(*peer))continue;
+        auto other=definition(*l.palette,cells[*peer].block);
+        if(!other || !other->paired || other->bucket!=d->bucket || other->family!=d->family)continue;
+        bool reverse=true;for(int k=0;k<3;++k)reverse &= other->partner[k]==-d->partner[k];
+        if(reverse){l.partners.emplace(i,*peer);l.partners.emplace(*peer,i);}
+    }
+    for(std::size_t i=0;i<cells.size();++i)accumulate(l,i,true);
+    return l;
+}
+MaterialListSnapshot makeView(Ledger const& l,ScopeCounts const& counts,Worker const& w,
+    std::uint64_t token,std::string const& source,bool visible){
+    MaterialListSnapshot view;view.scope={l.palette->source->generation,token};view.source=source;
+    view.liveProgress=l.live;view.visibleScope=visible;
+    for(std::size_t i=0;i<counts.rows.size();++i){
+        auto const& c=counts.rows[i];if(!c.total)continue;
+        auto row=l.palette->rows[i];row.count=c.total;row.placed=c.placed;row.unknown=c.unknown;row.progressKnown=true;
+        view.requirements.push_back(std::move(row));
+    }
+    std::sort(view.requirements.begin(),view.requirements.end(),[](auto const& a,auto const& b){
+        return a.count!=b.count?a.count>b.count:a.key<b.key;
     });
-    return counts;
-}
-
-std::string localizedBlockName(Block const& block, std::string_view localeCode) {
-    auto const& typeName = block.getTypeName();
-    auto const itemId = block.getBlockItemId();
-    auto const item = ItemRegistryManager::getItemRegistry().getItem(itemId);
-    if (auto* itemPtr = item.get()) {
-        ItemStack itemStack{ItemStack::EMPTY_ITEM()};
-        itemStack.reinit(*itemPtr, 1, 0);
-        if (block::hasUsableItem(itemStack)) {
-            auto const name = itemStack.getName();
-            if (!name.empty() && name != typeName) return name;
-        }
+    for(auto const& row:view.requirements){
+        if(!w.inventoryComplete || row.itemId.empty())view.available.push_back(std::nullopt);
+        else {auto it=w.inventory.find(materialInventoryKey(row.itemId,row.itemAux));view.available.push_back(it==w.inventory.end()?0:it->second);}
     }
-
-    auto const translationKey = block.buildDescriptionName();
-    if (!translationKey.empty()) {
-        auto& i18n = ::getI18n();
-        auto locale = localeCode.empty()
-            ? i18n.getCurrentLanguage().get()
-            : i18n.getLocaleFor(std::string{localeCode});
-        if (locale) {
-            auto const localized = i18n.get(translationKey, std::vector<std::string>{}, locale);
-            if (!localized.empty() && localized != translationKey) return localized;
-        }
-    }
-
-    auto name = block.getDisplayName();
-    if (name.empty()) name = typeName;
-    return name;
+    return view;
 }
-
-std::vector<MaterialRequirement> resolveMaterials(
-    RawMaterialCounts const& counts,
-    std::string_view localeCode
-) {
-    std::map<std::string, MaterialRequirement> byType;
-    std::map<std::string, MaterialRequirement> byLiquidType;
-    auto aggregate = [&](auto& destination, Block const* blockValue, std::uint64_t blockCount, bool liquid=false) {
-        if (!blockValue || blockCount == 0) return;
-
-        std::string const typeName{blockValue->getTypeName()};
-        // JE-compatible quantity: LHolo's own door/double-slab rule, extended
-        // with the ported LeviSchematic build quantities that LHolo lacked
-        // (snow layer height, turtle egg / sea pickle / candle cluster counts).
-        // States are read from the block's serialized state set: the matching
-        // VanillaStates accessors are MCNAPI (not exported) in the 26.60.8 SDK.
-        auto rule = requiredItemRule(typeName,
-            block::serializedBoolState(*blockValue, "upper_block_bit").value_or(false),
-            block::serializedBoolState(*blockValue, "head_piece_bit").value_or(false));
-        auto const portedQuantity = material_rules::buildQuantity(typeName, {
-            {"height", block::serializedIntState(*blockValue, "height").value_or(0)},
-            {"turtle_egg_count", block::serializedIntState(*blockValue, "turtle_egg_count").value_or(0)},
-            {"cluster_count", block::serializedIntState(*blockValue, "cluster_count").value_or(0)},
-            {"candles", block::serializedIntState(*blockValue, "candles").value_or(0)}}).count;
-        if (portedQuantity > rule.quantity) rule.quantity = portedQuantity;
-        if (!rule.quantity) return;
-        blockCount = blockCount > std::numeric_limits<std::uint64_t>::max()/rule.quantity
-            ? std::numeric_limits<std::uint64_t>::max() : blockCount * rule.quantity;
-        auto const key = block::materialKey(typeName);
-        if (key.empty()) return;
-        MaterialRequirement requirement;
-        requirement.typeName = typeName;
-        if (typeName == "minecraft:water" || typeName == "minecraft:flowing_water") {
-            requirement.nameKey = i18n::TextKey::MaterialWater;
-        } else if (typeName == "minecraft:lava" || typeName == "minecraft:flowing_lava") {
-            requirement.nameKey = i18n::TextKey::MaterialLava;
-        } else if (auto const item = block::resolvePlacementItem(*blockValue); item.valid) {
-            requirement.displayName = item.displayName;
-            requirement.itemId = item.itemId;
-            requirement.stackSize = item.stackSize;
-        } else {
-            requirement.displayName = localizedBlockName(*blockValue, localeCode);
-        }
-
-        requirement.key = std::string(liquid ? "liquid:" : "body:") + key + "|item=" + requirement.itemId;
-        auto const result = destination.try_emplace(key, std::move(requirement));
-        auto& total = result.first->second.count;
-        auto const maximum = std::numeric_limits<std::uint64_t>::max();
-        total = blockCount > maximum - total ? maximum : total + blockCount;
-    };
-
-    // Registry/localization work now runs once per unique palette state rather
-    // than once per projected cell. This is the critical path for million-block
-    // structures; the first pass above is only pointer counting.
-    for (auto const& [blockValue, count] : counts.body) aggregate(byType, blockValue, count);
-    for (auto const& [blockValue, count] : counts.liquid) {
-        aggregate(byLiquidType, blockValue, count, true);
-    }
-
-    std::vector<MaterialRequirement> materials;
-    materials.reserve(byType.size() + byLiquidType.size());
-    auto appendSorted = [&materials](auto& source) {
-        std::vector<std::pair<std::string, MaterialRequirement>> sorted;
-        sorted.reserve(source.size());
-        for (auto& [key, requirement] : source) {
-            sorted.emplace_back(key, std::move(requirement));
-        }
-        std::sort(sorted.begin(), sorted.end(), [](auto const& left, auto const& right) {
-            if (left.second.count != right.second.count) {
-                return left.second.count > right.second.count;
-            }
-            return left.first < right.first;
-        });
-        for (auto& [key, requirement] : sorted) {
-            (void)key;
-            materials.push_back(std::move(requirement));
-        }
-    };
-    appendSorted(byType);
-    appendSorted(byLiquidType);
-    return materials;
-}
-
-std::vector<MaterialRequirement> collectMaterials(
-    StructureBlocks const& renderBlocks,
-    std::string_view localeCode
-) {
-    return resolveMaterials(collectRawMaterials(renderBlocks), localeCode);
-}
-
-std::optional<MaterialHudKey> currentMaterialHudKey() {
-    auto key = projection::getMaterialProgressKey();
-    auto const loaded = StructureSession::getInstance().loaded();
-    // Present can replace the requested structure before the next opaque frame
-    // rebuilds ProjectionState. Its previous key must not label the new HUD.
-    if (!loaded || !key || loaded->generation != key->structureGeneration) return std::nullopt;
-    return key;
-}
-
-std::optional<MaterialHudInput> captureMaterialHudInput(
-    MaterialHudKey const& key, std::optional<MaterialHudKey> const& previous
-) {
-    return projection::captureMaterialProgress(key, previous);
-}
-
-MaterialHudResult countMaterialHud(
-    MaterialHudInput input, std::optional<RawMaterialCounts> baseline = std::nullopt
-) {
-    MaterialHudResult result;
-    result.key = input.key;
-    try {
-        auto const& blocks = input.structure->renderBlocks;
-        if (input.incremental) {
-            if (!baseline) {
-                result.valid = false;
-                return result;
-            }
-            result.counts = std::move(*baseline);
-            for (auto const& change : input.changes) {
-                if (change.index >= blocks.size()) {
-                    result.valid = false;
-                    return result;
-                }
-                auto const entry = blocks[change.index];
-                auto const layer = layerOf({{input.structure->sizeX,input.structure->sizeY,input.structure->sizeZ},{},input.key.rotation,input.key.mirror},
-                    {entry.x,entry.y,entry.z}, input.key.layerAxis);
-                if (!projection::isLayerVisible(layer, input.key.layerDisplayMode, input.key.displayLayer,
-                        entry.materialIndex, entry.liquidMaterialIndex, input.key.layerAxis)) continue;
-                if (!structure::applyMaterialPresenceChange(
-                        result.counts.body, result.counts.liquid,
-                        entry.block, entry.liquid, change.before, change.after)) {
-                    result.valid = false;
-                    return result;
-                }
-            }
-            return result;
-        }
-        result.counts.body.reserve(std::min<std::size_t>(blocks.size(), 4096));
-        result.counts.liquid.reserve(std::min<std::size_t>(blocks.size(), 64));
-        if (input.materialTypePresent.size() != blocks.size()) {
-            result.valid = false;
-            return result;
-        }
-        for (std::size_t index = 0; index < blocks.size(); ++index) {
-            auto const present = input.materialTypePresent[index];
-            if (!structure::materialStillNeeded(present, false)
-                && !structure::materialStillNeeded(present, true)) continue;
-            auto const& entry = blocks[index];
-            auto const layer = layerOf({{input.structure->sizeX,input.structure->sizeY,input.structure->sizeZ},{},input.key.rotation,input.key.mirror},
-                {entry.x,entry.y,entry.z}, input.key.layerAxis);
-            if (!projection::isLayerVisible(
-                layer, input.key.layerDisplayMode, input.key.displayLayer,
-                    entry.materialIndex, entry.liquidMaterialIndex, input.key.layerAxis
-                )) {
-                continue;
-            }
-            // Block pointers are opaque keys here. Registry, localization and item
-            // resolution remain on the game tick thread after aggregation.
-            if (structure::materialStillNeeded(present, false))
-                countBlock(result.counts.body, entry.block);
-            if (structure::materialStillNeeded(present, true))
-                countBlock(result.counts.liquid, entry.liquid);
-        }
-    } catch (...) {
-        result.valid = false;
-    }
-    return result;
-}
-
-std::vector<int> collectInventoryAvailability(
-    LocalPlayer&                            player,
-    std::vector<MaterialRequirement> const& requirements,
-    bool*                                   complete
-) {
-    auto inventoryCounts = countInventoryItems(player, complete);
-
-    std::vector<int> available(requirements.size(), 0);
-    for (std::size_t index = 0; index < requirements.size(); ++index) {
-        auto const& itemId = requirements[index].itemId;
-        if (itemId.empty()) continue;
-        if (auto const found = inventoryCounts.find(itemId); found != inventoryCounts.end()) {
-            available[index] = found->second;
-        }
-    }
-    return available;
-}
-
-void updateMaterialHud(LocalPlayer& player) {
-    auto& ui = StructureUiState::getInstance();
-    auto& worker = materialHudWorkerState();
-    if (!ui.materialHudEnabled()) return;
-
-    if (worker.inFlight
-        && worker.inFlight->wait_for(std::chrono::milliseconds{0}) == std::future_status::ready) {
-        // Retry a failed task at the existing cadence; the native boundary
-        // reports the original error after this consumed slot has been retired.
-        worker.nextScheduleAt = GetTickCount64() + kMaterialHudRecountIntervalMs;
-        auto result = app::takeFutureResult(worker.inFlight);
-        if (!result.valid) {
-            // Discard the unusable delta baseline. The next capture has no
-            // previous key and therefore requests a full material baseline.
-            worker.published.reset();
-            worker.publishedCounts.reset();
-            return;
-        }
-        auto const publicationRevision = ui.materialHudRevision();
-        if (auto const current = currentMaterialHudKey(); current && *current == result.key) {
-            auto materials = resolveMaterials(result.counts, player.getLocaleCode());
-            bool inventoryComplete{};
-            auto available = collectInventoryAvailability(player, materials, &inventoryComplete);
-            // Publish both vectors under one lock. The render thread therefore
-            // sees either the complete old snapshot or the complete new one.
-            if (ui.replaceMaterialHudSnapshot(
-                    std::move(materials), std::move(available), publicationRevision, inventoryComplete)) {
-                worker.published = result.key;
-                worker.publishedCounts = std::move(result.counts);
-            }
-        }
-    }
-
-    auto const key = currentMaterialHudKey();
-    if (!key) {
-        worker.published.reset();
-        worker.publishedCounts.reset();
-        return;
-    }
-    if (worker.inFlight || (worker.published && *worker.published == *key)) return;
-    auto const now = GetTickCount64();
-    if (now < worker.nextScheduleAt) return;
-
-    worker.nextScheduleAt = now + kMaterialHudRecountIntervalMs;
-    auto const previous = worker.publishedCounts ? worker.published : std::nullopt;
-    auto input = captureMaterialHudInput(*key, previous);
-    if (!input) return;
-    std::optional<RawMaterialCounts> baseline;
-    if (input->incremental && worker.publishedCounts)
-        baseline = *worker.publishedCounts;
-    worker.inFlight.emplace(std::async(
-        std::launch::async,
-        [input = std::move(*input), baseline = std::move(baseline)]() mutable {
-            return countMaterialHud(std::move(input), std::move(baseline));
-        }
-    ));
-}
-
-void processPendingMaterialList(LocalPlayer& player) {
-    auto& ui = StructureUiState::getInstance();
-    if (!ui.consumeMaterialListRequest()) return;
-
-    auto const token=ui.materialListToken();
+void publish(Worker& w,StructureUiState& ui,bool ready){
+    if(!w.baseline)return;
     auto const session=StructureSession::getInstance().snapshot();
-    auto const loaded=session.loaded;
-    std::vector<MaterialRequirement> materials;
-    if (loaded) materials = collectMaterials(loaded->renderBlocks, player.getLocaleCode());
-    // Loading another structure can overlap this game-thread calculation. Never
-    // publish a completed list for a structure that is no longer active.
-    if (StructureSession::getInstance().loaded() != loaded) {
-        ui.requestMaterialList();
-        return;
+    auto const& l=*w.baseline;
+    if(session.loaded!=l.palette->source)return;
+    auto token=ui.materialListToken(),hudRev=ui.materialHudRevision();
+    auto whole=makeView(l,l.whole,w,token,session.lastPath,false);
+    auto visible=makeView(l,l.visible,w,token,session.lastPath,true);
+    if(!ready && l.live){
+        // A moved or suspended projection may not expose its old observations.
+        visible=whole;visible.visibleScope=true;
+        for(auto* view:{&whole,&visible}){
+            view->liveProgress=false;
+            for(auto& row:view->requirements){row.placed=0;row.unknown=row.count;}
+        }
     }
-    if (!loaded) return;
-    bool inventoryComplete{};
-    auto const inventory=countInventoryItems(player,&inventoryComplete);
-    std::vector<std::optional<int>> availability;
-    availability.reserve(materials.size());
-    for(auto const& row:materials) {
-        if(!inventoryComplete || row.itemId.empty())availability.push_back(std::nullopt);
-        else { auto found=inventory.find(row.itemId);availability.push_back(found==inventory.end()?0:found->second); }
+    if(!ready){
+        visible.requirements.clear();visible.available.clear();visible.liveProgress=false;
     }
-    (void)ui.publishMaterialList(std::move(materials),std::move(availability),loaded->generation,session.lastPath,token);
-    // Cover the narrow hand-off where the active structure changes between the
-    // identity check above and publishing the snapshot.
-    if (StructureSession::getInstance().loaded() != loaded) {
-        ui.clearMaterials();
-        ui.requestMaterialList();
+    if(StructureSession::getInstance().loaded()!=session.loaded)return;
+    if(ui.publishMaterialLedger(std::move(whole),std::move(visible),token,hudRev,ready,w.inventoryComplete)){
+        w.publishedToken=token;w.publishedHudRevision=hudRev+1;w.dirty=false;
+        w.publishedKey=ready?std::optional<Key>{l.key}:std::nullopt;
     }
 }
-
-void refreshMaterialListAvailability(LocalPlayer& player) {
-    static std::uint64_t lastRefresh{};
-    auto& ui=StructureUiState::getInstance();auto const snapshot=ui.materialListView();
-    if(!snapshot || snapshot->requirements.empty())return;
-    auto const loaded=StructureSession::getInstance().loaded();
-    if(!loaded || loaded->generation!=snapshot->scope.generation)return;
-    auto const force=ui.consumeMaterialAvailabilityRefresh();
-    auto const now=GetTickCount64();if(!force && lastRefresh && now-lastRefresh<kAvailabilityRefreshMs)return;
-    lastRefresh=now;
-    bool inventoryComplete{};
-    auto const inventory=countInventoryItems(player,&inventoryComplete);
-    std::vector<std::optional<int>> counts;counts.reserve(snapshot->requirements.size());
-    for(auto const& row:snapshot->requirements) {
-        if(!inventoryComplete || row.itemId.empty())counts.push_back(std::nullopt);
-        else { auto found=inventory.find(row.itemId);counts.push_back(found==inventory.end()?0:found->second); }
-    }
-    if(StructureSession::getInstance().loaded()==loaded)(void)ui.setMaterialListAvailability(snapshot->scope,std::move(counts));
 }
-
-void refreshAvailability(LocalPlayer& player) {
-    static std::uint64_t lastRefreshMs{};
-    auto& ui = StructureUiState::getInstance();
-    if (!ui.materialHudEnabled()) return;
-
-    auto const snapshot = ui.materialHudView();
-    if (!snapshot) return;
-    auto const& requirements = snapshot->requirements;
-    if (requirements.empty()) return;
-    auto const now = GetTickCount64();
-    const bool force = gHudAvailabilityRefreshRequested.exchange(false, std::memory_order_acq_rel);
-    if (!force && lastRefreshMs != 0 && now - lastRefreshMs < kAvailabilityRefreshMs) return;
-    lastRefreshMs = now;
-
-    bool inventoryComplete{};
-    auto available = collectInventoryAvailability(player, requirements, &inventoryComplete);
-    (void)ui.setMaterialHudAvailability(snapshot->revision, std::move(available), inventoryComplete);
-}
-
-} // namespace
-
-void requestMaterialListRefresh() {
-    StructureUiState::getInstance().requestMaterialList();
-}
-
-void requestMaterialHudAvailabilityRefresh() {
-    gHudAvailabilityRefreshRequested.store(true, std::memory_order_release);
+void requestMaterialListRefresh(){StructureUiState::getInstance().requestMaterialList();}
+void requestMaterialHudAvailabilityRefresh(){
+    inventoryRequested.store(true,std::memory_order_release);
     StructureUiState::getInstance().requestMaterialAvailabilityRefresh();
 }
-
-void invalidateMaterialList() {
-    auto& ui = StructureUiState::getInstance();
-    ui.clearMaterials();
-    // Invalidation can come from Present or a world/render transition. The
-    // future/published key stay game-tick-owned; only this request crosses threads.
-    gMaterialListInvalidated.store(true, std::memory_order_release);
+void invalidateMaterialList(){
+    StructureUiState::getInstance().clearMaterials();
+    invalidated.store(true,std::memory_order_release);
 }
-
-void tickMaterialTracker(LocalPlayer& player) {
-    if (gMaterialListInvalidated.exchange(false, std::memory_order_acq_rel)) {
-        auto& worker = materialHudWorkerState();
-        worker.published.reset();
-        worker.publishedCounts.reset();
-        worker.nextScheduleAt = 0;
+void tickMaterialTracker(LocalPlayer& player){
+    auto& w=worker();auto& ui=StructureUiState::getInstance();
+    auto const loaded=StructureSession::getInstance().loaded();
+    bool reset=invalidated.exchange(false,std::memory_order_acq_rel);
+    if(reset || (w.palette && w.palette->source!=loaded)){
+        w.palette.reset();w.baseline.reset();w.publishedKey.reset();w.requested=false;w.dirty=true;w.nextScan=0;w.nextInventory=0;
     }
-    processPendingMaterialList(player);
-    refreshMaterialListAvailability(player);
-    updateMaterialHud(player);
-    refreshAvailability(player);
+    if(w.pending && w.pending->wait_for(std::chrono::milliseconds{0})==std::future_status::ready){
+        try{
+            auto result=app::takeFutureResult(w.pending);
+            if(w.palette && result.palette==w.palette){w.baseline=std::move(result);w.dirty=true;}
+        }catch(...){w.baseline.reset();w.dirty=true;w.nextScan=0;}
+    }
+    if(!loaded)return;
+    bool const requested=ui.consumeMaterialListRequest();
+    w.requested |= requested;
+    bool const active=requested || (w.requested && !ui.materialListReady()) || ui.guiVisible() || ui.materialHudEnabled() || clientOnlyGrabEnabled();
+    if(!active)return;
+    if(!w.palette)w.palette=makePalette(loaded);
+    auto key=projection::getMaterialProgressKey();
+    if(key && key->structureGeneration!=loaded->generation)key.reset();
+    auto now=GetTickCount64();
+    bool force=inventoryRequested.exchange(false,std::memory_order_acq_rel)|ui.consumeMaterialAvailabilityRefresh();
+    if(force || now>=w.nextInventory){
+        bool complete{};auto inventory=countInventoryItems(player,&complete);
+        w.dirty |= inventory!=w.inventory || complete!=w.inventoryComplete;
+        w.inventory=std::move(inventory);w.inventoryComplete=complete;w.nextInventory=now+interval;
+    }
+    // Reject old layer/origin immediately even while a delta worker owns the baseline.
+    if(w.publishedKey && (!key || !sameScope(*w.publishedKey,*key))){
+        ui.retireMaterialLedgerProgress();
+        w.publishedKey.reset();w.dirty=true;
+    }
+    auto const currentView=ui.materialListView();
+    bool ready=w.baseline && w.baseline->live && key && sameScope(w.baseline->key,*key);
+    // Avoid presenting an obsolete transform while a fresh baseline is in flight.
+    if(currentView && currentView->liveProgress && !ready && !w.pending){
+        w.dirty=true;
+    }
+    if(w.baseline && (w.dirty || requested || force || w.publishedToken!=ui.materialListToken() ||
+        w.publishedHudRevision!=ui.materialHudRevision()))publish(w,ui,ready);
+    if(!w.pending && now>=w.nextScan){
+        bool need=!w.baseline || (key && (!w.baseline->live || w.baseline->key!=*key));
+        if(need){
+            std::optional<Input> input;
+            if(key){
+                auto prev=w.baseline && w.baseline->live ? std::optional<Key>{w.baseline->key}:std::nullopt;
+                input=projection::captureMaterialProgress(*key,prev);
+                if(!input){w.nextScan=now+50;return;}
+            }
+            auto old=input && input->incremental?std::move(w.baseline):std::optional<Ledger>{};
+            if(old)w.baseline.reset();
+            auto palette=w.palette;
+            w.pending.emplace(std::async(std::launch::async,[palette,input=std::move(input),old=std::move(old)]() mutable{
+                return buildLedger(std::move(palette),std::move(input),std::move(old));
+            }));
+            w.nextScan=now+interval;
+        }
+    }
 }
-
-void shutdownMaterialTracker() {
-    // AppKernel has already closed and drained export BEFORE callback teardown.
+void shutdownMaterialTracker(){
     schematic::shutdown();
-    auto& worker = materialHudWorkerState();
-    if (worker.inFlight) {
-        auto inFlight = app::takePendingValue(worker.inFlight);
-        // The task owns only immutable structure data and performs finite CPU
-        // work. Join before the DLL unloads so no worker can execute old code.
-        app::invokeNativeCallback([&] { (void)inFlight.get(); }, [](char const* reason) noexcept {
-            app::reportNativeCallbackFailure("material tracker shutdown", reason);
+    auto& w=worker();
+    if(w.pending){
+        auto inFlight=app::takePendingValue(w.pending);
+        app::invokeNativeCallback([&]{(void)inFlight.get();},[](char const* reason) noexcept{
+            app::reportNativeCallbackFailure("material ledger shutdown",reason);
         });
     }
-    worker.published.reset();
-    worker.publishedCounts.reset();
-    worker.nextScheduleAt = 0;
-    gMaterialListInvalidated.store(false, std::memory_order_release);
-    gHudAvailabilityRefreshRequested.store(false, std::memory_order_release);
-    StructureUiState::getInstance().clearMaterialHud();
+    w=Worker{};
+    invalidated.store(false,std::memory_order_release);inventoryRequested.store(false,std::memory_order_release);
+    StructureUiState::getInstance().clearMaterials();
 }
-
 } // namespace lholo::structure::detail

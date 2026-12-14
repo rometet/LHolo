@@ -245,12 +245,7 @@ struct Job {
     double totalWork{};
     Report result;
     std::array<std::vector<Mismatch>,3> nearest;
-    std::map<std::string,MaterialCount> materials;
-    std::map<Block const*,std::pair<std::string,unsigned>> itemCache;
-    std::map<std::string,int> inventory;
-    bool inventoryComplete{};
-    std::map<std::string,MaterialCount>::const_iterator materialCursor;
-    bool finalizing{};
+
 };
 // Accessed exclusively by the existing game tick. Reset requests cross via
 // values/revision; reset() never touches a native job on the Present thread.
@@ -298,54 +293,6 @@ void record(Job& job, Cell world, VerificationState state, Block const* expected
         retainMismatch(job,{state,world,describe(expected),describe(actual),dx*dx+dy*dy+dz*dz,actualLiquid,actualExtra});
     }
 }
-std::optional<LoadedStructure::RenderBlock> entryAt(Job const& job,Cell local) {
-    auto const index=job.loaded->renderBlocks.find(
-        static_cast<int>(local.x),static_cast<int>(local.y),static_cast<int>(local.z));
-    if(!index)return {};
-    return job.loaded->renderBlocks[*index];
-}void addMaterial(Job& job, Block const* expected, VerificationState state,Cell local,BlockSource& source) {
-    if (!expected) return;
-    auto const door=expected->getState<bool>(VanillaStates::UpperBlockBit());
-    auto const head=expected->getState<bool>(VanillaStates::HeadPieceBit());
-    unsigned quantity=requiredItemRule(expected->getTypeName()).quantity;
-    if(door || head){
-        Cell mate=local;bool const other=* (door?door:head);
-        if(door)mate.y+=other?-1:1;
-        else {
-            auto const direction=expected->getState<int>(VanillaStates::Direction());
-            if(direction && *direction>=0 && *direction<4){
-                // Native direction vectors; placement/block-state rotation is
-                // still delegated to the game's transformer.
-                constexpr int stepX[4]{0,-1,0,1}; // South, West, North, East
-                mate.x+=stepX[*direction]*(other?-1:1);
-                constexpr int stepZ[4]{1,0,-1,0};
-                mate.z+=stepZ[*direction]*(other?-1:1);
-            }
-        }
-        auto const peer=mate==local?std::optional<LoadedStructure::RenderBlock>{}:entryAt(job,mate);
-        bool const peerVisible=peer && peer->block && peer->block->getTypeName()==expected->getTypeName()
-            && visible(job,mate,peer->materialIndex,peer->liquidMaterialIndex);
-        quantity=requiredItemRule(expected->getTypeName(),door.value_or(false),head.value_or(false),peerVisible).quantity;
-        if(peerVisible && quantity && state==VerificationState::Correct){
-            auto const world=job.transform.toWorld(mate);
-            BlockPos const pos{static_cast<int>(world.x),static_cast<int>(world.y),static_cast<int>(world.z)};
-            auto const& actual=source.getBlock(pos);
-            auto const* required=projection::detail::transformExpectedBlock(peer->block,job.rotation,job.mirror,job.placement.rotation==0 && job.placement.mirror==0);
-            if(!ready(source,pos,actual) || !required || placeholderBlock(required->getTypeName()))state=VerificationState::Unknown;
-            else if(!projection::detail::projectionStatesMatch(*required,actual))state=VerificationState::WrongState;
-        }
-    }
-    if(!quantity)return;
-    auto it = job.itemCache.find(expected);
-    if (it == job.itemCache.end()) {
-        auto const rule = requiredItemRule(expected->getTypeName());
-        auto item = block::resolvePlacementItem(*expected);
-        auto const key = rule.alias.empty() ? item.itemId : std::string{rule.alias};
-        it = job.itemCache.emplace(expected,std::pair{key,rule.quantity}).first;
-    }
-    auto const key = it->second.first.empty() ? "unmapped: " + std::string{expected->getTypeName()} : it->second.first;
-    job.materials[key].add(quantity,state);
-}
 void scanBlock(Job& job, LocalPlayer& player) {
     auto const& entry = job.loaded->renderBlocks[job.block++];
     Cell const local{entry.x,entry.y,entry.z};
@@ -378,7 +325,7 @@ void scanBlock(Job& job, LocalPlayer& player) {
     auto const* rowExpected=rowLiquid?liquid:(expected?expected:liquid);
     auto const* rowActual=rowLiquid?&actualLiquid:&actual;
     record(job,world,state,rowExpected,rowActual,true,rowLiquid,rowLiquid && bubble);
-    addMaterial(job,entry.block,bodyState,local,source); addMaterial(job,entry.liquid,liquidState,local,source);
+    // Material quantities are published by the common live ledger.
 
 }
 void scanAir(Job& job, LocalPlayer& player,std::size_t& budget) {
@@ -893,17 +840,8 @@ void tick(LocalPlayer& player) {
         }
     }
     if(job.block==loaded->renderBlocks.size() && job.air.region==loaded->regions.size()){
-        if(!job.finalizing){
-            for(auto& rows:job.nearest)for(auto& row:rows)job.result.mismatches.push_back(std::move(row));
-            std::sort(job.result.mismatches.begin(),job.result.mismatches.end(),nearerMismatch);
-            job.finalizing=true;job.materialCursor=job.materials.begin();
-            job.inventory=countInventoryItems(player,&job.inventoryComplete);
-        }
-        while(remaining && job.materialCursor!=job.materials.end()){
-            --remaining;auto const& [item,count]=*job.materialCursor++;
-            job.result.materials.push_back({item,count,(!job.inventoryComplete || item.starts_with("unmapped: "))?std::nullopt:std::optional<int>{job.inventory[item]}});
-        }
-        if(job.materialCursor!=job.materials.end())return;
+        for(auto& rows:job.nearest)for(auto& row:rows)job.result.mismatches.push_back(std::move(row));
+        std::sort(job.result.mismatches.begin(),job.result.mismatches.end(),nearerMismatch);
         job.result.running=false;
         job.result.progress=1.f;
         auto const published=detail::StructureSession::getInstance().publishVerificationIfCurrent(structure,[&]{

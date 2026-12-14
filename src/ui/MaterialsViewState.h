@@ -36,7 +36,7 @@ struct MaterialsViewState {
     std::uint64_t knownShortage{};
     std::size_t shortageKinds{};
     std::array<char,128> search{};
-    bool shortageFirst{};
+    bool shortageFirst{}, visibleScope{}, stackNotation{};
     std::string cachedSearch;
     bool cachedShortageFirst{};
     i18n::Language cachedLanguage{};

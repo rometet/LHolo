@@ -80,6 +80,9 @@
 #include "structure/StructureSession.h"
 #include "structure/ClientViewState.h"
 #include "structure/MaterialTypePresence.h"
+#include "structure/MaterialObservation.h"
+#include "structure/MaterialMultiplier.h"
+#include "io/MaterialJeExport.h"
 #include "structure/MaterialCountDelta.h"
 #include "structure/MaterialGrabRules.h"
 #include "structure/InventoryCountRules.h"
@@ -3423,6 +3426,89 @@ void testRedstoneNativeRenderPass() {
     }
 }
 
+void testUnifiedMaterialLedger() {
+    using namespace lholo::structure;
+    using namespace lholo::structure::detail;
+    for(unsigned required=1;required<=8;++required){
+        auto unknown=observedUnits(required,0,false);
+        LHOLO_CHECK(unknown.unknown==required && unknown.confirmedRemaining()==0);
+        for(unsigned actual=0;actual<=8;++actual){
+            auto const value=materialObservation(actual,true);
+            auto const body=observedUnits(required,value,false);
+            LHOLO_CHECK(materialObserved(value));
+            LHOLO_CHECK(body.total==required && body.placed==(std::min)(required,actual));
+            LHOLO_CHECK(body.remaining()==required-(std::min)(required,actual) && body.unknown==0);
+            LHOLO_CHECK(observedUnits(1,value,true).remaining()==0);
+        }
+    }
+    LHOLO_CHECK((pairedUnits(0,0)==MaterialUnits{1,0,1}));
+    LHOLO_CHECK((pairedUnits(materialObservation(0,false),0)==MaterialUnits{1,0,1}));
+    LHOLO_CHECK((pairedUnits(materialObservation(1,false),0)==MaterialUnits{1,1,0}));
+    LHOLO_CHECK((pairedUnits(materialObservation(0,false),materialObservation(0,false))==MaterialUnits{1,0,0}));
+    LHOLO_CHECK((pairedUnits(materialObservation(1,false),materialObservation(1,false))==MaterialUnits{1,1,0}));
+    // Deterministic stress: every edit replaces only one cell's old quantity
+    // contribution. Compare each batch against an independent full sum.
+    std::vector<std::uint8_t> cells(10000,0);
+    MaterialUnits ledger{cells.size()*4,0,cells.size()*4};
+    std::uint32_t seed=10427;
+    for(int batch=0;batch<100;++batch){
+        for(int edit=0;edit<100;++edit){
+            seed=1664525u*seed+1013904223u;
+            auto const index=seed%cells.size();
+            auto const next=materialObservation((seed>>16)%5,false);
+            LHOLO_CHECK(subtractUnits(ledger,observedUnits(4,cells[index],false)));
+            cells[index]=next;addUnits(ledger,observedUnits(4,next,false));
+        }
+        MaterialUnits full{};
+        for(auto value:cells)addUnits(full,observedUnits(4,value,false));
+        LHOLO_CHECK(ledger==full);
+    }
+    MaterialRequirement stone{.displayName="Stone",.typeName="minecraft:stone",
+        .itemId="minecraft:stone",.count=100,.key="item:minecraft:stone",
+        .placed=40,.unknown=10,.progressKnown=true};
+    MaterialListSnapshot whole;whole.scope={123,0};whole.requirements={stone};whole.available={20};whole.liveProgress=true;
+    LHOLO_CHECK(whole.shortage(0)==40);
+    LHOLO_CHECK(whole.requirements[0].confirmedRemaining()==50);
+    auto budget=computeGrabBudget(whole.requirements,{{"minecraft:stone",20}},true);
+    LHOLO_CHECK(budget.at("minecraft:stone")==30);
+    auto scaled=lholo::structure::material_rules::scaledMaterialSnapshot(whole,3);
+    LHOLO_CHECK(scaled.requirements[0].count==300 && scaled.requirements[0].placed==40);
+    LHOLO_CHECK(scaled.shortage(0)==240);
+    auto csv=lholo::structure::material_rules::renderJeCsv(whole);
+    LHOLO_CHECK(csv.find(",100,50,0,0,10,20,40")!=std::string::npos);
+    auto json=lholo::structure::material_rules::renderJeJson(whole);
+    LHOLO_CHECK(json.find("\"to_gather\": 40")!=std::string::npos);
+    auto other=stone;other.itemAux=2;other.placed=0;other.count=10;other.unknown=0;
+    auto variants=computeGrabBudget({stone,other},{{"minecraft:stone",20},{"minecraft:stone|aux=2",4}},true);
+    LHOLO_CHECK(variants.at("minecraft:stone")==30 && variants.at("minecraft:stone|aux=2")==6);
+    auto& ui=StructureUiState::getInstance();
+    ui.clearMaterials();ui.setMaterialHudWhole(false);
+    auto token=ui.materialListToken();
+    whole.scope.token=token;
+    auto visible=whole;visible.visibleScope=true;
+    visible.requirements[0].count=25;visible.requirements[0].placed=15;visible.requirements[0].unknown=0;
+    auto rev=ui.materialHudRevision();
+    LHOLO_CHECK(ui.publishMaterialLedger(whole,visible,token,rev,true,true));
+    auto views=ui.materialLedgerViews();
+    LHOLO_CHECK(views.first && views.second && views.first->revision==views.second->revision);
+    auto h=ui.materialHudView();
+    LHOLO_CHECK(h && h->ready && h->requirements[0].remaining()==10);
+    LHOLO_CHECK(ui.setMaterialIgnored(whole.scope,stone.key,true));
+    LHOLO_CHECK(!ui.materialHudView() && ui.visibleMaterialListView()->isIgnored(0));
+    LHOLO_CHECK(!ui.publishMaterialLedger(whole,visible,token,rev,true,true));
+    LHOLO_CHECK(ui.publishMaterialLedger(whole,visible,token,ui.materialHudRevision(),true,true));
+    LHOLO_CHECK(ui.materialHudView()->requirements.empty());
+    LHOLO_CHECK(ui.clearMaterialIgnored(whole.scope));
+    ui.setMaterialHudWhole(true);
+    LHOLO_CHECK(ui.publishMaterialLedger(whole,visible,token,ui.materialHudRevision(),true,true));
+    LHOLO_CHECK(ui.materialHudView()->requirements[0].remaining()==60);
+    ui.retireMaterialLedgerProgress();
+    LHOLO_CHECK(!ui.materialHudView() && !ui.materialListView()->liveProgress);
+    LHOLO_CHECK(ui.materialListView()->requirements[0].unknown==100);
+    LHOLO_CHECK(ui.visibleMaterialListView()->requirements.empty());
+    ui.clearMaterials();ui.setMaterialHudWhole(false);
+}
+
 int runStairShapeComparisonTests();
 int runMcstructureInputTests();
 int runStructureBlocksCompactTests();
@@ -3461,6 +3547,7 @@ int main() {
     testMaterialHudAvailabilityRevision();
     testMaterialAndVerifierHudConsistency();
     testMaterialDeltaLedger();
+    testUnifiedMaterialLedger();
     testMaterialHudPublicationRetirement();
     testMaterialHudImmutableView();
     testCaptureRequestsAndBounds();

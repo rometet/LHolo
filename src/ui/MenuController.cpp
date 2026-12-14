@@ -324,9 +324,14 @@ MenuModel buildStructureMenuModel(float effectiveUiScale) {
         }
         row.reserved=input::isDirectMenuHotkey(static_cast<std::size_t>(definition.id)) && binding.key==VK_F11;
     }
-    auto const materials=uiState().materialListView();
+    auto const [materials,visible]=uiState().materialLedgerViews();
     if(sessionSnapshot.loaded && materials && materials->scope.generation==sessionSnapshot.loaded->generation)
-        model.materialList=materials;
+        model.materialWholeList=materials;
+    if(sessionSnapshot.loaded && visible && visible->scope.generation==sessionSnapshot.loaded->generation)
+        model.materialVisibleList=visible;
+    model.materialHudWhole=uiState().materialHudWhole();
+    model.materialList=(model.materialsView && model.materialsView->visibleScope && model.materialVisibleList)
+        ? model.materialVisibleList : model.materialWholeList;
     return model;
 }
 
@@ -687,6 +692,7 @@ MenuActions buildStructureMenuActions(bool& refreshModel, std::uint64_t captureR
         refreshModel = true;
     };
     actions.requestMaterials = [] { structure::requestMaterialList();uiState().requestMaterialAvailabilityRefresh(); };
+    actions.setMaterialHudWhole = [&refreshModel](bool value){uiState().setMaterialHudWhole(value);refreshModel=true;};
     actions.ignoreMaterial = [&refreshModel](auto scope,auto const& key,bool ignored) {
         if(uiState().setMaterialIgnored(scope,key,ignored))refreshModel=true;
     };

@@ -337,8 +337,10 @@ LL_TYPE_INSTANCE_HOOK(SilentInventoryContentHook,ll::memory::HookPriority::Norma
             int index=0;
             for(auto const& desc:*packet.mSlots) {
                 if(index>=108)break;
-                if(desc.mStackSize>0 && desc.mImpl && desc.mImpl->isValid()) {
-                    auto name=desc.mImpl->getFullName();
+                if(desc.mStackSize>0 && desc.mImpl && desc.mImpl->isValid()
+                    && desc.mImpl->getType()==ItemDescriptor::InternalType::Default) {
+                    auto const native=desc.mImpl->getItem();
+                    auto name=native.mItem?structure::materialInventoryKey(desc.mImpl->getFullName(),native.mAuxValue):std::string{};
                     if(!name.empty())sess.slots.push_back({
                         std::move(name),static_cast<int>(desc.mStackSize),
                         desc.mNetIdVariant,index,
@@ -547,7 +549,7 @@ bool submitBatch(LocalPlayer& player) {
             if(count<=0 || count>=capacity || !positiveGrabNetId(held.mNetIdVariant.get()))continue;
             GrabBatchDestination destination{i,count,capacity,{}};
             for(auto const& source:sess.slots)
-                if(source.descriptor && source.id==held.getTypeName()
+                if(source.descriptor && source.id==structure::materialInventoryKey(held.getTypeName(),held.getAuxValue())
                     && sameGrabIdentity(*source.descriptor,held))
                     destination.compatibleSources.push_back(source.index);
             if(!destination.compatibleSources.empty())destinations.push_back(std::move(destination));
@@ -698,7 +700,7 @@ LL_TYPE_INSTANCE_HOOK(SilentTickHook,ll::memory::HookPriority::Low,
                 }
                 if(!existing.isNull()) {
                     int const count=static_cast<int>(existing.mCount);
-                    if(existing.getTypeName()!=move.itemId
+                    if(structure::materialInventoryKey(existing.getTypeName(),existing.getAuxValue())!=move.itemId
                         || count<1 || count>move.amount
                         || (move.approvedAmount>0 && count!=move.approvedAmount)) {
                         conflicted=true;break;
@@ -724,7 +726,7 @@ LL_TYPE_INSTANCE_HOOK(SilentTickHook,ll::memory::HookPriority::Low,
                     if(!item) {conflicted=true;break;}
                     ItemStack received{};
                     received.reinit(*item,move.approvedAmount,itemEntry.mAuxValue);
-                    if(received.isNull() || received.getTypeName()!=move.itemId) {
+                    if(received.isNull() || structure::materialInventoryKey(received.getTypeName(),received.getAuxValue())!=move.itemId) {
                         conflicted=true;break;
                     }                    received.mNetIdVariant->mVariant=*move.approvedNetId;
                     inventory.setItem(move.destinationSlot,received);

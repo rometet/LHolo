@@ -870,7 +870,7 @@ void resetDimensionSession() {
     gRegionSourceCache.reset();
     schematic::retireActiveProjection();
     uiState().cancelMenuRoutes();
-    uiState().clearMaterialHud();
+    detail::invalidateMaterialList();
 }
 
 bool hasHudInfo() {
@@ -1233,6 +1233,7 @@ void renderMaterialHud() {
     struct Row {
         std::size_t index;
         std::uint64_t missing;
+        bool known;
     };
     // Reuse sorted HUD rows while the immutable snapshot owner is unchanged.
     // Keep that owner alive so row indices never reference retired storage.
@@ -1242,11 +1243,13 @@ void renderMaterialHud() {
         cachedOwner = owner;
         cachedMissing.clear();
         for (std::size_t index = 0; index < materials.size(); ++index) {
-            auto const need = materials[index].count;
+            auto const need = materials[index].remaining();
             auto const have = index < available.size() ? std::max(0,available[index]) : 0;
             auto const miss = static_cast<std::uint64_t>(have) >= need
                 ? 0ULL : need - static_cast<std::uint64_t>(have);
-            if (miss > 0) cachedMissing.push_back({index, miss});
+            bool known=index>=snapshot.availabilityKnown.size() || snapshot.availabilityKnown[index];
+            if(!known && need)cachedMissing.push_back({index,need,false});
+            else if (miss > 0) cachedMissing.push_back({index, miss,true});
         }
         std::sort(cachedMissing.begin(), cachedMissing.end(),
             [](Row const& a, Row const& b) { return a.missing > b.missing; });
@@ -1305,6 +1308,8 @@ void renderMaterialHud() {
         }
         ImGui::TextUnformatted(i18n::tr(i18n::TextKey::MaterialHudTitle));
         ImGui::Separator();
+        std::uint64_t unconfirmed{};for(auto const& row:materials)unconfirmed+=row.unknown;
+        if(unconfirmed)ImGui::TextDisabled("%s: %llu",i18n::tr(i18n::TextKey::MaterialsLedgerUnknown),static_cast<unsigned long long>(unconfirmed));
         if (!snapshot.ready) {
             ImGui::TextDisabled("%s", i18n::tr(i18n::TextKey::MaterialHudScanning));
         } else if (!snapshot.availabilityComplete) {
@@ -1316,8 +1321,10 @@ void renderMaterialHud() {
                 i18n::tr(i18n::TextKey::MaterialHudComplete)
             );
         } else {
-            lholo::ui::MissingTotal total;for(auto const& row:missing)total.add(row.missing);
-            if(total.exact)ImGui::Text(i18n::tr(i18n::TextKey::MaterialHudSummary),missing.size(),static_cast<unsigned long long>(total.value));
+            lholo::ui::MissingTotal total;bool uncertain=false;
+            for(auto const& row:missing){if(row.known)total.add(row.missing);else uncertain=true;}
+            if(uncertain)ImGui::TextDisabled("%s",i18n::tr(i18n::TextKey::SchematicInventoryUnavailable));
+            if(total.exact && !uncertain)ImGui::Text(i18n::tr(i18n::TextKey::MaterialHudSummary),missing.size(),static_cast<unsigned long long>(total.value));
             else ImGui::Text(i18n::tr(i18n::TextKey::MaterialHudTypes),missing.size());
             constexpr std::size_t kMaxRows = 14;
             for (std::size_t index = 0; index < missing.size() && index < kMaxRows; ++index) {
@@ -1327,7 +1334,7 @@ void renderMaterialHud() {
                 ImGui::TextColored(
                     ImVec4(1.0f, 0.62f, 0.20f, 1.0f), "%s  %s",
                     lholo::ui::materialDisplayName(materials[row.index].displayName, materials[row.index].nameKey),
-                    lholo::ui::formatStackCount(row.missing, materials[row.index].stackSize).c_str()
+                    (lholo::ui::formatStackCount(row.missing, materials[row.index].stackSize)+(row.known?"":" ?")).c_str()
                 );
             }
             if (missing.size() > kMaxRows) {
