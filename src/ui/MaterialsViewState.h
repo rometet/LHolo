@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <memory>
 namespace lholo::ui {
+enum class MaterialSort { Total, Name, Placed, Remaining, Unknown, Owned, Shortage };
 struct MaterialsViewState {
     structure::detail::MaterialFilter filter{};
     // Persisted only for the session work view; the export format is a click-time
@@ -36,29 +37,52 @@ struct MaterialsViewState {
     std::uint64_t knownShortage{};
     std::size_t shortageKinds{};
     std::array<char,128> search{};
-    bool shortageFirst{}, visibleScope{}, stackNotation{};
+    bool shortageFirst{}, visibleScope{}, stackNotation{}, showDetails{};
     std::string cachedSearch;
     bool cachedShortageFirst{};
+    MaterialSort sortColumn{MaterialSort::Total},cachedSortColumn{MaterialSort::Total};
+    bool sortDescending{true},cachedSortDescending{true};
     i18n::Language cachedLanguage{};
     std::size_t cachedPresentationRevision{static_cast<std::size_t>(-1)};
     std::vector<std::size_t> presentationRows;
     std::size_t rebuilds{}, drawnRows{};
     void updatePresentation() {
         auto lang=i18n::language();
-        if(cachedPresentationRevision==rebuilds && cachedSearch==search.data() && cachedShortageFirst==shortageFirst && cachedLanguage==lang)return;
-        cachedPresentationRevision=rebuilds;cachedSearch=search.data();cachedShortageFirst=shortageFirst;cachedLanguage=lang;
+        if(cachedPresentationRevision==rebuilds && cachedSearch==search.data() && cachedShortageFirst==shortageFirst && cachedLanguage==lang && cachedSortColumn==sortColumn && cachedSortDescending==sortDescending)return;
+        cachedPresentationRevision=rebuilds;cachedSearch=search.data();cachedShortageFirst=shortageFirst;cachedLanguage=lang;cachedSortColumn=sortColumn;cachedSortDescending=sortDescending;
         presentationRows.clear();if(!cached)return;
         auto lower=[](std::string value){for(auto& c:value)if(c>='A'&&c<='Z')c=static_cast<char>(c-'A'+'a');return value;};
         auto query=lower(cachedSearch);
         for(auto i:visible){auto const& row=cached->requirements[i];
             if(query.empty() || lower(row.nameKey?i18n::tr(*row.nameKey):row.displayName).find(query)!=std::string::npos || lower(row.typeName).find(query)!=std::string::npos || lower(row.itemId).find(query)!=std::string::npos)presentationRows.push_back(i);
         }
-        if(shortageFirst)std::stable_sort(presentationRows.begin(),presentationRows.end(),[&](auto a,auto b){
-            auto sa=cached->shortage(a),sb=cached->shortage(b);
+        auto const key=shortageFirst?MaterialSort::Shortage:sortColumn;
+        bool const descending=shortageFirst||sortDescending;
+        auto numeric=[&](std::size_t i)->std::optional<std::uint64_t>{
+            auto const& row=cached->requirements[i];
+            switch(key){
+            case MaterialSort::Total:return row.count;
+            case MaterialSort::Placed:return row.placed;
+            case MaterialSort::Remaining:return row.remaining();
+            case MaterialSort::Unknown:return row.unknown;
+            case MaterialSort::Owned:
+                if(i<cached->available.size() && cached->available[i])return static_cast<std::uint64_t>(std::max(0,*cached->available[i]));
+                return std::nullopt;
+            case MaterialSort::Shortage:return cached->shortage(i);
+            default:return std::nullopt;
+            }
+        };
+        std::stable_sort(presentationRows.begin(),presentationRows.end(),[&](auto a,auto b){
             if(cached->isIgnored(a)!=cached->isIgnored(b))return !cached->isIgnored(a);
-            if(sa.has_value()!=sb.has_value())return sa.has_value();
-            return sa.value_or(0)>sb.value_or(0);
+            if(key==MaterialSort::Name){
+                auto const name=[&](auto i){auto const& r=cached->requirements[i];return std::string_view{r.nameKey?i18n::tr(*r.nameKey):r.displayName.c_str()};};
+                auto x=name(a),y=name(b);return descending?x>y:x<y;
+            }
+            auto x=numeric(a),y=numeric(b);
+            if(x.has_value()!=y.has_value())return x.has_value();
+            return descending?x.value_or(0)>y.value_or(0):x.value_or(0)<y.value_or(0);
         });
+
     }
 
     // Seeds the edit buffer from the committed multiplier. Called by the page
