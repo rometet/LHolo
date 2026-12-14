@@ -633,7 +633,7 @@ bool StructureUiState::publishMaterialLedger(MaterialListSnapshot whole, Materia
         if(source.isIgnored(i) || !row.remaining())continue;
         h->requirements.push_back(row);
         h->available.push_back(i<source.available.size()?source.available[i].value_or(0):0);
-        h->availabilityKnown.push_back(i<source.available.size() && source.available[i].has_value());
+        h->availabilityKnown.push_back(row.sourceCells || (i<source.available.size() && source.available[i].has_value()));
     }
     std::shared_ptr<MaterialListSnapshot const> retiredWhole,retiredVisible;
     std::shared_ptr<MaterialHudSnapshot const> retiredHud;

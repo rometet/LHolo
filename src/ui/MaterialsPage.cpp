@@ -128,7 +128,7 @@ void renderMaterialBill(MenuModel const& model,MenuActions const& actions,UiMetr
                 number(row.count);int col=2;
                 if(progress){ImGui::TableSetColumnIndex(col++);number(row.placed);ImGui::TableSetColumnIndex(col++);number(row.remaining());
                     ImGui::TableSetColumnIndex(col++);number(row.unknown);}
-                ImGui::TableSetColumnIndex(col++);if(owned)number(static_cast<std::uint64_t>(std::max(0,*owned)));else fitted("?");
+                ImGui::TableSetColumnIndex(col++);if(row.sourceCells)fitted("-");else if(owned)number(static_cast<std::uint64_t>(std::max(0,*owned)));else fitted("?");
                 ImGui::TableSetColumnIndex(col);
             }
             else{
@@ -137,7 +137,7 @@ void renderMaterialBill(MenuModel const& model,MenuActions const& actions,UiMetr
                     std::pair{TextKey::MaterialsLedgerRemaining,row.remaining()},std::pair{TextKey::MaterialsLedgerUnknown,row.unknown}}){
                     auto label=std::string{textFor(key)}+": "+(view.stackNotation?formatStackCount(n,row.stackSize):std::to_string(n));fitted(label.c_str());
                 }
-                if(owned){std::snprintf(count,sizeof(count),textFor(TextKey::MaterialsOwned),std::max(0,*owned));fitted(count);}else fitted(textFor(TextKey::MaterialsOwnedUnknown));
+                if(row.sourceCells)fitted("-");else if(owned){std::snprintf(count,sizeof(count),textFor(TextKey::MaterialsOwned),std::max(0,*owned));fitted(count);}else fitted(textFor(TextKey::MaterialsOwnedUnknown));
             }
             bool const warn=shortage&&*shortage&&!snapshot->isIgnored(index);
             if(warn)ImGui::PushStyleColor(ImGuiCol_Text,{1.f,.72f,.34f,1.f});

@@ -247,7 +247,11 @@ CorrectionProgressChanges updateCorrectionTracker(ProjectionState& state, BlockS
                 && (!expectedLiquid || !structure::placeholderBlock(expectedLiquid->getTypeName()));
             if (ready) {
                 auto const body = structure::observedBodyMaterial(expected, actual, !bodyTypeWrong && !bodyMissing);
-                bool const liquid = expectedLiquid && !liquidMissing && !liquidCellOccupiedBySolid &&
+                // The world can use either stationary or flowing runtime IDs
+                // for the same fluid. Only a different body is a solid obstacle.
+                bool const sameFluidBody = expectedLiquid && structure::materialFluid(actual.getTypeName())
+                    && block::materialKey(actual.getTypeName())==block::materialKey(expectedLiquid->getTypeName());
+                bool const liquid = expectedLiquid && !liquidMissing && (!liquidCellOccupiedBySolid || sameFluidBody) &&
                     (structure::materialFluid(expectedLiquid->getTypeName())
                         ? structure::materialFluidSource(actualLiquid) &&
                           block::materialKey(expectedLiquid->getTypeName()) == block::materialKey(actualLiquid.getTypeName())

@@ -22,6 +22,7 @@ struct MaterialRequirement {
     std::uint64_t placed{}, unknown{};
     bool progressKnown{}, autoGrab{true};
     int itemAux{};
+    bool sourceCells{}; // fluid locations, not consumable inventory items
     std::uint64_t remaining() const { return count - std::min(count, placed); }
     std::uint64_t confirmedRemaining() const { return remaining() - std::min(remaining(), unknown); }
 };
@@ -43,6 +44,7 @@ struct MaterialListSnapshot {
         return !key.empty() && ignored.contains(key);
     }
     std::optional<std::uint64_t> shortage(std::size_t index) const {
+        if (requirements[index].sourceCells) return requirements[index].remaining();
         if (index >= available.size() || !available[index]) return std::nullopt;
         auto const count = static_cast<std::uint64_t>(std::max(0, *available[index]));
         auto const remaining = requirements[index].remaining();
