@@ -107,7 +107,7 @@ std::shared_ptr<Palette const> makePalette(std::shared_ptr<LoadedStructure const
             row.nameKey=(name=="minecraft:water" || name=="minecraft:flowing_water")?i18n::TextKey::MaterialWater:i18n::TextKey::MaterialLava;
             // A bucket can be reused. Count source cells, not a mandatory
             // number of consumable buckets; automatic acquisition is disabled.
-            row.itemId.clear();row.itemAux=0;row.autoGrab=false;
+            row.itemId.clear();row.itemAux=0;row.autoGrab=false;row.sourceCells=true;
         }
         row.key=row.itemId.empty()?block::materialKey(name):"item:"+materialInventoryKey(row.itemId,row.itemAux);
         auto [it,inserted]=identities.try_emplace(row.key,p->rows.size());

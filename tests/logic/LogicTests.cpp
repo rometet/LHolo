@@ -3485,6 +3485,16 @@ void testUnifiedMaterialLedger() {
     LHOLO_CHECK(whole.requirements[0].confirmedRemaining()==50);
     auto budget=computeGrabBudget(whole.requirements,{{"minecraft:stone",20}},true);
     LHOLO_CHECK(budget.at("minecraft:stone")==30);
+    MaterialRequirement water{.displayName="Water sources",.typeName="minecraft:water",
+        .count=2,.key="minecraft:water",.progressKnown=true,.autoGrab=false,.sourceCells=true};
+    MaterialListSnapshot fluids;fluids.requirements={water};fluids.available={std::nullopt};
+    LHOLO_CHECK(fluids.shortage(0)==2 && fluids.matches(0,MaterialFilter::Shortage));
+    LHOLO_CHECK(summarizeMaterials(fluids).unknownKinds==0);
+    LHOLO_CHECK(computeGrabBudget(fluids.requirements,{{"minecraft:water_bucket",1}},true).empty());
+    fluids.requirements[0].placed=1;
+    LHOLO_CHECK(fluids.shortage(0)==1);
+    fluids.requirements[0].placed=2;
+    LHOLO_CHECK(fluids.shortage(0)==0 && !fluids.matches(0,MaterialFilter::Shortage));
     auto scaled=lholo::structure::material_rules::scaledMaterialSnapshot(whole,3);
     LHOLO_CHECK(scaled.requirements[0].count==300 && scaled.requirements[0].placed==40);
     LHOLO_CHECK(scaled.shortage(0)==240);

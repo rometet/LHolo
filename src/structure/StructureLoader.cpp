@@ -1244,7 +1244,7 @@ void renderMaterialHud() {
         cachedMissing.clear();
         for (std::size_t index = 0; index < materials.size(); ++index) {
             auto const need = materials[index].remaining();
-            auto const have = index < available.size() ? std::max(0,available[index]) : 0;
+            auto const have = !materials[index].sourceCells && index < available.size() ? std::max(0,available[index]) : 0;
             auto const miss = static_cast<std::uint64_t>(have) >= need
                 ? 0ULL : need - static_cast<std::uint64_t>(have);
             bool known=index>=snapshot.availabilityKnown.size() || snapshot.availabilityKnown[index];
