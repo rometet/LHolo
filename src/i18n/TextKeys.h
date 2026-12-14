@@ -481,6 +481,9 @@
     LHOLO_TEXT_KEY("verifier.fullStates", VerifierFullStates, "") \
     LHOLO_TEXT_KEY("materials.totalTitle", MaterialsTotalTitle, "") \
     LHOLO_TEXT_KEY("materials.ledger.whole", MaterialsLedgerWhole, "") \
+    LHOLO_TEXT_KEY("materials.options", MaterialsOptions, "") \
+    LHOLO_TEXT_KEY("materials.details", MaterialsDetails, "") \
+    LHOLO_TEXT_KEY("materials.compactSummary", MaterialsCompactSummary, "") \
     LHOLO_TEXT_KEY("materials.ledger.visible", MaterialsLedgerVisible, "") \
     LHOLO_TEXT_KEY("materials.ledger.hudWhole", MaterialsLedgerHudWhole, "") \
     LHOLO_TEXT_KEY("materials.ledger.stacks", MaterialsLedgerStacks, "") \

@@ -39,9 +39,10 @@ void renderMenu(MenuModel& model, MenuActions const& actions, UiMetrics const& m
     bool open = true;
     auto const display = ImGui::GetIO().DisplaySize;
     auto const margin = std::max(18.0f * metrics.scale, std::min(display.x, display.y) * 0.025f);
+    bool const wideMaterials=model.page==MenuPage::Materials && display.x>=900.f;
     auto const windowSize = ImVec2(
-        std::min(std::max(display.x * 0.86f, 720.0f), std::max(320.0f, display.x - margin * 2.0f)),
-        std::min(std::max(display.y * 0.84f, 480.0f), std::max(280.0f, display.y - margin * 2.0f))
+        std::min(std::max(display.x * (wideMaterials?0.96f:0.86f), 720.0f), std::max(320.0f, display.x - margin * 2.0f)),
+        std::min(std::max(display.y * (wideMaterials?0.94f:0.84f), 480.0f), std::max(280.0f, display.y - margin * 2.0f))
     );
     ImGui::SetNextWindowPos(ImVec2(display.x * 0.5f, display.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
     ImGui::SetNextWindowSize(windowSize, ImGuiCond_Always);
@@ -51,7 +52,7 @@ void renderMenu(MenuModel& model, MenuActions const& actions, UiMetrics const& m
                 | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoNavFocus
                 | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoScrollbar
         )) {
-        bool const twoPane = !metrics.compact || (display.x>=600.f && metrics.scale<=1.5f);
+        bool const twoPane = !wideMaterials && (!metrics.compact || (display.x>=600.f && metrics.scale<=1.5f));
         if (twoPane) {
             auto const available = ImGui::GetContentRegionAvail();
             auto navText = 0.0f;

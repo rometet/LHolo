@@ -307,13 +307,13 @@ void testUi() {
     std::snprintf(presentation.search.data(),presentation.search.size(),"no_such_material_fixture");frame();
     check(presentation.presentationRows.empty()&&presentation.visible==priorRows,"screen search leaves export filter unchanged");
     presentation.search.fill(0);presentation.shortageFirst=false;frame();
+    presentation.sortColumn=MaterialSort::Total;presentation.sortDescending=false;frame();
+    check(presentation.presentationRows.size()<2 || presentation.cached->requirements[presentation.presentationRows.front()].count<=presentation.cached->requirements[presentation.presentationRows.back()].count,"column sort ascending");
+    presentation.sortDescending=true;frame();
     activate(lholo::i18n::TextKey::MaterialsExport);check(exports==1,"export button real action");
     activate(lholo::i18n::TextKey::MaterialsAll);
-    auto* card=ImGui::FindWindowByName("MaterialsTests/##Materials");
-    if(!card)for(auto* candidate:context->Windows)if(std::string_view(candidate->Name).find("/##Materials_")!=std::string_view::npos
-        && std::string_view(candidate->Name).find("MaterialsWorkTable")==std::string_view::npos){card=candidate;break;}
-    check(card!=nullptr,"material card");
-    auto* table=context->Tables.GetByKey(card->GetID("##MaterialsWorkTable"));check(table && table->InnerWindow,"material table");
+    auto* table=context->Tables.GetByKey(window->GetID("##MaterialsWorkTable"));
+    check(table && table->InnerWindow,"material table directly owns the page");
     auto const tableSeed=table->ID;auto const snapshot=state.materialListView();
     auto const identity=std::to_string(snapshot->scope.generation)+":"+std::to_string(snapshot->scope.token)+":"+snapshot->requirements[0].key;
     auto const rowSeed=ImHashStr(identity.c_str(),0,tableSeed);

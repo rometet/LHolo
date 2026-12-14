@@ -72,77 +72,107 @@ void renderMaterialBill(MenuModel const& model,MenuActions const& actions,UiMetr
     auto const snapshot=view.cached;
     if(!snapshot) {ImGui::TextWrapped("%s",textFor(TextKey::MaterialsLoading));return;}
     auto const& summary=view.summary;
-    ImGui::TextWrapped(textFor(TextKey::MaterialsOriginal),static_cast<unsigned long long>(summary.original),snapshot->requirements.size());
-    ImGui::TextWrapped(textFor(TextKey::MaterialsWorking),static_cast<unsigned long long>(summary.working),
-        static_cast<unsigned long long>(summary.excluded),summary.excludedKinds);
-    if(summary.unknownKinds)ImGui::TextWrapped(textFor(TextKey::MaterialsUnknownKinds),summary.unknownKinds);
     if(snapshot->visibleScope && !snapshot->liveProgress) {
         ImGui::TextDisabled("%s",textFor(TextKey::MaterialsLedgerScanning));return;
     }
-    if(!snapshot->requirements.empty() && snapshot->requirements.front().progressKnown) {
-        ImGui::TextWrapped(textFor(TextKey::MaterialsLedgerSummary),
-            static_cast<unsigned long long>(summary.placed),static_cast<unsigned long long>(summary.remaining),
-            static_cast<unsigned long long>(summary.unconfirmed));
-        if(!snapshot->liveProgress)ImGui::TextDisabled("%s",textFor(TextKey::MaterialsLedgerScanning));
-    }
+    if(!snapshot->liveProgress && !snapshot->requirements.empty() && snapshot->requirements.front().progressKnown)
+        ImGui::TextDisabled("%s",textFor(TextKey::MaterialsLedgerScanning));
+    if(summary.unconfirmed)ImGui::TextDisabled("%s: %llu",textFor(TextKey::MaterialsLedgerUnknown),
+        static_cast<unsigned long long>(summary.unconfirmed));
     auto const& rows=view.presentationRows;
-    ImGui::TextWrapped(textFor(TextKey::MaterialsShown),rows.size(),snapshot->requirements.size());
+    if(!interactive)ImGui::TextWrapped(textFor(TextKey::MaterialsShown),rows.size(),snapshot->requirements.size());
     if(rows.empty()) {ImGui::TextWrapped("%s",textFor(TextKey::MaterialsEmpty));return;}
     auto const font=ImGui::GetFontSize();
-    auto const iconTarget=std::max(ImGui::GetTextLineHeight(),24.f*metrics.scale);
+    auto const iconTarget=std::max(ImGui::GetTextLineHeight(),22.f*metrics.scale);
     bool const progress=!snapshot->requirements.empty() && snapshot->requirements.front().progressKnown;
-    bool const columns=interactive&&ImGui::GetContentRegionAvail().x>=font*(progress?55.f:35.f);
-    int const ignoreColumn=columns?(progress?7:4):2;
-    auto const rowHeight=std::max(iconTarget,ImGui::GetTextLineHeightWithSpacing()*(columns?1:progress?6:3))+ImGui::GetStyle().CellPadding.y*2;
+    bool const details=progress && view.showDetails;
+    int const ignoreColumn=progress?(details?7:5):4;
+    auto const rowHeight=std::max(iconTarget,ImGui::GetFrameHeight())+ImGui::GetStyle().CellPadding.y*2;
     auto const height=areaHeight>0 ? std::max(rowHeight+ImGui::GetFrameHeight(),areaHeight) : std::max(1.f,ImGui::GetContentRegionAvail().y);
+    auto const nameWidth=std::max(font*5.f,std::min(font*17.f,ImGui::GetContentRegionAvail().x*.44f));
+    auto const numberWidth=font*(view.stackNotation?10.f:4.5f);
+    auto const ignoreWidth=std::max(ImGui::GetFrameHeight(),ImGui::CalcTextSize(textFor(TextKey::MaterialsIgnore)).x)+ImGui::GetStyle().FramePadding.x*2;
+    auto const minimumWidth=nameWidth+numberWidth*(ignoreColumn-1)+ignoreWidth+2*ImGui::GetStyle().CellPadding.x*(ignoreColumn+1);
+    // Never switch to multi-line cards. On smaller viewports the table scrolls
+    // horizontally, with the material name and header pinned.
+    auto const availableWidth=std::max(1.f,ImGui::GetContentRegionAvail().x);
+    auto const innerWidth=std::max(minimumWidth,availableWidth-ImGui::GetStyle().ScrollbarSize);
+    bool const horizontallyConstrained=minimumWidth>availableWidth;
     if(ImGui::BeginTable("##MaterialsWorkTable",ignoreColumn+1,ImGuiTableFlags_BordersInnerH|ImGuiTableFlags_RowBg
-        |ImGuiTableFlags_ScrollY|ImGuiTableFlags_SizingStretchProp|ImGuiTableFlags_NoSavedSettings,ImVec2(0,height))) {
-        ImGui::TableSetupColumn(textFor(TextKey::ColumnItem),ImGuiTableColumnFlags_WidthStretch,columns?2.5f:1.f);
-        if(columns){
-            auto column=[&](TextKey k){ImGui::TableSetupColumn(textFor(k),ImGuiTableColumnFlags_WidthStretch,1.f);};
-            column(TextKey::MaterialsNeedColumn);
-            if(progress){column(TextKey::MaterialsLedgerPlaced);column(TextKey::MaterialsLedgerRemaining);column(TextKey::MaterialsLedgerUnknown);}
-            column(TextKey::MaterialsOwnedColumn);column(TextKey::MaterialsShortColumn);
-        }else ImGui::TableSetupColumn(textFor(TextKey::MaterialsCounts),ImGuiTableColumnFlags_WidthStretch,1.f);
-        auto const ignoreWidth=std::max(ImGui::GetFrameHeight(),ImGui::CalcTextSize(textFor(TextKey::MaterialsIgnore)).x)+ImGui::GetStyle().FramePadding.x*2;
+        |ImGuiTableFlags_ScrollX|ImGuiTableFlags_ScrollY|ImGuiTableFlags_SizingFixedFit
+        |ImGuiTableFlags_Resizable|ImGuiTableFlags_NoSavedSettings,ImVec2(0,height),innerWidth)) {
+        ImGui::TableSetupColumn(textFor(TextKey::ColumnItem),
+            horizontallyConstrained?ImGuiTableColumnFlags_WidthFixed:ImGuiTableColumnFlags_WidthStretch,
+            horizontallyConstrained?nameWidth:2.5f);
+        auto column=[&](TextKey k){ImGui::TableSetupColumn(textFor(k),ImGuiTableColumnFlags_WidthFixed,
+            std::max(numberWidth,ImGui::CalcTextSize(textFor(k)).x+font));};
+        column(TextKey::MaterialsNeedColumn);
+        if(progress){
+            if(details)column(TextKey::MaterialsLedgerPlaced);
+            column(TextKey::MaterialsLedgerRemaining);
+            if(details)column(TextKey::MaterialsLedgerUnknown);
+        }
+        column(TextKey::MaterialsOwnedColumn);column(TextKey::MaterialsShortColumn);
         ImGui::TableSetupColumn(textFor(TextKey::MaterialsIgnore),ImGuiTableColumnFlags_WidthFixed,ignoreWidth);
-        ImGui::TableSetupScrollFreeze(0,1);
+        ImGui::TableSetupScrollFreeze(nameWidth<availableWidth*.75f?1:0,1);
         ImGui::TableNextRow(ImGuiTableRowFlags_Headers);
-        for(int column=0;column<=ignoreColumn;++column){ImGui::TableSetColumnIndex(column);fitted(ImGui::TableGetColumnName(column));}
+        auto const header=[&](int column,MaterialSort key){
+            ImGui::TableSetColumnIndex(column);
+            auto label=std::string{ImGui::TableGetColumnName(column)};
+            if(view.sortColumn==key && !view.shortageFirst)label+=view.sortDescending?" v":" ^";
+            ImGui::PushID(column);
+            if(interactive && ImGui::Selectable((label+"###SortMaterial").c_str(),false)){
+                if(view.sortColumn==key && !view.shortageFirst)view.sortDescending=!view.sortDescending;
+                else {view.sortColumn=key;view.sortDescending=key!=MaterialSort::Name;}
+                view.shortageFirst=false;
+            }else if(!interactive)fitted(label.c_str());
+            ImGui::PopID();
+        };
+        int h=0;header(h++,MaterialSort::Name);header(h++,MaterialSort::Total);
+        if(progress){
+            if(details)header(h++,MaterialSort::Placed);
+            header(h++,MaterialSort::Remaining);
+            if(details)header(h++,MaterialSort::Unknown);
+        }
+        header(h++,MaterialSort::Owned);header(h++,MaterialSort::Shortage);
+        ImGui::TableSetColumnIndex(ignoreColumn);fitted(ImGui::TableGetColumnName(ignoreColumn));
+        view.updatePresentation();
         ImGuiListClipper clipper;clipper.Begin(static_cast<int>(rows.size()),rowHeight);
         while(clipper.Step())for(int visible=clipper.DisplayStart;visible<clipper.DisplayEnd;++visible){
             auto const index=rows[static_cast<std::size_t>(visible)];auto const& row=snapshot->requirements[index];
             auto const identity=std::to_string(snapshot->scope.generation)+":"+std::to_string(snapshot->scope.token)+":"+row.key;
             ++view.drawnRows;ImGui::PushID(identity.c_str());ImGui::TableNextRow(ImGuiTableRowFlags_None,rowHeight);ImGui::TableSetColumnIndex(0);
-            auto const iconSize=std::min(iconTarget,ImGui::GetContentRegionAvail().x*.25f);
+            auto const iconSize=std::max(1.f,std::min(iconTarget,ImGui::GetContentRegionAvail().x*.25f));
             drawBlockIcon(model.blockIcons,row.typeName,row.itemId,ImGui::GetCursorScreenPos(),iconSize);
             ImGui::Dummy(ImVec2(iconSize,iconSize));ImGui::SameLine(0,metrics.gap*.5f);
             ImGui::BeginGroup();fitted(nameFor(row),false);
-            if(!columns)fitted(row.typeName.c_str(),false);
             ImGui::EndGroup();
             if(ImGui::IsItemHovered()){ImGui::BeginTooltip();ImGui::TextUnformatted(nameFor(row));ImGui::TextUnformatted(row.typeName.c_str());ImGui::TextUnformatted(row.itemId.c_str());ImGui::TextUnformatted(row.key.c_str());if(snapshot->isIgnored(index))ImGui::TextUnformatted(textFor(TextKey::MaterialsIgnored));ImGui::EndTooltip();}
             auto const shortage=snapshot->shortage(index);auto const owned=index<snapshot->available.size()?snapshot->available[index]:std::optional<int>{};
-            ImGui::TableSetColumnIndex(1);char count[100]{};
-            auto number=[&](std::uint64_t n){auto label=view.stackNotation?formatStackCount(n,row.stackSize):std::to_string(n);fitted(label.c_str(),false);if(ImGui::IsItemHovered())ImGui::SetTooltip("%s",formatStackCount(n,row.stackSize).c_str());};
-            if(columns){
-                number(row.count);int col=2;
-                if(progress){ImGui::TableSetColumnIndex(col++);number(row.placed);ImGui::TableSetColumnIndex(col++);number(row.remaining());
-                    ImGui::TableSetColumnIndex(col++);number(row.unknown);}
-                ImGui::TableSetColumnIndex(col++);if(row.sourceCells)fitted("-");else if(owned)number(static_cast<std::uint64_t>(std::max(0,*owned)));else fitted("?");
-                ImGui::TableSetColumnIndex(col);
+            ImGui::TableSetColumnIndex(1);
+            auto rightText=[&](std::string const& label){
+                auto const free=ImGui::GetContentRegionAvail().x;
+                auto const width=ImGui::CalcTextSize(label.c_str()).x;
+                if(free>width)ImGui::SetCursorPosX(ImGui::GetCursorPosX()+free-width);
+                fitted(label.c_str(),false);
+            };
+            auto number=[&](std::uint64_t n){
+                auto label=view.stackNotation && !row.sourceCells?formatStackCount(n,row.stackSize):std::to_string(n);
+                rightText(label);
+                if(ImGui::IsItemHovered() && !row.sourceCells)ImGui::SetTooltip("%s",formatStackCount(n,row.stackSize).c_str());
+            };
+            number(row.count);int col=2;
+            if(progress){
+                if(details){ImGui::TableSetColumnIndex(col++);number(row.placed);}
+                ImGui::TableSetColumnIndex(col++);number(row.remaining());
+                if(details){ImGui::TableSetColumnIndex(col++);number(row.unknown);}
             }
-            else{
-                std::snprintf(count,sizeof(count),textFor(TextKey::MaterialsRequired),static_cast<unsigned long long>(row.count));fitted(count);
-                if(progress)for(auto const& [key,n]:{std::pair{TextKey::MaterialsLedgerPlaced,row.placed},
-                    std::pair{TextKey::MaterialsLedgerRemaining,row.remaining()},std::pair{TextKey::MaterialsLedgerUnknown,row.unknown}}){
-                    auto label=std::string{textFor(key)}+": "+(view.stackNotation?formatStackCount(n,row.stackSize):std::to_string(n));fitted(label.c_str());
-                }
-                if(row.sourceCells)fitted("-");else if(owned){std::snprintf(count,sizeof(count),textFor(TextKey::MaterialsOwned),std::max(0,*owned));fitted(count);}else fitted(textFor(TextKey::MaterialsOwnedUnknown));
-            }
+            ImGui::TableSetColumnIndex(col++);
+            if(row.sourceCells)rightText("-");else if(owned)number(static_cast<std::uint64_t>(std::max(0,*owned)));else rightText("?");
+            ImGui::TableSetColumnIndex(col);
             bool const warn=shortage&&*shortage&&!snapshot->isIgnored(index);
             if(warn)ImGui::PushStyleColor(ImGuiCol_Text,{1.f,.72f,.34f,1.f});
-            if(shortage){if(columns)number(*shortage);else{std::snprintf(count,sizeof(count),textFor(TextKey::MaterialsMissing),static_cast<unsigned long long>(*shortage));fitted(count);}}
-            else fitted(columns?"?":textFor(TextKey::MaterialsMissingUnknown));
+            if(shortage)number(*shortage);else rightText("?");
             if(warn)ImGui::PopStyleColor();
             ImGui::TableSetColumnIndex(ignoreColumn);bool ignored=snapshot->isIgnored(index);
             ImGui::BeginDisabled(!interactive || !actions.ignoreMaterial || !snapshot->scope.generation || row.key.empty());
@@ -157,25 +187,47 @@ void renderMaterialBill(MenuModel const& model,MenuActions const& actions,UiMetr
 void renderMaterialsPage(MenuModel& model,MenuActions const& actions,UiMetrics const& metrics) {
     if(!model.materialsView)model.materialsView=std::make_shared<MaterialsViewState>();
     auto& view=*model.materialsView;
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing,ImVec2(metrics.gap*.65f,metrics.gap*.45f));
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,ImVec2(metrics.gap*.65f,metrics.gap*.3f));
     if(model.materialWholeList){
-        if(ImGui::RadioButton(textFor(TextKey::MaterialsLedgerWhole),!view.visibleScope))view.visibleScope=false;
-        nextIfFits(textFor(TextKey::MaterialsLedgerVisible),metrics,true);
-        if(ImGui::RadioButton(textFor(TextKey::MaterialsLedgerVisible),view.visibleScope))view.visibleScope=true;
+        ImGui::SetNextItemWidth(std::min(ImGui::GetContentRegionAvail().x,ImGui::GetFontSize()*12.f));
+        if(ImGui::BeginCombo("##MaterialScope",textFor(view.visibleScope?TextKey::MaterialsLedgerVisible:TextKey::MaterialsLedgerWhole))){
+            if(ImGui::Selectable(textFor(TextKey::MaterialsLedgerWhole),!view.visibleScope))view.visibleScope=false;
+            if(ImGui::Selectable(textFor(TextKey::MaterialsLedgerVisible),view.visibleScope))view.visibleScope=true;
+            ImGui::EndCombo();
+        }
         model.materialList=view.visibleScope && model.materialVisibleList ? model.materialVisibleList : model.materialWholeList;
-        if(ImGui::Checkbox(textFor(TextKey::MaterialsLedgerHudWhole),&model.materialHudWhole) && actions.setMaterialHudWhole)
-            actions.setMaterialHudWhole(model.materialHudWhole);
-        ImGui::Checkbox(textFor(TextKey::MaterialsLedgerStacks),&view.stackNotation);
+        nextIfFits(textFor(TextKey::MaterialsSearch),metrics);
     }
-    view.update(model.materialList);
-    if(model.materialList)ImGui::TextWrapped(textFor(TextKey::MaterialsSource),model.materialList->source.c_str());
+    auto const searchWidth=std::max(1.f,std::min(ImGui::GetContentRegionAvail().x,ImGui::GetFontSize()*16.f));
+    ImGui::SetNextItemWidth(searchWidth);
+    ImGui::InputTextWithHint("##MaterialSearch",textFor(TextKey::MaterialsSearch),view.search.data(),view.search.size());
     constexpr std::array keys{TextKey::MaterialsAll,TextKey::MaterialsShortage,TextKey::MaterialsIgnored,TextKey::MaterialsLedgerRemaining};
-    for(int filter=0;filter<4;++filter) {
-        if(filter)nextIfFits(textFor(keys[filter]),metrics,true);
+    for(int filter=0;filter<4;++filter){
+        nextIfFits(textFor(keys[filter]),metrics,true);
         if(ImGui::RadioButton(textFor(keys[filter]),static_cast<int>(view.filter)==filter))view.filter=static_cast<MaterialFilter>(filter);
     }
-    auto const snapshot=model.materialList;
+    nextIfFits(textFor(TextKey::MaterialRefresh),metrics);
     ImGui::BeginDisabled(!model.hasLoadedStructure || !actions.requestMaterials);
     if(ImGui::Button(textFor(TextKey::MaterialRefresh)) && actions.requestMaterials)actions.requestMaterials();ImGui::EndDisabled();
+    nextIfFits(textFor(TextKey::MaterialsOptions),metrics);
+    if(ImGui::Button(textFor(TextKey::MaterialsOptions)))ImGui::OpenPopup("##MaterialOptions");
+    view.update(model.materialList);
+    auto const snapshot=model.materialList;
+    if(ImGui::BeginPopup("##MaterialOptions")){
+        if(model.materialWholeList && ImGui::Checkbox(textFor(TextKey::MaterialsLedgerHudWhole),&model.materialHudWhole) && actions.setMaterialHudWhole)
+            actions.setMaterialHudWhole(model.materialHudWhole);
+        ImGui::Checkbox(textFor(TextKey::MaterialsLedgerStacks),&view.stackNotation);
+        ImGui::Checkbox(textFor(TextKey::MaterialsDetails),&view.showDetails);
+        ImGui::Checkbox(textFor(TextKey::MaterialsSortShortage),&view.shortageFirst);
+        constexpr std::array formatOptions{std::pair{io::MaterialExportFormat::Tsv,TextKey::MaterialsFormatTsv},
+            std::pair{io::MaterialExportFormat::JeCsv,TextKey::MaterialsFormatCsv},
+            std::pair{io::MaterialExportFormat::JeJson,TextKey::MaterialsFormatJson}};
+        for(auto const& [formatValue,formatKey] : formatOptions)
+            if(ImGui::RadioButton(textFor(formatKey),view.exportFormat==formatValue))view.exportFormat=formatValue;
+        ImGui::TextWrapped("%s",textFor(TextKey::MaterialsTotalHint));
+        ImGui::EndPopup();
+    }
     // Build multiplier (MAT-02). The text buffer lives in the view, not in this
     // function: a local buffer would be rebuilt from the committed value on
     // every frame and the typed digits would vanish before Enter. The edit is
@@ -207,44 +259,13 @@ void renderMaterialsPage(MenuModel& model,MenuActions const& actions,UiMetrics c
     // Rebuild in the same frame so the table, the totals and the export button
     // below all describe the multiplier the user just committed.
     view.update(model.materialList);
-    // State the applied value and its scope explicitly. The user reported the
-    // multiplier "behaving incorrectly"; the most likely cause is assuming it
-    // also scales the HUD or the placement report, which it deliberately does
-    // not (those act on one build).
-    if(view.multiplier>1) {
-        ImGui::TextWrapped(textFor(TextKey::MaterialsMultiplierApplied),
-            static_cast<unsigned long long>(view.multiplier));
-        ImGui::TextDisabled("%s",textFor(TextKey::MaterialsMultiplierScopeHud));
-
-    }
-    // First viewport: filters, applied multiplier, known shortage, inventory table.
-    // The shortage summary deliberately excludes ignored rows and never counts unknown inventory as zero.
-    if(view.cached){
-        ImGui::PushStyleColor(ImGuiCol_Text,view.knownShortage?ImVec4{1.f,.72f,.34f,1.f}:ImGui::GetStyleColorVec4(ImGuiCol_Text));
-        ImGui::TextWrapped(textFor(TextKey::MaterialsShortageSummary),static_cast<unsigned long long>(view.knownShortage),view.shortageKinds);
-        ImGui::PopStyleColor();
-    }
-    ImGui::SetNextItemWidth(-1.f);
-    ImGui::InputTextWithHint("##MaterialSearch",textFor(TextKey::MaterialsSearch),view.search.data(),view.search.size());
-    ImGui::Checkbox(textFor(TextKey::MaterialsSortShortage),&view.shortageFirst);
-    renderSection("##Materials",textFor(TextKey::MaterialsTotalTitle),metrics,[&] {
-        renderMaterialBill(model,actions,metrics,metrics.viewport.y*.52f,true);
-    });
-    ImGui::SeparatorText(textFor(TextKey::MaterialsExport));
-    if(view.search[0]||view.shortageFirst)ImGui::TextWrapped("%s",textFor(TextKey::MaterialsSearchExportHint));
+    if(view.multiplier>1 && ImGui::IsItemHovered())
+        ImGui::SetTooltip("%s",textFor(TextKey::MaterialsMultiplierScopeHud));
     nextIfFits(textFor(TextKey::MaterialsRestore),metrics);
     ImGui::BeginDisabled(!snapshot || snapshot->ignored.empty() || !actions.clearIgnoredMaterials);
     if(ImGui::Button(textFor(TextKey::MaterialsRestore)) && snapshot && actions.clearIgnoredMaterials)actions.clearIgnoredMaterials(snapshot->scope);
-    ImGui::EndDisabled();nextIfFits(textFor(TextKey::MaterialsExport),metrics);
-    // Export body choice; shares the atomic writer with the TSV, only the body
-    // renderer differs. Labels are the technical format names in every locale.
-    constexpr std::array formatOptions{std::pair{io::MaterialExportFormat::Tsv,TextKey::MaterialsFormatTsv},
-        std::pair{io::MaterialExportFormat::JeCsv,TextKey::MaterialsFormatCsv},
-        std::pair{io::MaterialExportFormat::JeJson,TextKey::MaterialsFormatJson}};
-    for(auto const& [formatValue,formatKey] : formatOptions) {
-        if(formatValue!=io::MaterialExportFormat::Tsv)nextIfFits(textFor(formatKey),metrics,true);
-        if(ImGui::RadioButton(textFor(formatKey),view.exportFormat==formatValue))view.exportFormat=formatValue;
-    }
+    ImGui::EndDisabled();
+    nextIfFits(textFor(TextKey::MaterialsExport),metrics);
     bool const canExport=view.cached && model.hasLoadedStructure && actions.exportMaterials
         && model.materialExport.accepting && model.materialExport.phase!=io::MaterialExportPhase::Saving
         && (!view.cached->visibleScope || view.cached->liveProgress);
@@ -259,17 +280,19 @@ void renderMaterialsPage(MenuModel& model,MenuActions const& actions,UiMetrics c
     }
     ImGui::EndDisabled();
     exportStatus(model.materialExport);
-    ImGui::TextWrapped("%s",textFor(TextKey::MaterialsTotalHint));
-    // Read-only shortcut reminder. The binding itself is edited only on the
-    // Hotkeys page, so this page never holds a second key editor.
-    renderHotkeySummary(model, HotkeyId::OpenMaterials);
-    ImGui::Separator();
-    if(ImGui::CollapsingHeader(textFor(TextKey::MaterialsHelp))) {
-        ImGui::TextWrapped("%s",textFor(TextKey::MaterialsScope));
-        ImGui::TextWrapped("%s",textFor(TextKey::MaterialsInventoryHint));
-        ImGui::TextWrapped("%s",textFor(TextKey::MaterialsExportHint));
-        ImGui::TextWrapped("%s",textFor(TextKey::BlockIconHint));
+    view.update(model.materialList);
+    if(view.cached){
+        auto const& summary=view.summary;
+        ImGui::TextWrapped(textFor(TextKey::MaterialsCompactSummary),
+            static_cast<unsigned long long>(summary.working),static_cast<unsigned long long>(summary.remaining),
+            static_cast<unsigned long long>(view.knownShortage),view.shortageKinds);
+        if(summary.unknownKinds)ImGui::TextDisabled(textFor(TextKey::MaterialsUnknownKinds),summary.unknownKinds);
     }
+    // The table owns the remaining page height; there is no surrounding card,
+    // and controls do not consume a second scrollable area.
+    ImGui::PushStyleVar(ImGuiStyleVar_CellPadding,ImVec2(metrics.gap*.6f,metrics.gap*.25f));
+    renderMaterialBill(model,actions,metrics,0.f,true);
+    ImGui::PopStyleVar(3);
 
     // Verifier retains mismatch reports; its duplicate material table is retired.
 }
