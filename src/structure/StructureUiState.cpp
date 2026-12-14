@@ -588,6 +588,67 @@ std::uint64_t StructureUiState::materialListToken() const {
 std::shared_ptr<MaterialListSnapshot const> StructureUiState::materialListView() const {
     std::lock_guard lock(mMaterialMutex); return mMaterialList;
 }
+std::shared_ptr<MaterialListSnapshot const> StructureUiState::visibleMaterialListView() const {
+    std::lock_guard lock(mMaterialMutex); return mVisibleMaterialList;
+}
+std::pair<std::shared_ptr<MaterialListSnapshot const>,std::shared_ptr<MaterialListSnapshot const>> StructureUiState::materialLedgerViews() const {
+    std::lock_guard lock(mMaterialMutex);return {mMaterialList,mVisibleMaterialList};
+}
+void StructureUiState::setMaterialHudWhole(bool value) {
+    if(mMaterialHudWhole.exchange(value,std::memory_order_acq_rel)!=value) {
+        clearMaterialHud();
+        requestMaterialAvailabilityRefresh();
+    }
+}
+void StructureUiState::retireMaterialLedgerProgress() {
+    std::lock_guard lock(mMaterialMutex);
+    if(mMaterialList && mMaterialList->liveProgress){
+        auto whole=std::make_shared<MaterialListSnapshot>(*mMaterialList);
+        whole->liveProgress=false;whole->revision=++mMaterialListRevision;
+        for(auto& row:whole->requirements){row.placed=0;row.unknown=row.count;}
+        mMaterialList=whole;
+        auto visible=std::make_shared<MaterialListSnapshot>(*whole);
+        visible->visibleScope=true;visible->requirements.clear();visible->available.clear();mVisibleMaterialList=std::move(visible);
+    }
+    mMaterialHud.reset();++mMaterialHudRevision;
+}
+bool StructureUiState::publishMaterialLedger(MaterialListSnapshot whole, MaterialListSnapshot visible,
+    std::uint64_t expectedToken, std::uint64_t expectedHudRevision, bool ready, bool inventoryComplete) {
+    auto w=std::make_shared<MaterialListSnapshot>(std::move(whole));
+    auto v=std::make_shared<MaterialListSnapshot>(std::move(visible));
+    std::shared_ptr<MaterialListSnapshot const> previous;
+    bool hudWhole{};
+    {
+        std::lock_guard lock(mMaterialMutex);
+        if(expectedToken!=mMaterialListToken || expectedHudRevision!=mMaterialHudRevision)return false;
+        previous=mMaterialList;hudWhole=materialHudWhole();
+    }
+    if(previous && previous->scope==w->scope)w->ignored=previous->ignored;
+    v->ignored=w->ignored;
+    auto h=std::make_shared<MaterialHudSnapshot>();
+    auto const& source=hudWhole?*w:*v;
+    h->ready=ready;h->availabilityComplete=inventoryComplete;
+    if(ready) for(std::size_t i=0;i<source.requirements.size();++i){
+        auto const& row=source.requirements[i];
+        if(source.isIgnored(i) || !row.remaining())continue;
+        h->requirements.push_back(row);
+        h->available.push_back(i<source.available.size()?source.available[i].value_or(0):0);
+        h->availabilityKnown.push_back(i<source.available.size() && source.available[i].has_value());
+    }
+    std::shared_ptr<MaterialListSnapshot const> retiredWhole,retiredVisible;
+    std::shared_ptr<MaterialHudSnapshot const> retiredHud;
+    {
+        std::lock_guard lock(mMaterialMutex);
+        if(expectedToken!=mMaterialListToken || expectedHudRevision!=mMaterialHudRevision ||
+            previous!=mMaterialList || hudWhole!=materialHudWhole())return false;
+        w->revision=v->revision=++mMaterialListRevision;
+        h->revision=++mMaterialHudRevision;
+        retiredWhole=std::move(mMaterialList);retiredVisible=std::move(mVisibleMaterialList);retiredHud=std::move(mMaterialHud);
+        mMaterialList=std::move(w);mVisibleMaterialList=std::move(v);mMaterialHud=std::move(h);
+        mMaterialListReady.store(true,std::memory_order_release);
+    }
+    return true;
+}
 bool StructureUiState::publishMaterialList(std::vector<MaterialRequirement> materials,
     std::vector<std::optional<int>> available, std::uint64_t generation, std::string source, std::uint64_t expectedToken) {
     auto next=std::make_shared<MaterialListSnapshot>();
@@ -627,6 +688,13 @@ bool StructureUiState::setMaterialIgnored(MaterialListScope scope,std::string co
         std::lock_guard lock(mMaterialMutex);
         if(mMaterialList!=previous)return false;
         next->revision=++mMaterialListRevision;retired=std::move(mMaterialList);mMaterialList=std::move(next);
+        if(mVisibleMaterialList && mVisibleMaterialList->scope==scope) {
+            auto visible=std::make_shared<MaterialListSnapshot>(*mVisibleMaterialList);
+            visible->ignored=mMaterialList->ignored;visible->revision=mMaterialListRevision;
+            mVisibleMaterialList=std::move(visible);
+        }
+        mMaterialHud.reset();++mMaterialHudRevision;
+        mMaterialAvailabilityRequested.store(true,std::memory_order_release);
     }
     return true;
 }
@@ -639,6 +707,13 @@ bool StructureUiState::clearMaterialIgnored(MaterialListScope scope) {
         std::lock_guard lock(mMaterialMutex);
         if(mMaterialList!=previous)return false;
         next->revision=++mMaterialListRevision;retired=std::move(mMaterialList);mMaterialList=std::move(next);
+        if(mVisibleMaterialList && mVisibleMaterialList->scope==scope) {
+            auto visible=std::make_shared<MaterialListSnapshot>(*mVisibleMaterialList);
+            visible->ignored=mMaterialList->ignored;visible->revision=mMaterialListRevision;
+            mVisibleMaterialList=std::move(visible);
+        }
+        mMaterialHud.reset();++mMaterialHudRevision;
+        mMaterialAvailabilityRequested.store(true,std::memory_order_release);
     }
     return true;
 }
@@ -719,7 +794,7 @@ void StructureUiState::clearMaterials() {
     std::shared_ptr<MaterialHudSnapshot const> retired;
     {
         std::lock_guard lock(mMaterialMutex);
-        mMaterialList.reset();++mMaterialListToken;
+        mMaterialList.reset();mVisibleMaterialList.reset();++mMaterialListToken;
         mMaterialListReady.store(false,std::memory_order_release);
         retired = std::move(mMaterialHud);
         ++mMaterialHudRevision;

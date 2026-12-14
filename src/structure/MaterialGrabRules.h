@@ -1,6 +1,7 @@
 #pragma once
 // Pure and bounded material-grabbing rules. No game/packet ownership here.
 #include "structure/MaterialList.h"
+#include "structure/InventoryCountRules.h"
 #include <algorithm>
 #include <cstdint>
 #include <limits>
@@ -19,11 +20,12 @@ inline MaterialGrabBudget computeGrabBudget(
     MaterialGrabBudget budget;
     if (!countsComplete) return budget; // malformed shulker NBT: fail closed
     for (auto const& row : rows) {
-        if (row.itemId.empty() || row.count == 0
+        auto const need = row.progressKnown ? row.confirmedRemaining() : row.count;
+        if (!row.autoGrab || row.itemId.empty() || need == 0
             || row.itemId == "minecraft:water" || row.itemId == "minecraft:lava") continue;
-        auto& total=budget[row.itemId];
+        auto& total=budget[structure::materialInventoryKey(row.itemId,row.itemAux)];
         auto const room=std::numeric_limits<std::uint64_t>::max()-total;
-        total+=std::min(room,row.count);
+        total+=std::min(room,need);
     }
     for (auto it=budget.begin();it!=budget.end();) {
         auto const have=inventory.find(it->first);

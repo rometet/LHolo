@@ -250,6 +250,10 @@ ProjectionInvalidationResult reconcileProjectionInvalidation(
         // Block HUD capture until every cell has been re-evaluated at the new
         // transform/origin; the old mask is not a valid baseline in between.
         state.progressMaterialBaselineValid = false;
+        // A new world coordinate must never retain an observation from the old one.
+        std::fill(state.progressMaterialTypePresent.begin(), state.progressMaterialTypePresent.end(), 0);
+        ++state.progressRevision;
+        resetMaterialProgressHistory(state.progressMaterialChanges, state.progressMaterialHistoryBaseRevision, state.progressRevision);
     }
 
     // Rotation/mirror alter local block models, so only those require throwing

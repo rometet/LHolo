@@ -122,7 +122,7 @@ void testState() {
     auto const ignored=state.materialListView();
     check(ignored->isIgnored(1) && !ignored->isIgnored(2),"same display name preserves state/item keys");
     check(first->ignored.empty(),"captured old snapshot immutable");
-    check(state.materialHudView()==hud,"ignore leaves HUD untouched");
+    check(!state.materialHudView() && hud && hud->ready,"ignore retires the acquisition view without mutating the old snapshot");
     auto summary=summarizeMaterials(*ignored);
     check(summary.original==184 && summary.working==152 && summary.excluded==32 && summary.excludedKinds==1 && summary.unknownKinds==1,"honest original/working totals");
     check(!ignored->matches(1,MaterialFilter::Shortage) && ignored->matches(1,MaterialFilter::Ignored),"ignored excluded from shortages");

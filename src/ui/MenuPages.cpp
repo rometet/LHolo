@@ -749,26 +749,6 @@ void renderProjectionEditSection(MenuModel& model,MenuActions const& actions,UiM
     });
 }
 
-void renderSelectedMaterials(MenuModel const& model) {
-    auto const& snap=model.schematic;
-    auto const tr=[](i18n::TextKey key){return i18n::tr(key);};
-    auto const report=snap.report;
-    if(!report || report->running)return;
-    ImGui::Separator();
-    ImGui::TextUnformatted(tr(i18n::TextKey::MaterialsPlacementTitle));
-    ImGui::TextWrapped("%s",tr(i18n::TextKey::MaterialsPlacementHint));
-    ImGui::TextUnformatted(tr(i18n::TextKey::SchematicMaterials));
-    if(ImGui::BeginChild("##SelectedMaterials",ImVec2(0,ImGui::GetTextLineHeightWithSpacing()*6),ImGuiChildFlags_Borders)){
-        for(auto const& row:report->materials){
-            auto const size=ImGui::GetTextLineHeight()*1.2f;
-            drawBlockIcon(model.blockIcons,row.item,{},ImGui::GetCursorScreenPos(),size);
-            ImGui::Dummy(ImVec2(size,size));ImGui::SameLine();
-            ImGui::TextWrapped("%s  %llu / %llu / %llu / %s",row.item.c_str(),static_cast<unsigned long long>(row.count.total),static_cast<unsigned long long>(row.count.present),static_cast<unsigned long long>(row.count.remaining()),
-                row.inventory?std::to_string(*row.inventory).c_str():tr(i18n::TextKey::SchematicInventoryUnavailable));
-        }
-    }ImGui::EndChild();
-}
-
 void renderProjectionPage(MenuModel& model, MenuActions const& actions, UiMetrics const& metrics) {
     ImGui::RadioButton(i18n::tr(i18n::TextKey::SharedTabLocal),&model.schematicsTab,0);
     ImGui::SameLine();

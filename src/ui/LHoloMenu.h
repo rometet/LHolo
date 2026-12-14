@@ -181,6 +181,8 @@ struct MenuModel {
 
     std::vector<MaterialRow> materials; // Legacy popup/test adapter; production acquires an immutable view.
     std::shared_ptr<structure::detail::MaterialListSnapshot const> materialList;
+    std::shared_ptr<structure::detail::MaterialListSnapshot const> materialWholeList,materialVisibleList;
+    bool materialHudWhole{};
     std::shared_ptr<MaterialsViewState> materialsView;
     io::MaterialExportResult materialExport;
     bool materialPopupRequested{};
@@ -231,6 +233,7 @@ struct MenuActions {
     std::function<void()> restoreProjection;
     std::function<void()> closeProjection;
     std::function<void()> requestMaterials;
+    std::function<void(bool)> setMaterialHudWhole;
     std::function<void(structure::detail::MaterialListScope,std::string const&,bool)> ignoreMaterial;
     std::function<void(structure::detail::MaterialListScope)> clearIgnoredMaterials;
     std::function<void(io::MaterialExportRequest)> exportMaterials;

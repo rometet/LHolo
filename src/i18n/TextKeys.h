@@ -480,6 +480,15 @@
     LHOLO_TEXT_KEY("verifier.stateProperty", VerifierStateProperty, "") \
     LHOLO_TEXT_KEY("verifier.fullStates", VerifierFullStates, "") \
     LHOLO_TEXT_KEY("materials.totalTitle", MaterialsTotalTitle, "") \
+    LHOLO_TEXT_KEY("materials.ledger.whole", MaterialsLedgerWhole, "") \
+    LHOLO_TEXT_KEY("materials.ledger.visible", MaterialsLedgerVisible, "") \
+    LHOLO_TEXT_KEY("materials.ledger.hudWhole", MaterialsLedgerHudWhole, "") \
+    LHOLO_TEXT_KEY("materials.ledger.stacks", MaterialsLedgerStacks, "") \
+    LHOLO_TEXT_KEY("materials.ledger.placed", MaterialsLedgerPlaced, "") \
+    LHOLO_TEXT_KEY("materials.ledger.remaining", MaterialsLedgerRemaining, "") \
+    LHOLO_TEXT_KEY("materials.ledger.unknown", MaterialsLedgerUnknown, "") \
+    LHOLO_TEXT_KEY("materials.ledger.summary", MaterialsLedgerSummary, "") \
+    LHOLO_TEXT_KEY("materials.ledger.scanning", MaterialsLedgerScanning, "") \
     LHOLO_TEXT_KEY("materials.totalHint", MaterialsTotalHint, "") \
     LHOLO_TEXT_KEY("materials.placementTitle", MaterialsPlacementTitle, "") \
     LHOLO_TEXT_KEY("materials.placementHint", MaterialsPlacementHint, "") \

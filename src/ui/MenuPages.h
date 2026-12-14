@@ -66,7 +66,6 @@ struct ProjectionEditControlState {
 bool renderVerificationToolbar(MenuModel& model, MenuActions const& actions, UiMetrics const& metrics);
 void renderVerificationPage(MenuModel& model, MenuActions const& actions, UiMetrics const& metrics, bool includeToolbar = true);
 void renderMaterialsPage(MenuModel& model, MenuActions const& actions, UiMetrics const& metrics);
-void renderSelectedMaterials(MenuModel const& model);
 void renderCreateStructurePage(
     MenuModel& model, MenuActions const& actions, UiMetrics const& metrics
 );
