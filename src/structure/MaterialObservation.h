@@ -1,6 +1,9 @@
 #pragma once
 #include <algorithm>
 #include <cstdint>
+#include <array>
+#include <cstddef>
+#include <string_view>
 namespace lholo::structure {
 // One byte per cell. Low bits retain the old body/liquid presence contract.
 // Unknown is zero; unloaded cells retain their last confirmed observation.
@@ -12,6 +15,21 @@ constexpr std::uint8_t materialObservation(unsigned body, bool liquid) noexcept 
 constexpr bool materialObserved(std::uint8_t value) noexcept { return (value & MaterialObserved) != 0; }
 constexpr unsigned materialObservedQuantity(std::uint8_t value, bool liquid) noexcept {
     return liquid ? unsigned((value & 2u) != 0) : unsigned((value >> 2) & 15u);
+}
+// Paired blocks must be opposite halves of the same block family, with
+// reciprocal offsets. A bed head's native item conversion may return an
+// entirely different aux/identity, so it cannot be the pairing authority.
+constexpr bool materialPairMatches(std::string_view aFamily, std::string_view bFamily,
+    std::array<int,3> aOffset, std::array<int,3> bOffset,
+    bool aSecondary, bool bSecondary, std::size_t aBucket, std::size_t bBucket) {
+    if(aFamily!=bFamily || aSecondary==bSecondary) return false;
+    if(aFamily!="minecraft:bed" && aBucket!=bBucket) return false;
+    if(aOffset==std::array<int,3>{})return false;
+    for(int i=0;i<3;++i)if(aOffset[i]!=-bOffset[i])return false;
+    return true;
+}
+constexpr std::size_t materialPairOwner(std::size_t first, std::size_t second, bool firstSecondary) {
+    return firstSecondary?second:first;
 }
 struct MaterialUnits {
     std::uint64_t total{}, placed{}, unknown{};
