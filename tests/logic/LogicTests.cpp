@@ -3446,6 +3446,20 @@ void testUnifiedMaterialLedger() {
     LHOLO_CHECK((pairedUnits(materialObservation(1,false),0)==MaterialUnits{1,1,0}));
     LHOLO_CHECK((pairedUnits(materialObservation(0,false),materialObservation(0,false))==MaterialUnits{1,0,0}));
     LHOLO_CHECK((pairedUnits(materialObservation(1,false),materialObservation(1,false))==MaterialUnits{1,1,0}));
+    // Native bed head/foot can have different item buckets. Geometry owns
+    // the pair and the foot's item identity owns the one material unit.
+    for(auto step:{std::array<int,3>{0,0,1},{-1,0,0},{0,0,-1},{1,0,0}}){
+        std::array<int,3> reverse{-step[0],-step[1],-step[2]};
+        LHOLO_CHECK(materialPairMatches("minecraft:bed","minecraft:bed",step,reverse,false,true,3,7));
+        LHOLO_CHECK(materialPairMatches("minecraft:bed","minecraft:bed",reverse,step,true,false,7,3));
+        LHOLO_CHECK(!materialPairMatches("minecraft:bed","minecraft:bed",step,reverse,false,false,3,7));
+        LHOLO_CHECK(!materialPairMatches("minecraft:bed","minecraft:bed",step,step,false,true,3,7));
+        LHOLO_CHECK(!materialPairMatches("minecraft:bed","minecraft:wooden_door",step,reverse,false,true,3,7));
+        LHOLO_CHECK(materialPairOwner(5,2,false)==5 && materialPairOwner(2,5,true)==5);
+    }
+    LHOLO_CHECK(!materialPairMatches("minecraft:bed","minecraft:bed",{},{},false,true,3,7));
+    LHOLO_CHECK(materialPairMatches("minecraft:wooden_door","minecraft:wooden_door",{0,1,0},{0,-1,0},false,true,3,3));
+    LHOLO_CHECK(!materialPairMatches("minecraft:wooden_door","minecraft:wooden_door",{0,1,0},{0,-1,0},false,true,3,7));
     // Deterministic stress: every edit replaces only one cell's old quantity
     // contribution. Compare each batch against an independent full sum.
     std::vector<std::uint8_t> cells(10000,0);

@@ -36,7 +36,7 @@ struct Definition {
     std::size_t bucket{};
     unsigned quantity{};
     std::array<int,3> partner{};
-    bool paired{};
+    bool paired{}, secondary{};
     std::string family;
 };
 struct Palette {
@@ -115,12 +115,12 @@ std::shared_ptr<Palette const> makePalette(std::shared_ptr<LoadedStructure const
         else p->rows[it->second].autoGrab &= row.autoGrab;
         def.bucket=it->second;def.quantity=q;
         if(auto upper=block::serializedBoolState(*b,"upper_block_bit")){
-            def.paired=true;def.partner={0,*upper?-1:1,0};
+            def.paired=true;def.secondary=*upper;def.partner={0,*upper?-1:1,0};
         } else if(auto head=block::serializedBoolState(*b,"head_piece_bit")){
             int d=nativeMaterialDirection(*b);
             if(d>=0 && d<4){
                 constexpr int x[]{0,-1,0,1},z[]{1,0,-1,0};
-                int sign=*head?-1:1;def.paired=true;def.partner={x[d]*sign,0,z[d]*sign};
+                int sign=*head?-1:1;def.paired=true;def.secondary=*head;def.partner={x[d]*sign,0,z[d]*sign};
             }
         }
         if(def.paired)def.family=name;
@@ -154,7 +154,7 @@ void accumulate(Ledger& l,std::size_t index,bool add,bool body=true,bool liquid=
         if(it==l.partners.end())apply(d,observedUnits(d->quantity,l.observations[index],false),visibleCell(l,entry));
         else {
             auto peer=it->second;
-            if(index<peer)apply(d,pairedUnits(l.observations[index],l.observations[peer]),
+            if(index==materialPairOwner(index,peer,d->secondary))apply(d,pairedUnits(l.observations[index],l.observations[peer]),
                 visibleCell(l,entry)||visibleCell(l,cells[peer]));
         }
     }
@@ -169,7 +169,11 @@ Ledger buildLedger(std::shared_ptr<Palette const> palette, std::optional<Input> 
             if(change.index>=cells.size() || l.observations[change.index]!=change.before)
                 throw std::runtime_error("material observation history mismatch");
             auto pair=l.partners.find(change.index);
-            auto owner=pair==l.partners.end()?change.index:std::min(change.index,pair->second);
+            auto owner=change.index;
+            if(pair!=l.partners.end()){
+                auto const* def=definition(*l.palette,cells[change.index].block);
+                owner=materialPairOwner(change.index,pair->second,def->secondary);
+            }
             accumulate(l,owner,false,true,false);
             accumulate(l,change.index,false,false,true);
             l.observations[change.index]=change.after;
@@ -190,9 +194,11 @@ Ledger buildLedger(std::shared_ptr<Palette const> palette, std::optional<Input> 
         auto peer=cells.find(e.x+d->partner[0],e.y+d->partner[1],e.z+d->partner[2]);
         if(!peer || *peer==i || l.partners.contains(*peer))continue;
         auto other=definition(*l.palette,cells[*peer].block);
-        if(!other || !other->paired || other->bucket!=d->bucket || other->family!=d->family)continue;
-        bool reverse=true;for(int k=0;k<3;++k)reverse &= other->partner[k]==-d->partner[k];
-        if(reverse){l.partners.emplace(i,*peer);l.partners.emplace(*peer,i);}
+        if(!other || !other->paired || !other->quantity)continue;
+        if(materialPairMatches(d->family,other->family,d->partner,other->partner,
+            d->secondary,other->secondary,d->bucket,other->bucket)){
+            l.partners.emplace(i,*peer);l.partners.emplace(*peer,i);
+        }
     }
     for(std::size_t i=0;i<cells.size();++i)accumulate(l,i,true);
     return l;
