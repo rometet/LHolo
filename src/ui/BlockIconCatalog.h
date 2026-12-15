@@ -41,10 +41,14 @@ class Catalog {
                     if(layer.contains("minecraft:"+key))continue;
                     key="minecraft:"+key;
                 }
-                // Keep unrelated IDs from lower packs. A higher definition of
-                // this exact ID/atlas key replaces the whole entry, including
-                // malformed definitions; never silently substitute lower art.
-                result[key]=it.value();
+                // Bedrock layers may override only sound (e.g. 1.21.70
+                // terracotta). Retain inherited texture fields when the upper
+                // block entry is an object and does not define them. Explicit
+                // null/malformed texture definitions still replace lower art.
+                if(blockIds && result.contains(key) && result[key].is_object() && it.value().is_object()) {
+                    for(auto field=it.value().begin();field!=it.value().end();++field)
+                        result[key][field.key()]=field.value();
+                }else result[key]=it.value();
             }
         }
         return result;
@@ -97,19 +101,79 @@ public:
     std::size_t blockCount() const {return blocks.is_object()?blocks.size():0;}
     std::size_t terrainCount() const {return terrain.is_object() && terrain.contains("texture_data")?terrain["texture_data"].size():0;}
     std::string itemPath(std::string const& nativeIconName,int nativeFrame) const {return texturePath(items,nativeIconName,nativeFrame);}
-    std::string blockPath(std::string_view name) const {
-        if(!blocks.is_object())return {};
+    struct Faces {std::string top,left,right;};
+    std::string terrainPath(std::string_view key,int frame=0) const {
+        return texturePath(terrain,std::string{key},frame);
+    }
+    nlohmann::json const* blockEntry(std::string_view name) const {
+        if(!blocks.is_object())return nullptr;
         std::string key{name};
         if(!blocks.contains(key) && name.starts_with("minecraft:"))key=std::string{name.substr(10)};
-        if(!blocks.contains(key) || !blocks[key].is_object() || !blocks[key].contains("textures"))return {};
-        auto const* value=&blocks[key]["textures"];
-        if(value->is_object()) {
-            // A face texture, not a claim that all blocks have cubic geometry.
-            value=nullptr;
-            for(auto field:{"side","north","up","all"})if(blocks[key]["textures"].contains(field)) {value=&blocks[key]["textures"][field];break;}
+        if(!blocks.contains(key) || !blocks[key].is_object())return nullptr;
+        return &blocks[key];
+    }
+    std::string facePath(std::string_view name,std::initializer_list<char const*> faces,bool carried=false) const {
+        auto const* entry=blockEntry(name);
+        if(!entry)return {};
+        auto const* value=entry->contains("textures")?&(*entry)["textures"]:nullptr;
+        if(carried && entry->contains("carried_textures")) {
+            auto const& carry=(*entry)["carried_textures"];
+            if(carry.is_string())value=&carry;
+            else if(carry.is_object()){
+                for(auto field:faces)if(carry.contains(field)){
+                    auto const& face=carry[field];
+                    return face.is_string()?terrainPath(face.get<std::string>()):std::string{};
+                }
+                if(carry.contains("all")){
+                    auto const& face=carry["all"];
+                    return face.is_string()?terrainPath(face.get<std::string>()):std::string{};
+                }
+            }else return {};
         }
-        if(!value || !value->is_string())return {};
-        return texturePath(terrain,value->get<std::string>(),0);
+        if(!value)return {};
+        if(value->is_object()) {
+            auto const* object=value;value=nullptr;
+            for(auto field:faces)if(object->contains(field)){value=&(*object)[field];break;}
+            if(!value && object->contains("all"))value=&(*object)["all"];
+        }
+        return value && value->is_string()?terrainPath(value->get<std::string>()):std::string{};
+    }
+    std::string blockPath(std::string_view name) const {
+        return facePath(name,{"side","north","up","all"});
+    }
+    // Only use actual active-stack metadata. Do not guess texture filenames.
+    std::string materialPath(Key const& key) const {
+        if(auto path=facePath(key.block,{"side","north","up","all"},true);!path.empty())return path;
+        if(!key.item.empty() && key.item!=key.block)
+            if(auto path=facePath(key.item,{"side","north","up","all"},true);!path.empty())return path;
+        // Some vanilla atlas entries are keyed by the exact flattened block ID.
+        // Restrict this fallback to absent texture definitions (not malformed
+        // explicit overrides), and never alias custom namespaces.
+        auto direct=[&](std::string_view name){
+            if(!name.starts_with("minecraft:"))return std::string{};
+            auto const* entry=blockEntry(name);
+            if(entry && (entry->contains("textures") || entry->contains("carried_textures")))return std::string{};
+            return terrainPath(name.substr(10));
+        };
+        if(auto path=direct(key.block);!path.empty())return path;
+        return direct(key.item);
+    }
+    Faces materialFaces(Key const& key) const {
+        auto get=[&](std::string_view name){
+            return Faces{facePath(name,{"up","top","all"},true),
+                facePath(name,{"north","side","west","all"},true),
+                facePath(name,{"east","side","south","all"},true)};
+        };
+        auto faces=get(key.block);
+        if(faces.top.empty() || faces.left.empty() || faces.right.empty()){
+            if(!key.item.empty() && key.item!=key.block){
+                auto alternative=get(key.item);
+                if(!alternative.top.empty() && !alternative.left.empty() && !alternative.right.empty())return alternative;
+            }
+            auto path=materialPath(key);
+            if(!path.empty() && faces.top.empty() && faces.left.empty() && faces.right.empty())return {path,path,path};
+        }
+        return faces;
     }
 };
 } // namespace lholo::ui::icons

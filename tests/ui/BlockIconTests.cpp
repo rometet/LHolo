@@ -1,4 +1,5 @@
 #include "ui/BlockIconCatalog.h"
+#include "ui/BlockIconGeometry.h"
 #include "overlay/BlockIconGpu.h"
 #include <atomic>
 #include <cstdio>
@@ -71,6 +72,46 @@ int main(int argc,char** argv){
  auto onePath=layers;for(auto& layer:onePath)layer.blocks.clear();onePath[1].blocks=layers.front().blocks;
  auto mixed=Catalog::fromLayers(onePath,onePath[1].blocks,onePath.back().terrain);
  check(mixed && mixed->order()=="last","one metadata path direction follows other native winner");
+ // The installed 1.21.70 pack changes only terracotta sounds.
+ std::vector<MetadataLayer> clayLayers{
+  {R"({"hardened_clay":{"textures":"hardened_clay","sound":"stone"},"white_terracotta":{"textures":"white_terracotta","sound":"stone"}})",
+   R"({"texture_data":{"hardened_clay":{"textures":"textures/blocks/hardened_clay"},"white_terracotta":{"textures":"textures/blocks/hardened_clay_stained_white"}}})"},
+  {R"({"hardened_clay":{"sound":"terracotta"},"white_terracotta":{"sound":"terracotta"}})",""}
+ };
+ auto inherited=Catalog::fromLayers(clayLayers,clayLayers[1].blocks,clayLayers[0].terrain);
+ check(inherited && inherited->blockPath("minecraft:hardened_clay")=="textures/blocks/hardened_clay","one texture layer supplies inherited texture");
+ // A terrain file winner at the newer endpoint establishes priority.
+ clayLayers[1].terrain=R"({"texture_data":{"other":{"textures":"textures/blocks/other"}}})";
+ inherited=Catalog::fromLayers(clayLayers,clayLayers[1].blocks,clayLayers[1].terrain);
+ check(inherited && inherited->blockPath("minecraft:hardened_clay")=="textures/blocks/hardened_clay","sound-only override inherits original texture");
+ check(inherited && inherited->blockPath("minecraft:white_terracotta")=="textures/blocks/hardened_clay_stained_white","flattened color inherits its own texture");
+ std::reverse(clayLayers.begin(),clayLayers.end());
+ auto otherOrder=Catalog::fromLayers(clayLayers,clayLayers[0].blocks,clayLayers[0].terrain);
+ check(otherOrder && otherOrder->blockPath("minecraft:white_terracotta")==inherited->blockPath("minecraft:white_terracotta"),"inheritance independent of engine stack vector orientation");
+ Catalog carried{R"({"piston":{"textures":{"up":"wrong","side":"side"},"carried_textures":{"up":"top"}}})",
+  R"({"texture_data":{"wrong":{"textures":"textures/blocks/wrong"},"top":{"textures":"textures/blocks/top"},"side":{"textures":"textures/blocks/side"}}})","{}"};
+ auto faces=carried.materialFaces(keyFor("minecraft:piston","minecraft:piston"));
+ check(faces.top=="textures/blocks/top" && faces.left=="textures/blocks/side" && faces.right=="textures/blocks/side","inventory face overrides only named faces");
+ Catalog direct{R"({"white_terracotta":{"sound":"terracotta"},"brown_terracotta":{"textures":7}})",
+  R"({"texture_data":{"white_terracotta":{"textures":"textures/blocks/white"},"brown_terracotta":{"textures":"textures/blocks/brown"}}})","{}"};
+ check(direct.materialPath(keyFor("minecraft:white_terracotta",{}))=="textures/blocks/white","exact vanilla atlas fallback");
+ check(direct.materialPath(keyFor("minecraft:brown_terracotta",{})).empty(),"malformed explicit definition not concealed");
+ check(direct.materialPath(keyFor("custom:white_terracotta",{})).empty(),"no foreign namespace alias");
+ Pixels r{16,16,std::vector<std::uint8_t>(16*16*4,255)},g=r,b=r;
+ for(std::size_t i=0;i<r.rgba.size();i+=4){r.rgba[i+1]=r.rgba[i+2]=0;g.rgba[i]=g.rgba[i+2]=0;b.rgba[i]=b.rgba[i+1]=0;}
+ auto cube=renderInventoryBlock(IconShape::Cube,r,g,b);
+ auto slab=renderInventoryBlock(IconShape::Slab,r,g,b);
+ auto stairs=renderInventoryBlock(IconShape::Stairs,r,g,b);
+ auto coverage=[](auto const& image){unsigned n=0;for(std::size_t i=3;i<image->rgba.size();i+=4)n+=image->rgba[i]!=0;return n;};
+ check(cube && slab && stairs && cube->width==64 && cube->height==64,"geometry thumbnails are bounded");
+ check(coverage(slab)<coverage(stairs) && coverage(stairs)<coverage(cube),"slab and stair silhouettes differ");
+ bool red=false,green=false,blue=false;
+ for(std::size_t i=0;i<cube->rgba.size();i+=4){red|=cube->rgba[i]>0;green|=cube->rgba[i+1]>0;blue|=cube->rgba[i+2]>0;}
+ check(red && green && blue,"all three real faces sampled");
+ r.rgba[3]=0;
+ check(!renderInventoryBlock(IconShape::Cube,r,g,b),"nonopaque geometry stays flat");
+ check(iconShape("minecraft:white_terracotta")==IconShape::Cube && iconShape("minecraft:oak_stairs")==IconShape::Stairs && iconShape("minecraft:oak_slab")==IconShape::Slab,"known inventory shapes classified");
+ check(iconShape("minecraft:lantern")==IconShape::Flat && iconShape("minecraft:glass")==IconShape::Flat && iconShape("custom:stone")==IconShape::Flat,"unknown complex or translucent geometry stays flat");
  if(argc==3 && std::string_view(argv[1])=="--installed-metadata") {
   // Optional read-only local integration input. No game resources or artwork
   // are stored in the repository or delivered archives.
@@ -79,13 +120,13 @@ int main(int argc,char** argv){
    std::ifstream stream(path,std::ios::binary);
    return std::string{std::istreambuf_iterator<char>{stream},std::istreambuf_iterator<char>{}};
   };
-  for(auto pack:{"vanilla","vanilla_1.14","vanilla_1.16","vanilla_1.20.20","vanilla_1.26.30","vanilla_1.26.50"}) {
+  for(auto pack:{"vanilla","vanilla_1.14","vanilla_1.16","vanilla_1.20.20","vanilla_1.20.30","vanilla_1.21.70","vanilla_1.26.30","vanilla_1.26.50"}) {
    auto base=std::filesystem::path{argv[2]}/pack;
    installed.push_back({read(base/"blocks.json"),read(base/"textures/terrain_texture.json")});
   }
   auto installedCatalog=Catalog::fromLayers(installed,installed.back().blocks,installed.back().terrain);
   check(installedCatalog.has_value(),"real installed vanilla partial metadata integrates");
-  for(auto name:{"piston","redstone_block","honey_block","observer","white_stained_glass"}) {
+  for(auto name:{"piston","redstone_block","honey_block","observer","white_stained_glass","hardened_clay","white_terracotta","brown_terracotta","yellow_terracotta"}) {
    auto path=installedCatalog?installedCatalog->blockPath(std::string{"minecraft:"}+name):std::string{};
    check(!path.empty(),"reported ordinary block resolves against real installed metadata");
    std::printf("Installed metadata %s -> %s\n",name,path.c_str());
