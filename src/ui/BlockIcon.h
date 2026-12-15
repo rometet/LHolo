@@ -23,7 +23,7 @@ inline void drawBlockIcon(BlockIconLookup const& lookup, std::string_view block,
         ImVec2 start{position.x+(size-imageSize.x)*.5f,position.y+(size-imageSize.y)*.5f};
         draw->AddImage(icon.texture, start, {start.x+imageSize.x,start.y+imageSize.y});
     } else {
-        char const* label = icon.status == BlockIconStatus::Air ? "-" : "?";
+        char const* label = icon.status == BlockIconStatus::Air ? "-" : icon.status == BlockIconStatus::Pending ? "..." : "?";
         auto const text = ImGui::CalcTextSize(label);
         draw->AddText({position.x + (size-text.x)*.5f, position.y + (size-text.y)*.5f},
                       ImGui::GetColorU32(ImGuiCol_TextDisabled), label);

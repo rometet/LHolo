@@ -1,6 +1,7 @@
 #include "ui/BlockIconRuntime.h"
 #include "resourcepacks/WorldPackReloadState.h"
 #include "ui/BlockIconCatalog.h"
+#include "ui/BlockIconGeometry.h"
 #include "app/HookLifecycle.h"
 #include "app/NativeCallbackBoundary.h"
 #include "app/ScopeExit.h"
@@ -194,26 +195,45 @@ void tick() {
                 catalogGeneration,next.layers,catalog?catalog->order():std::string_view{"unresolved"},
                 catalog?catalog->blockCount():0,catalog?catalog->terrainCount():0,static_cast<bool>(catalog));
         }
-        // Exact active-stack definitions, merged per ID using priority checked
-        // against the engine loader's winning files. No guessed vanilla paths.
-        auto const path=catalog?catalog->blockPath(request->key.block):std::string{};
-        std::shared_ptr<Pixels const> pixels;
-        if(!path.empty()) {
-            auto image=manager.loadTexture(ResourceLocation{Core::PathView{path},ResourceFileSystem::UserPackage});
+        // Read only textures named by the active pack metadata. Keep the
+        // game-owned load on the tick thread, and submit only owned pixels.
+        auto const path=catalog?catalog->materialPath(request->key):std::string{};
+        std::map<std::string,std::shared_ptr<Pixels const>> decoded;
+        auto load=[&](std::string const& name)->std::shared_ptr<Pixels const>{
+            if(name.empty())return {};
+            if(auto found=decoded.find(name);found!=decoded.end())return found->second;
+            auto image=manager.loadTexture(ResourceLocation{Core::PathView{name},ResourceFileSystem::UserPackage});
             unsigned const channels=image.imageFormat==mce::ImageFormat::RGBA8Unorm ? 4
                 :image.imageFormat==mce::ImageFormat::RGB8Unorm ? 3 : 0;
             auto bytes=image.mImageBytes.getSpan();
-            pixels=copyPixels(image.mWidth,image.mHeight,image.mDepth,channels,
-                {bytes.data(),bytes.size()});
-            if(decodeDiagnostics++<8)LHolo::getInstance().getSelf().getLogger().info(
+            auto pixels=copyPixels(image.mWidth,image.mHeight,image.mDepth,channels,{bytes.data(),bytes.size()});
+            if(decodeDiagnostics++<16)LHolo::getInstance().getSelf().getLogger().info(
                 "BLOCK_ICON_DECODE block={} path={} format={} width={} height={} depth={} bytes={} ready={}",
-                request->key.block,path,static_cast<unsigned>(image.imageFormat),image.mWidth,image.mHeight,image.mDepth,
+                request->key.block,name,static_cast<unsigned>(image.imageFormat),image.mWidth,image.mHeight,image.mDepth,
                 bytes.size(),static_cast<bool>(pixels));
+            decoded.emplace(name,pixels);return pixels;
+        };
+        std::shared_ptr<Pixels const> pixels;
+        auto const shape=request->key.item.empty()?IconShape::Flat:iconShape(request->key.item);
+        if(catalog && shape!=IconShape::Flat) {
+            auto const faces=catalog->materialFaces(request->key);
+            if(faces.top.starts_with("textures/blocks/") && faces.left.starts_with("textures/blocks/") &&
+                faces.right.starts_with("textures/blocks/")) {
+                auto top=load(faces.top),left=load(faces.left),right=load(faces.right);
+                if(top && left && right)pixels=renderInventoryBlock(shape,*top,*left,*right);
+            }
+        }
+        if(!pixels)pixels=load(path);
+        if(!pixels && decodeDiagnostics<64){
+            ++decodeDiagnostics;
+            LHolo::getInstance().getSelf().getLogger().info("BLOCK_ICON_MISSING block={} item={} path={}",
+                request->key.block,request->key.item,path);
         }
         bool const published=request->resourceEpoch==lease.epoch
             && reload.publishIfCurrent(lease,[&] {return store().publish(*request,std::move(pixels));});
         if(!published)store().discard(*request);
         finished=true;
+        if(decoded.size()>1)return;
     }
 }
 } // namespace lholo::ui::icons
