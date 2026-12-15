@@ -301,6 +301,7 @@
   "page.materials": "材料",
   "material.refresh": "材料一覧を更新",
   "menu.tagline": "設計図の投影",
+  "menu.navigationDrawer": "メニューを表示・固定",
   "label.placementName": "名前",
   "layer.bottomToTop": "下から上",
   "layer.topToBottom": "上から下",

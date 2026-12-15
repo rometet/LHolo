@@ -395,6 +395,7 @@
     LHOLO_TEXT_KEY("page.materials", PageMaterials, "") \
     LHOLO_TEXT_KEY("material.refresh", MaterialRefresh, "") \
     LHOLO_TEXT_KEY("menu.tagline", MenuTagline, "") \
+    LHOLO_TEXT_KEY("menu.navigationDrawer", MenuNavigationDrawer, "") \
     LHOLO_TEXT_KEY("label.placementName", LabelPlacementName, "") \
     LHOLO_TEXT_KEY("layer.bottomToTop", LayerBottomToTop, "") \
     LHOLO_TEXT_KEY("layer.topToBottom", LayerTopToBottom, "") \

@@ -153,6 +153,61 @@ void testCompactNavigation() {
     resetFluentTheme();ImGui::DestroyContext(context);
 }
 
+void testHoverNavigationDrawer() {
+    using namespace lholo::ui;
+    auto* context=ImGui::CreateContext();context->ErrorCallback=errorCallback;
+    auto& io=ImGui::GetIO();io.IniFilename=nullptr;io.LogFilename=nullptr;
+    io.DisplaySize={1920,1080};io.DeltaTime=1.f/60.f;
+    io.ConfigFlags|=ImGuiConfigFlags_NavEnableKeyboard;
+    ImFontConfig font;font.SizePixels=36;io.Fonts->AddFontDefault(&font);io.Fonts->Build();
+    lholo::i18n::setLanguageByCode("en_US");
+    MenuModel model;MenuActions actions;std::size_t scans{};
+    actions.verifySchematic=[&]{++scans;};
+    model.hasLoadedStructure=true;model.materials={{"Stone",{},"minecraft:stone",64,64}};
+    auto const metrics=calculateMetrics(io.DisplaySize,1.6f);applyFluentTheme(metrics);
+    auto frame=[&]{ImGui::NewFrame();renderMenu(model,actions,metrics);ImGui::Render();
+        check(context->ErrorCountCurrentFrame==0,"drawer ImGui scopes");};
+    auto frames=[&](int n){while(n--)frame();};
+    auto find=[&](std::string_view name)->ImGuiWindow*{
+        for(auto* w:context->Windows)if(w->Active && std::string_view{w->Name}.find(name)!=std::string_view::npos)return w;
+        return nullptr;
+    };
+    auto flyout=[&]{return find("/##Navigation_");};
+    io.AddMousePosEvent(10,10);frames(3);
+    auto* rail=find("##NavigationRail");auto* main=find("##MainPanel");
+    auto* root=ImGui::FindWindowByName("##LHoloMenu");
+    check(rail && main && root && !flyout(),"desktop navigation starts collapsed");
+    auto const originalWidth=root->Size.x, originalHeight=root->Size.y, mainWidth=main->Size.x;
+    check(std::abs(originalWidth-1920.f*.86f)<2.f && std::abs(originalHeight-1080.f*.84f)<2.f,"old outer window dimensions retained");
+    auto const railPos=ImVec2{rail->Pos.x+rail->Size.x*.5f,rail->Pos.y+rail->Size.y*.5f};
+    io.AddMousePosEvent(railPos.x,railPos.y);frames(12);
+    auto* nav=flyout();check(nav,"hover reveals navigation");
+    check(std::abs(find("##MainPanel")->Size.x-mainWidth)<1.f,"drawer does not resize content");
+    auto const navPos=ImVec2{nav->Pos.x+nav->Size.x*.5f,nav->Pos.y+nav->Size.y*.5f};
+    io.AddMousePosEvent(navPos.x,navPos.y);frames(14);
+    check(flyout() && context->HoveredWindow==nav,"flyout intercepts mouse over main panel");
+    auto id=ImHashStr("##NavigationItem",0,nav->GetID(static_cast<int>(MenuPage::Materials)));
+    ImGui::FocusWindow(nav);ImGui::SetFocusID(id,nav);
+    context->NavNextActivateId=id;context->NavNextActivateFlags=ImGuiActivateFlags_None;frames(2);
+    check(model.page==MenuPage::Materials,"drawer navigation changes page");
+    check(!flyout(),"navigation selection dismisses unpinned drawer");
+    check(std::abs(root->Size.x-originalWidth)<1.f && std::abs(root->Size.y-originalHeight)<1.f,"materials keeps outer bounds");
+    check(std::abs(find("##MainPanel")->Size.x-mainWidth)<1.f,"materials retains same content width");
+    io.AddMousePosEvent(railPos.x,railPos.y);frames(12);check(flyout(),"drawer can reopen");
+    io.AddMousePosEvent(main->Pos.x+main->Size.x-10.f,main->Pos.y+main->Size.y*.5f);frames(20);
+    check(!flyout(),"leaving drawer auto collapses");
+    io.AddMousePosEvent(railPos.x,railPos.y);frames(12);
+    auto const toggle=rail->GetID("##NavigationToggle");
+    ImGui::FocusWindow(rail);ImGui::SetFocusID(toggle,rail);
+    context->NavNextActivateId=toggle;context->NavNextActivateFlags=ImGuiActivateFlags_None;frames(2);
+    io.AddMousePosEvent(main->Pos.x+main->Size.x-10.f,main->Pos.y+main->Size.y*.5f);frames(20);
+    check(flyout(),"explicit pin keeps drawer open");
+    ImGui::FocusWindow(rail);ImGui::SetFocusID(toggle,rail);
+    context->NavNextActivateId=toggle;context->NavNextActivateFlags=ImGuiActivateFlags_None;frames(2);
+    check(!flyout() && scans==0,"unpin closes without starting verification");
+    resetFluentTheme();ImGui::DestroyContext(context);
+}
+
 void testVerifierControls() {
     using namespace lholo::ui;
     using namespace lholo::structure;
@@ -1688,6 +1743,7 @@ int main() {
         for(float scale:{1.f,2.f,5.f})testVerifierMouseRows(scale,true);
         testComparisonControls();
         testCompactNavigation();
+        testHoverNavigationDrawer();
         testVerifierControls();
         testDirectMenuRoutes();
         testFeatureHotkeyControls();

@@ -301,6 +301,7 @@
   "page.materials": "Материалы",
   "material.refresh": "Обновить материалы",
   "menu.tagline": "PROJECTION CLIENT",
+  "menu.navigationDrawer": "Показать или закрепить меню",
   "label.placementName": "Name",
   "layer.bottomToTop": "Bottom -> Top",
   "layer.topToBottom": "Top -> Bottom",

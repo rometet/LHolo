@@ -301,6 +301,7 @@
   "page.materials": "Materials",
   "material.refresh": "Refresh materials",
   "menu.tagline": "PROJECTION CLIENT",
+  "menu.navigationDrawer": "Show or pin navigation",
   "label.placementName": "Name",
   "layer.bottomToTop": "Bottom -> Top",
   "layer.topToBottom": "Top -> Bottom",
