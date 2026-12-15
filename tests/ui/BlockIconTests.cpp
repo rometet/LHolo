@@ -10,7 +10,87 @@ using namespace lholo;
 using namespace ui::icons;
 int checks{},failures{};
 void check(bool value,char const* label){++checks;if(!value){++failures;std::printf("FAIL %s\n",label);}}
+void testNativeQueue(){
+ namespace n=ui::native_icons;
+ n::Queue q;
+ q.configure(10,1920,1080,true,100);
+ n::Key white{"minecraft:bed",0},red{"minecraft:bed",14};
+ q.request(white);q.request(white);q.request(red);
+ auto batch=q.takeNative(101);
+ check(batch && batch->keys.size()==2 && batch->keys[0]==white && batch->keys[1]==red,"native identity includes aux; duplicate requests coalesce");
+ check(batch && batch->x+batch->captureWidth()<1920 && batch->y+n::Height<1080,"native staging inside screen");
+ check(!q.takeNative(102),"one native batch in flight");
+ batch->valid={true,true};check(q.publish(*batch),"native receipt admitted");
+ auto readback=q.takeRendered();
+ check(readback && readback->ticket==batch->ticket,"receipt consumed exactly once");
+ check(!q.takeRendered(),"no duplicate receipt");
+ q.complete(*readback);
+ q.request(red);auto next=q.takeNative(103);
+ check(next && next->keys.size()==1,"completion releases native key");
+ q.configure(11,1920,1080,true,104);
+ check(!q.publish(*next),"reload rejects old native generation");
+ q.request(red);auto current=q.takeNative(105);
+ check(current && current->generation==11,"new generation accepted");
+ q.reset();check(!q.publish(*current),"menu close rejects pending native receipt");
+ q.configure(12,1920,1080,true,200);
+ for(int i=0;i<200;++i)q.request({"minecraft:test",i});
+ auto bounded=q.takeNative(201);
+ check(bounded && bounded->keys.size()==n::MaxBatch,"native rendering has bounded batch size");
+ q.reset();q.configure(13,1920,1080,true,300);q.request(white);
+ check(!q.takeNative(551),"no native draw after overlay stops presenting");
+ std::uint8_t magenta[]{255,0,255,255},green[]{0,255,0,255},background[]{25,24,34,255};
+ check(n::markerMatches(magenta,false,true) && n::markerMatches(green,true,false),"native capture markers recognize rgba/bgra");
+ check(!n::markerMatches(background,false,true) && !n::markerMatches(background,true,false),"unrelated framebuffer content rejected");
+}
+void testNativeReadback(ID3D11Device* device,ID3D11DeviceContext* context){
+ namespace n=ui::native_icons;
+ overlay::NativeMaterialIconGpu gpu;
+ Microsoft::WRL::ComPtr<ID3D11Texture2D> back;
+ Microsoft::WRL::ComPtr<ID3D11RenderTargetView> target;
+ D3D11_TEXTURE2D_DESC desc{};desc.Width=800;desc.Height=600;desc.MipLevels=desc.ArraySize=1;
+ desc.Format=DXGI_FORMAT_R8G8B8A8_UNORM;desc.SampleDesc.Count=1;desc.Usage=D3D11_USAGE_DEFAULT;
+ desc.BindFlags=D3D11_BIND_RENDER_TARGET;
+ check(SUCCEEDED(device->CreateTexture2D(&desc,nullptr,&back)) && SUCCEEDED(device->CreateRenderTargetView(back.Get(),nullptr,&target)),"native readback fixture target");
+ if(!target)return;
+ store().reset(true);
+ std::uint64_t t=1000;
+ auto frame=[&]{gpu.beginFrame(device,context,target.Get(),true,t++);};
+ frame();check(gpu.lookup("minecraft:bed",14).status==ui::BlockIconStatus::Pending,"native cache schedules item");
+ auto batch=n::queue().takeNative(t);
+ check(batch && batch->keys.size()==1,"native cache produces exactly one aux-aware draw request");
+ if(!batch){gpu.reset();return;}
+ // This fixture emulates the native UI stage in a real WARP render target.
+ // It verifies GPU copy, nonblocking readback and owned SRV creation, not
+ // Minecraft's own renderer or D3D11-on-12 frame ordering.
+ auto w=batch->captureWidth();
+ std::vector<std::uint8_t> bytes(w*n::Height*4,0);
+ auto pixel=[&](unsigned x,unsigned y,std::array<std::uint8_t,4> color){
+  std::copy(color.begin(),color.end(),bytes.begin()+(std::size_t(y)*w+x)*4);
+ };
+ for(unsigned y=0;y<n::Height;++y)for(unsigned x=0;x<w;++x){
+  if(x<n::Gutter && y<n::Gutter)pixel(x,y,{255,0,255,255});
+  else if(x>=w-n::Gutter && y>=n::Height-n::Gutter)pixel(x,y,{0,255,0,255});
+  else if(x>15 && x<48 && y>15 && y<48)pixel(x,y,{230,20,10,255});
+  else pixel(x,y,{24,24,34,255});
+ }
+ D3D11_BOX box{batch->x,batch->y,0,batch->x+w,batch->y+n::Height,1};
+ context->UpdateSubresource(back.Get(),0,&box,bytes.data(),w*4,0);
+ batch->valid[0]=true;
+ check(n::queue().publish(*batch),"native fixture receipt published");
+ frame();context->Flush();
+ ui::BlockIconView icon;
+ for(int i=0;i<100;++i){
+  frame();icon=gpu.lookup("minecraft:bed",14);if(icon.status==ui::BlockIconStatus::Ready)break;
+  std::this_thread::sleep_for(std::chrono::milliseconds(1));
+ }
+ check(icon.status==ui::BlockIconStatus::Ready && icon.texture!=0,"native captured icon becomes owned GPU texture");
+ check(gpu.lookup("minecraft:bed",0).status!=ui::BlockIconStatus::Ready,"native color variant does not share another aux texture");
+ store().reset(true);frame();
+ check(gpu.lookup("minecraft:bed",14).status!=ui::BlockIconStatus::Ready,"resource revision invalidates native thumbnail");
+ gpu.reset();
+}
 int main(int argc,char** argv){
+ testNativeQueue();
  Catalog catalog{R"({"stone":{"textures":"stone"},"test:panel":{"textures":{"side":"panel","up":"top"}},"oak_slab":{"textures":"oak"},"broken":{"textures":7}})",
  R"({"texture_data":{"stone":{"textures":"textures/blocks/stone"},"panel":{"textures":{"path":"textures/custom/panel"}},"oak":{"textures":["textures/blocks/planks_oak"]},"escape":{"textures":"textures/../bad"}}})","{}"};
  check(catalog.blockPath("minecraft:stone")=="textures/blocks/stone","native vanilla namespace");
@@ -163,6 +243,7 @@ int main(int argc,char** argv){
  Microsoft::WRL::ComPtr<ID3D11Device> device;Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
  auto hr=D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_WARP,nullptr,0,nullptr,0,D3D11_SDK_VERSION,&device,nullptr,&context);check(SUCCEEDED(hr),"WARP device");
  if(SUCCEEDED(hr)){
+  testNativeReadback(device.Get(),context.Get());
   overlay::BlockIconGpu gpu;auto& shared=store();shared.reset(true);
   gpu.beginFrame(device.Get());check(gpu.lookup("minecraft:air",{}).status==ui::BlockIconStatus::Air,"air distinct from unknown");
   check(gpu.lookup("minecraft:stone",{}).status==ui::BlockIconStatus::Pending,"no native assets gives pending fallback");

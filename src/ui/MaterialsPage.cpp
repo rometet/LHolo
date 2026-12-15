@@ -137,7 +137,14 @@ void renderMaterialBill(MenuModel const& model,MenuActions const& actions,UiMetr
             auto const identity=std::to_string(snapshot->scope.generation)+":"+std::to_string(snapshot->scope.token)+":"+row.key;
             ++view.drawnRows;ImGui::PushID(identity.c_str());ImGui::TableNextRow(ImGuiTableRowFlags_None,rowHeight);ImGui::TableSetColumnIndex(0);
             auto const iconSize=std::max(1.f,std::min(iconTarget,ImGui::GetContentRegionAvail().x*.25f));
-            drawBlockIcon(model.blockIcons,row.typeName,row.itemId,ImGui::GetCursorScreenPos(),iconSize);
+            auto const pos=ImGui::GetCursorScreenPos();
+            BlockIconView native;
+            if(model.nativeMaterialIcons && ImGui::IsRectVisible(pos,{pos.x+iconSize,pos.y+iconSize})){
+                std::string_view item=row.itemId.empty()?std::string_view{row.typeName}:std::string_view{row.itemId};
+                if(row.sourceCells)item=row.nameKey==i18n::TextKey::MaterialWater?"minecraft:water_bucket":"minecraft:lava_bucket";
+                native=model.nativeMaterialIcons(item,row.itemAux);
+            }
+            drawBlockIcon(model.blockIcons,row.typeName,row.itemId,pos,iconSize,native);
             ImGui::Dummy(ImVec2(iconSize,iconSize));ImGui::SameLine(0,metrics.gap*.5f);
             ImGui::BeginGroup();fitted(nameFor(row),false);
             ImGui::EndGroup();

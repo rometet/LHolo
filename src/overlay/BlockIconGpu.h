@@ -1,6 +1,7 @@
 #pragma once
 #include "ui/BlockIcon.h"
 #include "ui/BlockIconStore.h"
+#include "overlay/NativeMaterialIconGpu.h"
 #include "resourcepacks/WorldPackReloadState.h"
 #include <d3d11.h>
 #include <wrl/client.h>
@@ -35,6 +36,7 @@ public:
         if(resourcepacks::state().snapshot()->closed) {
             resourcepacks::state().invalidate();device=nullptr;return;
         }
+        nativeMaterialIconGpu().reset();
         frame.clear();cache.clear();device=nullptr;cacheDevice=nullptr;
     }
     std::size_t cached() const {return cache.size();}
@@ -52,6 +54,7 @@ public:
     std::vector<ui::icons::Key> retireForReload() {
         std::vector<ui::icons::Key> keys;keys.reserve(cache.size());
         for(auto const& [key,entry]:cache)keys.push_back(key);
+        nativeMaterialIconGpu().reset();
         frame.clear();cache.clear();device=nullptr;cacheDevice=nullptr;return keys;
     }
     bool rebuildViews(ID3D11Device* current,std::vector<ui::icons::Key> const& keys) {

@@ -1,4 +1,7 @@
 #include "structure/ContainerPreview.h"
+#include "ui/NativeMaterialIconQueue.h"
+#include "block/BlockPlacementRules.h"
+#include "app/ScopeExit.h"
 #include "structure/StructureLoader.h"
 #include "overlay/CompanionBridge.h"
 #include "app/HookLifecycle.h"
@@ -166,6 +169,84 @@ void tick(LocalPlayer& player) {
 namespace {
 // UI callback owns all native ItemStacks and the actor render context.
 // Only bounded plain slot values cross from the simulation thread.
+// Draw actual inventory items in a bounded staging area that the opaque
+// LHolo window covers. Present copies the tiles before compositing ImGui.
+// Never retain the native render context, ItemStack or game texture handle.
+void drawMaterialIcons(ll::event::AfterUIRenderEvent& event) {
+    using namespace ui::native_icons;
+    app::hook_lifecycle::DetourGuard guard;
+    if(!guard || !isGuiVisible() || overlay::companion::isVisible())return;
+    auto lease=resourcepacks::state().enter(resourcepacks::Role::IconRender);
+    if(!lease)return;
+    auto const screen=event.screenView().getScreenName();
+    if(screen!="hud_screen" && screen!="in_game_play_screen")return;
+    auto& ui=event.uiRenderContext();
+    auto& client=ui.mClient;
+    auto const top=client.getTopScreenName();
+    if(top!="hud_screen" && top!="in_game_play_screen")return;
+    auto* renderer=client.getItemRenderer();
+    if(!renderer || !client.getLocalPlayer())return;
+    auto const logical=client.getGuiData()->mScreenSizeData.get().clientUIScreenSize.get();
+    RECT rect{};auto window=GetForegroundWindow();
+    DWORD pid{};
+    if(!window || !GetClientRect(window,&rect))return;
+    GetWindowThreadProcessId(window,&pid);
+    if(pid!=GetCurrentProcessId() || rect.right<=rect.left || rect.bottom<=rect.top ||
+        !std::isfinite(logical.x) || !std::isfinite(logical.y) || logical.x<=0 || logical.y<=0)return;
+    auto b=queue().takeNative(GetTickCount64());if(!b)return;
+    bool published=false;
+    app::ScopeExit finish{[&]() noexcept {if(!published)try{queue().complete(*b);}catch(...){}}};
+    // Require 1:1 correspondence between ImGui physical pixels and backbuffer.
+    if(b->width!=unsigned(rect.right-rect.left) || b->height!=unsigned(rect.bottom-rect.top))return;
+    float const lx=logical.x/b->width,ly=logical.y/b->height;
+    if(lx<=0 || ly<=0 || std::abs(lx/ly-1.f)>.04f)return;
+    auto area=[&](unsigned x,unsigned y,unsigned w,unsigned h){
+        return RectangleArea{x*lx,(x+w)*lx,y*ly,(y+h)*ly};
+    };
+    struct Clip {
+        MinecraftUIRenderContext& ui;
+        using Saved=std::remove_cvref_t<decltype(ui.mSavedOriginalClippingRectangle.get())>;
+        Saved saved;bool active{};
+        explicit Clip(MinecraftUIRenderContext& context):ui(context),saved(ui.mSavedOriginalClippingRectangle.get()){
+            try{ui.saveCurrentClippingRectangle();active=true;ui.setFullClippingRectangle();}
+            catch(...){restore();throw;}
+        }
+        void restore() noexcept {
+            if(active){try{ui.restoreSavedClippingRectangle();}catch(...){}active=false;}
+            ui.mSavedOriginalClippingRectangle.get()=saved;
+        }
+        ~Clip(){restore();}
+    } clip{ui};
+    std::array<std::unique_ptr<ItemStack>,MaxBatch> icons;
+    for(std::size_t i=0;i<b->keys.size();++i){
+        auto const& key=b->keys[i];
+        auto stack=std::make_unique<ItemStack>();
+        stack->reinit(key.item,1,key.aux);
+        if(!block::hasUsableItem(*stack))continue;
+        icons[i]=std::move(stack);b->valid[i]=true;
+    }
+    if(!std::any_of(b->valid.begin(),b->valid.end(),[](bool value){return value;})){
+        // No native item form: publish the empty result so the queue can
+        // back off; no actual stage drawing is needed.
+        published=queue().publish(*b);return;
+    }
+    if(!isGuiVisible() || !resourcepacks::state().mayPublish(lease))return;
+    mce::Color const background{.10f,.095f,.135f};
+    ui.fillRectangle(area(b->x,b->y,b->captureWidth(),Height),background,1.f);
+    ui.fillRectangle(area(b->x,b->y,Gutter,Gutter),mce::Color{1.f,0.f,1.f},1.f);
+    ui.fillRectangle(area(b->x+b->captureWidth()-Gutter,b->y+Height-Gutter,Gutter,Gutter),mce::Color{0.f,1.f,0.f},1.f);
+    BaseActorRenderContext context{ui.mScreenContext,client,client.getMinecraftGame_DEPRECATED()};
+    for(std::size_t i=0;i<b->keys.size();++i)if(icons[i]){
+        auto const x=b->x+Gutter+unsigned(i)*Pitch,y=b->y+Gutter;
+        constexpr float inset=5.f;
+        renderer->renderGuiItemNew(context,*icons[i],0,(x+inset)*lx,(y+inset)*ly,false,1.f,1.f,
+            std::clamp((Tile-2*inset)*std::min(lx,ly)/16.f,.1f,6.f),17);
+    }
+    clip.restore();
+    resourcepacks::state().submitted(resourcepacks::Domain::Icons);
+    if(resourcepacks::state().mayPublish(lease))published=queue().publish(*b);
+}
+
 void drawNative(ll::event::AfterUIRenderEvent& event) {
     app::hook_lifecycle::DetourGuard guard;
     if(!guard || !held() || isGuiVisible() || overlay::companion::isVisible())return;
@@ -317,7 +398,7 @@ bool install() {
     try {
         renderListener=ll::event::EventBus::getInstance().emplaceListener<ll::event::AfterUIRenderEvent>(
             [](ll::event::AfterUIRenderEvent& event) {
-                app::invokeNativeCallback([&]{drawNative(event);},[](char const* reason) noexcept {
+                app::invokeNativeCallback([&]{drawMaterialIcons(event);drawNative(event);},[](char const* reason) noexcept {
                     app::reportNativeCallbackFailure("native container preview",reason);
                 });
             });

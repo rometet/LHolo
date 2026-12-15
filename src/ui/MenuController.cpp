@@ -3,6 +3,7 @@
 
 #include "ui/MenuController.h"
 #include "overlay/BlockIconGpu.h"
+#include "overlay/NativeMaterialIconGpu.h"
 
 #include "place/PlaceHelper.h"
 #include "place/EasyPlaceTelemetry.h"
@@ -819,6 +820,7 @@ void renderStructureMenu() {
     applyFluentTheme(metrics);
     auto model = buildStructureMenuModel(effectiveScale);
     model.blockIcons=[](std::string_view block,std::string_view item){return overlay::blockIconGpu().lookup(block,item);};
+    model.nativeMaterialIcons=[](std::string_view item,int aux){return overlay::nativeMaterialIconGpu().lookup(item,aux);};
     applyMenuRoutePresentation(model,route);
     if(route==input::MenuRoute::Materials) {
         structure::requestMaterialList();

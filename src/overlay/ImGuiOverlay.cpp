@@ -21,6 +21,7 @@
 #include "projection/runtime/ProjectionFrameTiming.h"
 #include "structure/StructureSession.h"
 #include "overlay/BlockIconGpu.h"
+#include "overlay/NativeMaterialIconGpu.h"
 #include "resourcepacks/WorldPackReloadGpuOwner.h"
 #include "overlay/OverlayFonts.h"
 #include "app/NativeCallbackBoundary.h"
@@ -1033,6 +1034,7 @@ void render(IDXGISwapChain* swapChain) {
             gpu.enginePercent, gpu.memoryControllerPercent
         );
     }
+    if(!showLholoGui && !resourcepacks::state().snapshot()->closed)nativeMaterialIconGpu().inactive();
     if (!showGui && !showHud && !showHint) return;
 
     if (showGui && isForegroundGameWindow(gWindow)) {
@@ -1044,6 +1046,14 @@ void render(IDXGISwapChain* swapChain) {
     }
 
     auto draw = [](ID3D11RenderTargetView* target) {
+        nativeMaterialIconGpu().beginFrame(gDevice,gDeviceContext,target,structure::isGuiVisible() && !companion::isVisible(),GetTickCount64());
+        static std::uint64_t loggedReady{},loggedFailed{};
+        auto const [nativeReady,nativeFailed]=nativeMaterialIconGpu().stats();
+        if((nativeReady && !loggedReady) || nativeReady>=loggedReady+32 ||
+           (nativeFailed && !loggedFailed) || nativeFailed>=loggedFailed+32){
+            logger().info("MATERIAL_NATIVE_ICONS ready={} failed={}",nativeReady,nativeFailed);
+            loggedReady=nativeReady;loggedFailed=nativeFailed;
+        }
         gDeviceContext->OMSetRenderTargets(1, &target, nullptr);
         app::ScopeExit resetTarget([&]() noexcept {
             ID3D11RenderTargetView* empty{};
