@@ -312,8 +312,13 @@ void testUi() {
     presentation.sortDescending=true;frame();
     activate(lholo::i18n::TextKey::MaterialsExport);check(exports==1,"export button real action");
     activate(lholo::i18n::TextKey::MaterialsAll);
-    auto* table=context->Tables.GetByKey(window->GetID("##MaterialsWorkTable"));
-    check(table && table->InnerWindow,"material table directly owns the page");
+    ImGuiWindow* card{};
+    for(auto* w:context->Windows)
+        if(w->Active && std::string_view(w->Name).find("/##Materials_")!=std::string_view::npos
+            && std::string_view(w->Name).find("MaterialsWorkTable")==std::string_view::npos){card=w;break;}
+    check(card!=nullptr,"original material card restored");
+    auto* table=context->Tables.GetByKey(card->GetID("##MaterialsWorkTable"));
+    check(table && table->InnerWindow && table->ColumnsCount==5,"original five-column material table");
     auto const tableSeed=table->ID;auto const snapshot=state.materialListView();
     auto const identity=std::to_string(snapshot->scope.generation)+":"+std::to_string(snapshot->scope.token)+":"+snapshot->requirements[0].key;
     auto const rowSeed=ImHashStr(identity.c_str(),0,tableSeed);
