@@ -301,6 +301,7 @@
   "page.materials": "材料",
   "material.refresh": "重新整理材料",
   "menu.tagline": "PROJECTION CLIENT",
+  "menu.navigationDrawer": "顯示或固定選單",
   "label.placementName": "Name",
   "layer.bottomToTop": "Bottom -> Top",
   "layer.topToBottom": "Top -> Bottom",
