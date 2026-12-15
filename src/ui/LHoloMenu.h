@@ -92,6 +92,7 @@ struct RegionRow {
 };
 struct MenuModel {
     BlockIconLookup blockIcons;
+    std::function<BlockIconView(std::string_view,int)> nativeMaterialIcons;
     MenuPage page{MenuPage::Projection};
     input::MenuRoute directMenuRoute{input::MenuRoute::None};
     bool directMenuRoutesReady{true};

@@ -10,12 +10,12 @@ struct BlockIconView { ImTextureID texture{}; BlockIconStatus status{BlockIconSt
 // until the host has submitted this frame's ImGui draw commands.
 using BlockIconLookup = std::function<BlockIconView(std::string_view block, std::string_view item)>;
 inline void drawBlockIcon(BlockIconLookup const& lookup, std::string_view block,
-                          std::string_view item, ImVec2 position, float size) {
+                          std::string_view item, ImVec2 position, float size, BlockIconView preferred={}) {
     if (size <= 0) return;
     auto* draw = ImGui::GetWindowDrawList();
     ImVec2 end{position.x + size, position.y + size};
     if (!ImGui::IsRectVisible(position, end)) return;
-    auto const icon = lookup ? lookup(block, item) : BlockIconView{};
+    auto const icon = preferred.status==BlockIconStatus::Ready && preferred.texture ? preferred : lookup ? lookup(block, item) : BlockIconView{};
     draw->AddRectFilled(position, end, ImGui::GetColorU32(ImGuiCol_FrameBg), 3.f);
     if (icon.status == BlockIconStatus::Ready && icon.texture) {
         auto const aspect=icon.aspect>0.f ? icon.aspect : 1.f;

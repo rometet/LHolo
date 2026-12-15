@@ -62,6 +62,8 @@ void renderMenu(MenuModel& model, MenuActions const& actions, UiMetrics const& m
     );
     ImGui::SetNextWindowPos(ImVec2(display.x * 0.5f, display.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
     ImGui::SetNextWindowSize(windowSize, ImGuiCond_Always);
+    // Native item thumbnail staging is hidden behind this full opaque panel.
+    ImGui::SetNextWindowBgAlpha(1.f);
     if (ImGui::Begin(
             "##LHoloMenu", &open,
             ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoResize
