@@ -1,4 +1,5 @@
 #pragma once
+#include "place/DoorPlacementPlan.h"
 #include <cstdint>
 #include <memory>
 class LocalPlayer;class BlockPos;class ItemStack;class ComplexInventoryTransaction;
@@ -7,7 +8,9 @@ namespace lholo::place::detail {
 [[nodiscard]] bool queueRotationPlacement(LocalPlayer&,BlockPos const& cell,std::int64_t cellKey,
     unsigned ghostId,int slot,ItemStack const&,float pitch,float yaw,
     std::unique_ptr<ComplexInventoryTransaction>,bool requireNativeRotationSync=false,
-    bool requireStairWarmup=false,std::uint64_t inventorySwapSerial=0);
+    bool requireStairWarmup=false,std::uint64_t inventorySwapSerial=0,
+    bool requiresSneak=false,bool explicitRotation=true,DoorPlacementPlan const* door=nullptr);
+[[nodiscard]] bool ownsQueuedPlacement(LocalPlayer&,BlockPos const&,unsigned ghostId);
 // A pending AuthInput placement owns the selected slot until it is forwarded,
 // canceled, or expires. Call before any speculative item switch or new plan.
 [[nodiscard]] bool rotationPlacementBusy(LocalPlayer const&) noexcept;

@@ -111,24 +111,40 @@ inline void runCoverageChecks(Player& player) {
                     check(gm.origins==0&&state.manualPlaceRequested(),"family manual hook queues ghost before supplied interactive origin");
                 } else state.setRangeEnabled(true);
                 tickEasyPlaceImpl(player);
-                // R18 deliberately refuses the independent legacy packet for
-                // stairs. The native interaction is queued only, and must
-                // subsequently pass same-tick rotation verification.
+                // Every interactive support now requires the existing
+                // AuthInput queue plus a prior real sneak input. Preserve the
+                // strict rotation contract for directional families.
+                check(sent.empty() && nativeSent.empty()
+                    && detail::rotatedQueueCalls==1 && detail::rotatedQueueSneak,
+                    "interactive family mode queues only a sneak-protected action");
+                auto const& use=detail::queuedUse;
+                check(use && use->mPos==neighborOf(cell,sf) && use->mFace==oppositeFace(sf)
+                    && use->mTargetBlockId==support.mNetworkId,"queued use preserves support, runtime ID and face");
+                check(use && use->mSlot==0 && use->selected.netId==101 && use->mItem.value.mIncludeNetIds,
+                    "queued use preserves selected slot and wire stack identity");
+                if (use) {
+                    auto const hit=use->mClickPos;
+                    check(hit.x>=0 && hit.x<=1 && hit.y>=0 && hit.y<=1 && hit.z>=0 && hit.z<=1,
+                        "queued hit is relative to clicked support");
+                    if (!predictionInputs.empty()) {
+                        auto const& predicted=predictionInputs.back();
+                        check(predicted.face==use->mFace && predicted.cell==cell
+                            && predicted.relative.x==hit.x && predicted.relative.y==hit.y && predicted.relative.z==hit.z,
+                            "queued relative hit exactly matches predictor input");
+                    }
+                }
                 if (std::string_view(family)=="stairs"
                     || detail::placementDirectionRule(c.ghost.name)
                         != detail::PlacementDirectionRule::None) {
-                    check(sent.empty() && detail::rotatedQueueCalls==1
-                        && detail::rotatedQueueStrict,
+                    check(detail::rotatedQueueStrict,
                         "R19 controlled facing uses synchronized native AuthInput");
-                } else {
-                    check(sent.size()==1,"family independent legacy sender for nondirectional blocks");
                 }
-                if(sent.size()==1) {
-                    check(sent.back().pos==neighborOf(cell,sf)&&sent.back().face==oppositeFace(sf),"family mode transaction clicks supplied support with expected face");
-                    check(sent.back().slot==0&&sent.back().item.netId==101,"family mode transaction preserves selected stack identity");
-                }
-                auto sends=sent.size();fixtureTime=1050;tickEasyPlaceImpl(player);
-                check(sent.size()==sends,"family mode uses existing same-cell suppression before 500ms");
+                // The sender/queue is a boundary double here. Simulate its
+                // pending owner to verify that a second tick cannot replay.
+                detail::fixtureRotationBusy=true;
+                auto queues=detail::rotatedQueueCalls;fixtureTime=1050;tickEasyPlaceImpl(player);
+                check(sent.empty() && detail::rotatedQueueCalls==queues,
+                    "family mode cannot send again while queued owner is busy");
                 if(predictionInputs.empty()) ++predictorBypasses;
             }
         }

@@ -47,6 +47,7 @@
 #include "ui/LHoloMenu.h"
 #include "ui/MenuWidgets.h"
 #include "place/PlaceHelper.h"
+#include "place/FastPlacementSession.h"
 #include "plugin/LHolo.h"
 #include "projection/Projection.h"
 
@@ -1419,6 +1420,8 @@ void loadSettings() {
         place::setManualPlacementAllowedItems(settings.manualPlacementAllowedItems);
         place::setPlacementRadius(std::clamp(settings.placementRadius, 1, 4));
         place::setEasyPlaceColumnDepth(std::clamp(settings.easyPlaceColumnDepth, 1, 4));
+        place::fast::restriction=std::clamp(settings.fastRestriction,0,3);
+        place::fast::retain=settings.fastRetain;
         place::setEasyPlaceMaxPerTick(std::clamp(settings.easyPlaceMaxPerTick, 1, 4));
         place::setAutoPlacementBreakCooldownSeconds(
             std::clamp(settings.autoPlacementBreakCooldownSeconds, 0, 60)
@@ -1541,6 +1544,8 @@ void saveSettings() {
         settings.manualPlacementAllowedItems = place::getManualPlacementAllowedItems();
         settings.placementRadius = place::getPlacementRadius();
         settings.easyPlaceColumnDepth = place::getEasyPlaceColumnDepth();
+        settings.fastRestriction = place::fast::restriction.load();
+        settings.fastRetain = place::fast::retain.load();
         settings.easyPlaceMaxPerTick = place::getEasyPlaceMaxPerTick();
         settings.autoPlacementBreakCooldownSeconds
             = place::getAutoPlacementBreakCooldownSeconds();

@@ -4,6 +4,8 @@
 // The real tryNativePredictedSwap body is not linked here; this double supplies
 // the same externally visible result: a completed exchange whose two actual
 // slot after-images were matched, or a refusal before any slot was written.
+LegacySwapAccess fixtureSwapAccess = LegacySwapAccess::Available;
+LegacySwapAccess legacySwapAccess(LocalPlayer&) { return fixtureSwapAccess; }
 bool fixtureNativeSwapReject{};
 bool fixtureNativeSwapAmbiguous{};
 // Deliberately supplied faults, all confined to the after-image rule the

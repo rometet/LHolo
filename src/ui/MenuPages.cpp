@@ -23,6 +23,7 @@
 
 #include <imgui.h>
 
+#include "place/FastPlacementSession.h"
 namespace lholo::ui {
 
 char const* pageName(MenuPage page) {
@@ -1121,7 +1122,18 @@ void renderExperimentalPage(MenuModel& model, MenuActions const& actions, UiMetr
             }
         };
         if(includeMode)renderPlacementModeSelector(model,metrics);
-        ImGui::TextWrapped("%s", i18n::tr(i18n::TextKey::HintEasyPlaceMulti));
+        if (!place::fast::legacy()) {
+            ImGui::TextWrapped("%s", i18n::tr(i18n::TextKey::HintEasyPlaceMulti));
+            if (model.easyPlaceMultiEnabled) {
+                renderSteppedInt("FastRestriction", i18n::tr(i18n::TextKey::LabelFastRestriction),
+                    model.fastRestriction, 0, 3, metrics);
+                renderCheckboxRow("##FastRetain", i18n::tr(i18n::TextKey::CheckboxFastRetain),
+                    model.fastRetain, metrics);
+            }
+            if (model.easyPlaceMultiEnabled)
+                ImGui::TextWrapped("%s  [%s]",i18n::tr(i18n::TextKey::HintFastStop),
+                    place::fast::reasons[static_cast<unsigned>(place::fast::lastStop.load())]);
+        }
         ImGui::TextWrapped("%s", i18n::tr(i18n::TextKey::HintCreativePickBlock));
         ImGui::Dummy(ImVec2(0.0f, metrics.gap * 0.5f));
         renderCheckboxRow(
@@ -1138,6 +1150,7 @@ void renderExperimentalPage(MenuModel& model, MenuActions const& actions, UiMetr
             i18n::tr(i18n::TextKey::SectionGrabMaterials),
             grabGestureDisplay(model.clientOnlyGrabModifiers).c_str());
         ImGui::Dummy(ImVec2(0.0f, metrics.gap * 0.25f));
+        if (place::fast::legacy()) {
         ImGui::TextDisabled("%s", i18n::tr(i18n::TextKey::HintEasyPlaceMultiSettings));
         ImGui::BeginDisabled(!model.easyPlaceMultiEnabled);
         renderSteppedInt(
@@ -1159,6 +1172,7 @@ void renderExperimentalPage(MenuModel& model, MenuActions const& actions, UiMetr
         );
         ImGui::TextWrapped("%s", i18n::tr(i18n::TextKey::HintEasyPlaceColumnDepth));
         ImGui::EndDisabled();
+        }
         renderSteppedInt(
             "PlacementRadius",
             i18n::tr(i18n::TextKey::LabelPlacementRadius),

@@ -20,6 +20,8 @@
   "manualPlacementAllowedItems": [],
   "placementRadius": 4,
   "easyPlaceColumnDepth": 4,
+  "fastRestriction": 0,
+  "fastRetain": false,
   "easyPlaceMaxPerTick": 4,
   "autoPlacementBreakCooldownSeconds": 10,
   "hudEnabled": true,

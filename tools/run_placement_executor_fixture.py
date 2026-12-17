@@ -37,7 +37,8 @@ raycast_part=section('std::optional<ProjectionTarget> findProjectionTarget(','//
 (out/'RaycastBody.inc').write_text(raycast_part,encoding='utf-8')
 swap_part=section('// Server-synced slot exchange','// A projected ghost cell')
 (out/'SwapBody.inc').write_text(swap_part,encoding='utf-8')
-native_route_part=section('// A portable trait: the fixture','// BDS item-use lifecycle staging')
+native_route_part=(section('bool canNativeBurstPlace(ProjectionTarget const& target) {','bool manualSerializedPlacementMatches')
+                   +section('// A portable trait: the fixture','// BDS item-use lifecycle staging'))
 (out/'NativeRouteBody.inc').write_text(native_route_part,encoding='utf-8')
 # Event-driven continuation: actual production gating and dispatch trigger,
 # extracted with its immutable ticket checks. The inventory packet hook itself
@@ -46,6 +47,9 @@ resume_part=section('// Capture value-only continuation context','// Which face 
 (out/'ResumeBody.inc').write_text(resume_part,encoding='utf-8')
 notify_part=section('void notifyInventorySlotApplied(', 'NativeBuildResult executeNativeBuildRequest(')
 (out/'NotifyBody.inc').write_text(notify_part,encoding='utf-8')
+interactive_use_part=(section('bool queuedPlacementPathVisible(', 'ManualTargetStatus manualTargetStatusUnderCrosshair(')
+                      +section('bool shouldSuppressInteractivePlacementUse(', 'bool shouldSuppressRepeatedTrapdoorUse('))
+(out/'InteractiveUseBody.inc').write_text(interactive_use_part,encoding='utf-8')
 helper=(src/'src/place/PlaceHelper.cpp').read_text(encoding='utf-8')
 hook_start=helper.index('GameModeStartBuildHook,')
 hook_start=helper.index(') {',hook_start)+3

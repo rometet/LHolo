@@ -47,6 +47,8 @@ struct Settings {
     // Ordinary Easy Place always places one aim target per tick and never
     // scans a floor band or a hidden column, regardless of these values.
     int easyPlaceColumnDepth{4}; // 1 disables hidden-column expansion in multi
+    int fastRestriction{};
+    bool fastRetain{};
     int easyPlaceMaxPerTick{4};  // 2-4 native burst cap; 1 = single send
     int autoPlacementBreakCooldownSeconds{10};
     bool hudEnabled{true};

@@ -1503,7 +1503,8 @@ void testBundledDefaultConfig() {
     std::string const original{
         std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>{}};
     auto const expected = nlohmann::json::parse(original);
-    LHOLO_CHECK(expected.is_object() && expected.size() == 90);
+    LHOLO_CHECK(expected.is_object() && expected.size() == 92);
+    LHOLO_CHECK(expected.at("fastRestriction")==0 && expected.at("fastRetain")==false);
     LHOLO_CHECK(expected.value("version", 0) == 14);
     // The multi-placement values are safe only because the persisted route
     // defaults to Off; they are never consulted by ordinary Easy Place.
@@ -1580,6 +1581,9 @@ void testSettingsStore() {
     LHOLO_CHECK(settings.toggleEasyPlaceMultiHotkeyModifiers == 0);
     LHOLO_CHECK(settings.placementMode == 0);
     LHOLO_CHECK(settings.easyPlaceMaxPerTick == 4);
+    LHOLO_CHECK(settings.fastRestriction==0 && !settings.fastRetain);
+    settings.fastRestriction=3;
+    settings.fastRetain=true;
     LHOLO_CHECK(settings.easyPlaceColumnDepth == 4);
     LHOLO_CHECK(settings.projectionOffsetWheelEnabled);
     LHOLO_CHECK(settings.projectionOffsetModifiers == 2);
@@ -1647,6 +1651,7 @@ void testSettingsStore() {
     lholo::settings::Settings loaded;
     LHOLO_CHECK(lholo::settings::loadSettingsFile(path, loaded));
     LHOLO_CHECK(loaded.language == "en_US");
+    LHOLO_CHECK(loaded.fastRestriction==3 && loaded.fastRetain);
     LHOLO_CHECK(loaded.uiScale == 1.25f);
     LHOLO_CHECK(loaded.comparisonStrength == 1.6f && loaded.correctionOutlineWidth == 4.5f);
     LHOLO_CHECK(loaded.guiHotkey == 'L');
@@ -1821,6 +1826,7 @@ void testSettingsStore() {
     LHOLO_CHECK(lholo::settings::loadSettingsFile(path, legacyBurst));
     LHOLO_CHECK(legacyBurst.placementMode == static_cast<int>(lholo::place::PlacementMode::Easy));
     LHOLO_CHECK(legacyBurst.easyPlaceMaxPerTick == 4);
+    LHOLO_CHECK(legacyBurst.fastRestriction==0 && !legacyBurst.fastRetain);
     LHOLO_CHECK(legacyBurst.easyPlaceColumnDepth == 4);
     LHOLO_CHECK(legacyBurst.toggleEasyPlaceMultiHotkey == 0);
 

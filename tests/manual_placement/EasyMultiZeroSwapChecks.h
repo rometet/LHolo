@@ -46,6 +46,74 @@ inline void runEasyMultiZeroSwapChecks(Player& player) {
     check(nativeSent.empty()&&sent.empty()&&detail::native_inventory_swap::failed,
         "ordinary Easy rejects native exchange continuation after world reset");
     auto repeatFirstRay=[&] { aimedSequence.insert(aimedSequence.begin(),aimedSequence.front()); };
+    for (auto name : {"minecraft:oak_stairs","minecraft:oak_fence","minecraft:glass_pane",
+            "minecraft:oak_door","minecraft:oak_trapdoor","minecraft:glow_lichen","minecraft:piston"}) {
+        setup(1);
+        Block shape=a; shape.name=name;
+        shape.states["multi_face_direction_bits"]="63";
+        player.inventory.items[12].itemName=name;
+        player.inventory.items[0]={};
+        aimedSequence.front().block=&shape;
+        repeatFirstRay();
+        queueRotationOnPlan=true;
+        tickEasyPlaceImpl(player);
+        check(fixtureNativeSwapAttempts==1 && swaps==0 && player.inventory.items[12].isNull()
+            && player.inventory.items[0].itemName==name && player.inventory.items[0].count==4
+            && !fixtureWireOrder.empty() && fixtureWireOrder.front()==std::pair{std::string("equip"),0},
+            "all building materials exchange first and announce actual destination");
+        // The planner double supplies the same block as support. Wooden
+        // doors and trapdoors therefore require the existing sneak queue.
+        bool const sneak=shape.name=="minecraft:oak_door" || shape.name=="minecraft:oak_trapdoor";
+        check(nativeSent.empty() && detail::rotatedQueueSneak==sneak && (sneak || shape.name=="minecraft:piston"
+            ? detail::rotatedQueueCalls==1 && sent.empty()
+            : detail::rotatedQueueCalls==0 && sent.size()==1),
+            "non-native arrival continues through explicit use or rotation queue");
+    }
+    for (bool source : {false,true}) {
+        setup(1);
+        if (source) player.inventory.items[12].itemName="minecraft:firework_rocket";
+        else for(int slot=0;slot<9;++slot) {
+            player.inventory.items[slot]={4,0,1};
+            player.inventory.items[slot].nonBuildingItem=slot!=0;
+            if (!slot) player.inventory.items[slot].itemName="minecraft:firework_rocket";
+        }
+        tickEasyPlaceImpl(player);
+        check(!fixtureNativeSwapAttempts && !swaps && nativeSent.empty(),
+            "protected source or full utility hotbar forbids both exchanges");
+    }
+    setup(1);fixtureSwapAccess=LegacySwapAccess::Unsupported;
+    tickEasyPlaceImpl(player);
+    check(fixtureNativeSwapAttempts==0 && swaps==1 && state.pendingInventorySwap()
+        && nativeSent.empty(),"known unsupported preflight permits one conventional receipt");
+    setup(1);fixtureSwapAccess=LegacySwapAccess::Busy;
+    tickEasyPlaceImpl(player);
+    check(fixtureNativeSwapAttempts==0 && swaps==0 && nativeSent.empty(),
+        "busy transaction cannot redirect to conventional swap");
+    fixtureSwapAccess=LegacySwapAccess::Available;
+    setup(2);player.inventory.items[0]={};repeatFirstRay();
+    planOutcomes[0]=false;
+    tickEasyPlaceImpl(player);
+    check(fixtureNativeSwapAttempts==1 && planned==1 && swaps==0 && nativeSent.empty()
+        && player.inventory.items[0].count==4,"failed plan after mutation cannot try another candidate");
+    setup(2);player.inventory.items[0]={};repeatFirstRay();
+    fixtureAfterEquipment=[&]{++player.inventory.items[0].netId;};
+    tickEasyPlaceImpl(player);
+    check(nativeSent.empty() && swaps==0 && fixtureNativeSwapAttempts==1,
+        "equipment callback cannot substitute another generation after arrival");
+    setup(4);player.inventory.items[0]={};repeatFirstRay();
+    player.inventory.items[12].count=1;
+    aimedSequence[2].block=&a;
+    tickEasyPlaceImpl(player);
+    check(nativeSent.size()==1 && fixtureNativeSwapAttempts==1 && swaps==0,
+        "exchange arrival quantity cannot reset on the next burst action");
+    setup(2);player.inventory.items[0]={1,0,4};
+    Block fence=b; fence.name="minecraft:oak_fence";
+    aimedSequence[1].block=&fence;
+    aimedSequence[2]=aimedSequence[1];
+    tickEasyPlaceImpl(player);
+    check(nativeSent.size()==1 && sent.empty() && fixtureNativeSwapAttempts==1
+        && player.inventory.items[1].key==2 && player.inventory.items[13].isNull(),
+        "mid-burst different route retains its material without interleaving use");
     for(int cap:{1,2,4}) {
         setup(cap);
         player.inventory.items[0]={}; // first material only in backpack

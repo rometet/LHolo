@@ -6,6 +6,7 @@
 #include "overlay/NativeMaterialIconGpu.h"
 
 #include "place/PlaceHelper.h"
+#include "place/FastPlacementSession.h"
 #include "place/EasyPlaceTelemetry.h"
 #include "projection/Projection.h"
 #include "projection/core/ComparisonStyle.h"
@@ -216,6 +217,8 @@ MenuModel buildStructureMenuModel(float effectiveUiScale) {
     model.manualPlacementAllowedItems = place::getManualPlacementAllowedItems();
     model.placementRadius = place::getPlacementRadius();
     model.easyPlaceColumnDepth = place::getEasyPlaceColumnDepth();
+    model.fastRestriction = place::fast::restriction.load();
+    model.fastRetain = place::fast::retain.load();
     model.easyPlaceMaxPerTick = place::getEasyPlaceMaxPerTick();
     // Non-destructive telemetry read. peek() never resets the counters, so
     // opening the page cannot hide the next periodic log line.
@@ -393,6 +396,11 @@ void applyStructureMenuModel(MenuModel const& model, float effectiveUiScale) {
         changed = true;
     }
     changed = place::setManualPlacementAllowedItems(model.manualPlacementAllowedItems) || changed;
+    if (place::fast::restriction!=model.fastRestriction || place::fast::retain!=model.fastRetain) {
+        place::fast::restriction=std::clamp(model.fastRestriction,0,3);
+        place::fast::retain=model.fastRetain;
+        changed=true;
+    }
     auto const maxPerTick = std::clamp(model.easyPlaceMaxPerTick, 1, 4);
     if (place::getEasyPlaceMaxPerTick() != maxPerTick) {
         place::setEasyPlaceMaxPerTick(maxPerTick);

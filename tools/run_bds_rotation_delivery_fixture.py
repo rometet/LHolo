@@ -3,7 +3,7 @@ This is an offline regression test; it is not BDS acceptance.
 """
 from pathlib import Path
 import argparse,hashlib,json,os,subprocess
-parser=argparse.ArgumentParser();parser.add_argument('--out',type=Path,required=True);args=parser.parse_args()
+parser=argparse.ArgumentParser();parser.add_argument('--out',type=Path,required=True);parser.add_argument('--interactive-only',action='store_true');args=parser.parse_args()
 repo=Path(__file__).resolve().parents[1];out=args.out.resolve();out.mkdir(parents=True,exist_ok=True)
 s=(repo/'src/place/PlacementRotationDelivery.cpp').read_text(encoding='utf-8-sig')
 start=s.index(',Packet& packet) {')+len(',Packet& packet) {');end=s.index('\n}\n}\n\nextern "C" __declspec(dllexport)',start)
@@ -20,6 +20,6 @@ cmd=[str(cl),'/nologo','/std:c++20','/EHsc','/utf-8','/I'+str(repo/'src'),'/I'+s
 r=subprocess.run(cmd,cwd=out,env=env,capture_output=True);(out/'build.log').write_bytes(r.stdout+r.stderr)
 result={'source_sha256':hashlib.sha256(s.encode()).hexdigest(),'build_exit':r.returncode,'boundary':'SDK/network doubles; BDS NOT_RUN'}
 if not r.returncode:
- r=subprocess.run([str(out/'delivery.exe')],cwd=out,capture_output=True);(out/'run.log').write_bytes(r.stdout+r.stderr)
+ r=subprocess.run([str(out/'delivery.exe')]+(['--interactive-only'] if args.interactive_only else []),cwd=out,capture_output=True);(out/'run.log').write_bytes(r.stdout+r.stderr)
  result.update(run_exit=r.returncode,output=r.stdout.decode(errors='replace'))
 (out/'result.json').write_text(json.dumps(result,indent=2));print(json.dumps(result));raise SystemExit(r.returncode)

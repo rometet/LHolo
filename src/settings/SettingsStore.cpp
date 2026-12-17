@@ -179,6 +179,10 @@ bool loadSettingsFile(std::filesystem::path const& path, Settings& out) {
         }
     }
     parsed.placementRadius = json.value("placementRadius", parsed.placementRadius);
+    if (auto it=json.find("fastRestriction"); it!=json.end() && it->is_number_integer())
+        parsed.fastRestriction=static_cast<int>(std::clamp(it->get<double>(),0.0,3.0));
+    if (auto it=json.find("fastRetain"); it!=json.end() && it->is_boolean())
+        parsed.fastRetain=it->get<bool>();
     if (auto const count = json.find("easyPlaceMaxPerTick");
         count != json.end() && count->is_number_integer()) {
         parsed.easyPlaceMaxPerTick = static_cast<int>(
@@ -381,6 +385,8 @@ void saveSettingsFile(std::filesystem::path const& path, Settings const& setting
             settings.manualPlacementAllowedItems).value_or(std::vector<std::string>{})},
         {"placementRadius", settings.placementRadius},
         {"easyPlaceColumnDepth", std::clamp(settings.easyPlaceColumnDepth, 1, 4)},
+        {"fastRestriction",std::clamp(settings.fastRestriction,0,3)},
+        {"fastRetain",settings.fastRetain},
         {"easyPlaceMaxPerTick", std::clamp(settings.easyPlaceMaxPerTick, 1, 4)},
         {"autoPlacementBreakCooldownSeconds", settings.autoPlacementBreakCooldownSeconds},
         {"hudEnabled", settings.hudEnabled},

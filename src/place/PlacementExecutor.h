@@ -13,6 +13,8 @@
 class LocalPlayer;
 class Player;
 class BlockPos;
+class Block;
+class ItemStack;
 
 namespace lholo::place::detail {
 
@@ -29,6 +31,11 @@ struct PlacementContext {
 
 void tickEasyPlace(LocalPlayer& player);
 bool shouldSuppressRepeatedTrapdoorUse(Player& player, BlockPos const& pos, bool freshPress);
+bool queuedPlacementPathVisible(LocalPlayer&, BlockPos const& cell, BlockPos const& support, Vec3 const& relative);
+bool queuedPredictionMatches(LocalPlayer&, BlockPos const& cell, Block const& ghost, ItemStack const&,
+    unsigned char face, Vec3 const& relative, float pitch, float yaw);
+// True only when the exact adjacent projected cell owns this native use.
+bool shouldSuppressInteractivePlacementUse(Player& player, BlockPos const& support, unsigned face);
 
 // Post-origin InventorySlot/InventoryContent observation. Called only after the
 // native handler returned and the slot image was applied. It never treats the

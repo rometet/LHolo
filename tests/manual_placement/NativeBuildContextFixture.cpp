@@ -22,7 +22,7 @@ struct EntityContext {
 };
 enum class HitResultType {None,Tile};
 enum class HandSlot {Mainhand,Offhand};
-struct HitResult {HitResultType mType{};BlockPos mBlock{},mLiquid{};unsigned char mFacing{},mLiquidFacing{};Vec3 mPos{},mStartPos{},mRayDir{},mLiquidPos{};bool mIndirectHit{},mIsHitLiquid{};bool operator==(HitResult const&)const=default;};
+class HitResult {public:HitResultType mType{};BlockPos mBlock{},mLiquid{};unsigned char mFacing{},mLiquidFacing{};Vec3 mPos{},mStartPos{},mRayDir{},mLiquidPos{};bool mIndirectHit{},mIsHitLiquid{};bool operator==(HitResult const&)const=default;};
 struct Level {HitResult hit;HitResult& getHitResult(){return hit;}};
 struct Block {bool air=true;bool isAir()const{return air;}};
 struct BlockSource {Block block;Block const& getBlock(BlockPos const&){return block;}};
@@ -86,6 +86,20 @@ int main(){
   check(calls==(rotate?0:1)&&result.submitted==!rotate,"missing body rejects only rotation-required native call");
   check(missing.level.hit==hit&&mode.mBuildContext.get()==context,"missing-body path preserves hit and build context");
   check(missing.entity.reads==(rotate?1:0),"missing-body access is bounded and rotation-only");
+ }
+ {
+  Player p; GameMode mode{p,{}, {}}; p.mGameMode=&mode;
+  HitResult hit{}; hit.mType=HitResultType::Tile; hit.mStartPos={3,2,1}; hit.mRayDir={-4,-1,-2};
+  NativeBuildRequest r{}; auto old=p.level.hit;
+  int calls{};
+  mode.callback=[&](BlockPos,unsigned char,HandSlot,bool) {
+   ++calls; check(p.level.hit==hit,"actual clip preserved");
+   check(nativeDispatchInProgress(),"fast native scope"); return true;
+  };
+  check(nativeBuildFromHit(p,r,hit).submitted,"real hit dispatch");
+  check(p.level.hit==old && p.entity.reads==0 && !nativeDispatchInProgress(),"restore without rotation");
+  hit.mIndirectHit=true;
+  check(!nativeBuildFromHit(p,r,hit).submitted && calls==1,"reject indirect clip");
  }
  Player player;NativeBuildRequest request{};auto const result=nativeBuildWithContext(player,request,true);
  check(!result.submitted&&!result.sendObserved&&!result.localApplied,"missing game mode rejects safely");

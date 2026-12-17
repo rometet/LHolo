@@ -24,6 +24,7 @@
 #include "i18n/Message.h"
 #include "place/PlacementExecutor.h"
 #include "place/NativeBuildPolicy.h"
+#include "place/PlacementSupportPolicy.h"
 #include "place/PlacementState.h"
 #include "place/ProjectionPickBlock.h"
 #include "place/PlacementRotationDelivery.h"
@@ -56,6 +57,9 @@
 #include "mc/world/level/block/Block.h"
 #include "mc/world/level/block/BlockType.h"
 #include "mc/world/phys/HitResult.h"
+#include "mc/world/phys/HitResultType.h"
+#include "mc/world/level/Level.h"
+#include "place/FastPlacementSession.h"
 
 #include <Windows.h>
 
@@ -74,6 +78,7 @@ auto& logger() {
 }
 
 struct PlaceHookStatus {
+    bool update{}, action{}, continuation{};
     bool tick{};
     bool pickBlock{};
     bool manualStart{};
@@ -87,6 +92,104 @@ struct PlaceHookStatus {
 
 PlaceHookStatus gHookStatus;
 std::atomic_bool gPlacementHooksReady{};
+
+bool fastMode() {
+    return gPlacementHooksReady.load() && fast::hooksReady && placementState().easyMultiMode()
+        && !fast::legacy() && !detail::nativeDispatchInProgress();
+}
+
+void heldOpportunity(ClientInstance& instance) {
+    if (!fastMode() || !fast::held()) return;
+    app::invokeNativeCallback([&] {
+        auto lease=resourcepacks::state().enter(resourcepacks::Role::Projection);
+        if (!lease) return;
+        if (auto* p=instance.getLocalPlayer()) fast::opportunity(*p);
+    },[](char const* why) noexcept { app::reportNativeCallbackFailure("held placement",why); });
+}
+
+// Only run after the real input handler returns. The executor checks the
+// tickWorld thread and shares the current Level tick across callbacks.
+LL_TYPE_INSTANCE_HOOK(FastUpdateObserver,ll::memory::HookPriority::Normal,ClientInstance,
+    &ClientInstance::$update,bool,bool initialized,bool allow) {
+    app::hook_lifecycle::DetourGuard guard;
+    auto result=origin(initialized,allow);
+    if (guard && initialized && allow) heldOpportunity(*this);
+    return result;
+}
+LL_TYPE_INSTANCE_HOOK(FastActionObserver,ll::memory::HookPriority::Normal,ClientInstance,
+    &ClientInstance::_tickBuildAction,void,HitResult const& solid,HitResult const& liquid,bool advance) {
+    app::hook_lifecycle::DetourGuard guard;
+    origin(solid,liquid,advance);
+    if (guard) heldOpportunity(*this);
+}
+
+enum class FastCall { Start, Build, Use };
+thread_local fast::NaturalUse* currentUse{};
+thread_local bool forwardedBuild{},forwardedUse{};
+
+// The first native start may synchronously call buildBlock and useItemOn.
+// Forward that one chain with the prepared hand. Never call origin twice.
+template<class Invoke>
+bool routeFast(GameMode& gm,BlockPos const& at,uchar face,HandSlot hand,FastCall call,Invoke invoke,InteractionResult* direct=nullptr) {
+    if (hand!=HandSlot::Mainhand || (!currentUse && !fastMode())) return false;
+    auto client=ll::service::getClientInstance();
+    auto* p=client ? client->getLocalPlayer() : nullptr;
+    if (!p || &gm.mPlayer!=p) return false;
+    if (currentUse) {
+        if (!fastMode() || at!=currentUse->at || face!=currentUse->face || !fast::held()
+            || call==FastCall::Start || (call==FastCall::Build && forwardedUse)) return true;
+        bool& sent=call==FastCall::Build ? forwardedBuild : forwardedUse;
+        if (std::exchange(sent,true)) return true;
+        currentUse->nested=true;
+        return false;
+    }
+    if (!fast::canRoute(*p) || !client->isInGameInputEnabled() || structure::isGuiVisible()) {
+        fast::release();
+        return false;
+    }
+    // Only a real start owns a hold. Standalone calls get this synchronous
+    // opportunity only, even when the platform never emits a matching stop.
+    bool const fresh=!fast::building.exchange(true);
+    struct ReleaseSingle {
+        bool single;
+        ~ReleaseSingle(){ if (single) fast::release(); }
+    } release{fresh && call!=FastCall::Start};
+    if (fresh) {
+        ++fast::presses;
+    }
+    if (!fast::held()) { fast::building=false; return true; }
+    auto lease=resourcepacks::state().enter(resourcepacks::Role::Projection);
+    if (!lease) { fast::release(); return false; }
+    bool handled=true;
+    app::invokeNativeCallback([&] {
+        fast::NaturalUse use{at,face,call==FastCall::Start,[&] {
+            struct Reset { ~Reset(){ currentUse=nullptr; } } reset;
+            currentUse=&use;
+            forwardedBuild=call==FastCall::Build;
+            forwardedUse=call==FastCall::Use;
+            return invoke(*p);
+        }};
+        if (direct) use.borrowedSlot=p->getSelectedItemSlot();
+        fast::opportunity(*p,&use);
+        if (use.passThrough) { fast::release(); handled=false; }
+        if (direct && use.rebuilt) *direct=InteractionResult{use.submitted,use.submitted};
+    },[](char const* why) noexcept { app::reportNativeCallbackFailure("schematic use",why); });
+    return handled;
+}
+
+LL_TYPE_INSTANCE_HOOK(FastContinueObserver,ll::memory::HookPriority::Normal,GameMode,
+    &GameMode::$continueBuildBlock,void,BlockPos const& pos,uchar face,HandSlot hand,float scale) {
+    app::hook_lifecycle::DetourGuard guard;
+    origin(pos,face,hand,scale);
+    if (guard && fastMode() && fast::held() && hand==HandSlot::Mainhand) {
+        auto client=ll::service::getClientInstance();
+        if (client && client->getLocalPlayer()==&mPlayer) {
+            auto lease=resourcepacks::state().enter(resourcepacks::Role::Projection);
+            if (lease) app::invokeNativeCallback([&]{fast::opportunity(*client->getLocalPlayer());},
+                [](char const* why) noexcept {app::reportNativeCallbackFailure("continued use",why);});
+        }
+    }
+}
 
 LL_TYPE_INSTANCE_HOOK(
     LocalPlayerEasyPlaceHook,
@@ -129,6 +232,11 @@ LL_TYPE_INSTANCE_HOOK(
         if (placementState().manualMode()
             && (GetAsyncKeyState(VK_RBUTTON) & 0x8000) == 0) {
             placementState().releaseManualPress();
+        }
+        if (fast::building) {
+            auto client=ll::service::getClientInstance();
+            if (!fastMode() || !client || !client->isInGameInputEnabled()
+                || !client->allowPicking() || structure::isGuiVisible()) fast::release();
         }
         detail::tickEasyPlace(*this);
         structure::detail::tickMaterialTracker(*this);
@@ -289,7 +397,7 @@ void cancelPendingManualPress() {
 bool aimedBlockAcceptsRightClick(GameMode& gm, BlockPos const& pos) {
     // Defer to Bedrock's official interaction classification so new vanilla and
     // custom interactive blocks do not require an LHolo name allow-list.
-    return gm.mPlayer.getDimensionBlockSource().getBlock(pos).getBlockType().isInteractiveBlock();
+    return detail::isInteractivePlacementSupport(gm.mPlayer.getDimensionBlockSource().getBlock(pos));
 }
 
 // Manual-mode press edge. If the aimed block is interactive (chest, repeater,
@@ -312,6 +420,12 @@ LL_TYPE_INSTANCE_HOOK(
         origin(pos, face, handSlot);
         return;
     }
+#ifndef LHOLO_FIXTURE_NATIVE_SWAP
+    if (routeFast(*this,pos,face,handSlot,FastCall::Start,[&](LocalPlayer&) {
+        origin(pos,face,handSlot);
+        return true;
+    })) return;
+#endif
     // A GameMode call made by LHolo's own unified dispatch engine is not the
     // player's right-click. Forward it to vanilla; only player-originated input
     // is taken over by Manual mode.
@@ -325,20 +439,21 @@ LL_TYPE_INSTANCE_HOOK(
     bool handled{};
     auto const succeeded = app::invokeNativeCallback([&] {
       if (isLocalManualBuild(*this)) {
-        if (handSlot == HandSlot::Mainhand && isManualPlacementHeldItemAllowed(mPlayer)) {
+        if (handSlot != HandSlot::Mainhand) return;
+        if (isManualPlacementHeldItemAllowed(mPlayer)) {
             cancelPendingManualPress();
             return;
         }
+        if (aimedBlockAcceptsRightClick(*this,pos)) {
+            handled=detail::shouldSuppressInteractivePlacementUse(mPlayer,pos,face);
+            return;
+        }
         auto const targetStatus = detail::manualTargetStatusUnderCrosshair(mPlayer);
-        // A ready projection target takes precedence over the interaction of the
-        // real support block behind it. This is essential for hoppers/torches
-        // placed against containers, droppers, dispensers and other interactive
-        // supports: vanilla must not open/use the support instead of placing.
         if (targetStatus == detail::ManualTargetStatus::Ready) {
-            (void)placementState().beginManualPress(GetTickCount64(), inputEpoch);
-        } else if (aimedBlockAcceptsRightClick(*this, pos)) {
-            cancelPendingManualPress();
-            return; // no ready ghost: preserve vanilla interaction
+            // A held noninteractive press already belongs to Manual. Keep
+            // blocking vanilla repeat placement while that press is active.
+            if (!placementState().beginManualPress(GetTickCount64(), inputEpoch)
+                && !placementState().manualHeld()) return;
         } else if (targetStatus == detail::ManualTargetStatus::MissingMaterial) {
             cancelPendingManualPress();
             structure::showActionHint(i18n::Message{i18n::TextKey::ActionHintNoMatchingItem});
@@ -428,6 +543,10 @@ LL_TYPE_INSTANCE_HOOK(
         origin();
         return;
     }
+    if (fast::building && !detail::nativeDispatchInProgress()) {
+        auto client=ll::service::getClientInstance();
+        if (client && client->getLocalPlayer()==&mPlayer) fast::release();
+    }
     app::invokeNativeCallback([&] {
         if (isLocalManualBuild(*this)) placementState().releaseManualPress();
     }, [](char const* reason) noexcept {
@@ -454,13 +573,19 @@ LL_TYPE_INSTANCE_HOOK(
 ) {
     app::hook_lifecycle::DetourGuard guard;
     if (!guard) return origin(pos, face, handSlot, isSimTick);
+    bool built=false;
+    if (routeFast(*this,pos,face,handSlot,FastCall::Build,[&](LocalPlayer&) {
+        built=origin(pos,face,handSlot,isSimTick);
+        return built;
+    })) return built;
     if (detail::nativeDispatchInProgress()) return origin(pos, face, handSlot, isSimTick);
     auto resourceLease=resourcepacks::state().enter(resourcepacks::Role::Projection);
     if(!resourceLease)return origin(pos,face,handSlot,isSimTick);
     bool handled{};
     auto const succeeded = app::invokeNativeCallback([&] {
       if (isLocalManualBuild(*this)) {
-        if (handSlot == HandSlot::Mainhand && isManualPlacementHeldItemAllowed(mPlayer)) {
+        if (handSlot != HandSlot::Mainhand) return;
+        if (isManualPlacementHeldItemAllowed(mPlayer)) {
             cancelPendingManualPress();
             return;
         }
@@ -474,8 +599,9 @@ LL_TYPE_INSTANCE_HOOK(
     return origin(pos, face, handSlot, isSimTick);
 }
 
-// Suppress only a continued right-click on a freshly assisted trapdoor.
- // Explicit new presses, unrelated blocks and LHolo's own dispatch pass through.
+// Preserve ordinary interactions except when an exact adjacent ready ghost
+// owns the main-hand use (or the existing freshly placed trapdoor repeat guard).
+// Never intercept ServerPlayer, offhand, or LHolo-owned native dispatch.
 LL_TYPE_INSTANCE_HOOK(
     GameModeTrapdoorRepeatHook,ll::memory::HookPriority::Normal,GameMode,
     &GameMode::$useItemOn,InteractionResult,
@@ -484,15 +610,30 @@ LL_TYPE_INSTANCE_HOOK(
 ) {
     app::hook_lifecycle::DetourGuard guard;
     bool suppress=false;
+    InteractionResult result{false,false};
+    if (guard && routeFast(*this,at,face,handSlot,FastCall::Use,[&](LocalPlayer&) {
+        result=origin(item,at,face,hit,handSlot,targetBlock,isFirstEvent);
+        return result.mSuccess;
+    },&result)) return result;
+    if (guard && placementState().easyMultiMode() && !fast::legacy())
+        return origin(item,at,face,hit,handSlot,targetBlock,isFirstEvent);
     if(guard && gPlacementHooksReady.load(std::memory_order_acquire)
-        && !isFirstEvent && !detail::nativeDispatchInProgress()) {
+        && !detail::nativeDispatchInProgress()) {
         app::invokeNativeCallback([&]{
             auto client=ll::service::getClientInstance();
-            if(client && client->getLocalPlayer()
-                && &mPlayer==static_cast<Player*>(client->getLocalPlayer()))
+            if(client && client->isInGameInputEnabled() && client->getLocalPlayer()
+                && &mPlayer==static_cast<Player*>(client->getLocalPlayer())) {
                 suppress=detail::shouldSuppressRepeatedTrapdoorUse(mPlayer,at,isFirstEvent);
+                // A held tool/utility must still be able to interact normally.
+                if (!suppress && handSlot==HandSlot::Mainhand && !item.isNull() && item.mBlock) {
+                    auto resourceLease=resourcepacks::state().enter(resourcepacks::Role::Projection);
+                    if (resourceLease && detail::shouldSuppressInteractivePlacementUse(mPlayer,at,face)) {
+                        suppress=true;
+                    }
+                }
+            }
         },[](char const* reason) noexcept {
-            app::reportNativeCallbackFailure("assisted trapdoor repeat",reason);
+            app::reportNativeCallbackFailure("assisted interactive use",reason);
         });
     }
     if(suppress)return InteractionResult{true,false};
@@ -566,6 +707,7 @@ bool setPlacementMode(PlacementMode mode) {
     if (!placementState().setPlacementMode(mode)) return false;
     detail::cancelAllExternalRotationPlacements();
     if (previous == mode) return false;
+    fast::release();
     switch (mode) {
     case PlacementMode::Easy:
         logger().info("Easy-place enabled (ordinary single placement)");
@@ -589,6 +731,7 @@ bool setPlacementMode(PlacementMode mode) {
 std::optional<PlacementMode> togglePlacementMode(PlacementMode target) {
     auto const next = placementState().toggleMode(target);
     if (!next) return std::nullopt;
+    fast::release();
     detail::cancelAllExternalRotationPlacements();
     switch (*next) {
     case PlacementMode::Easy:
@@ -619,6 +762,7 @@ bool applyPlacementModes(PlacementModes const& modes) {
         && previous.manual == current.manual && previous.multi == current.multi) {
         return true;
     }
+    fast::release();
     if (previous.multi != current.multi) {
         logger().info("High-speed multi-placement Easy Place {}",
             current.multi ? "enabled" : "disabled");
@@ -657,12 +801,14 @@ std::string getAimedProjectedBlockName() {
 }
 
 void resetDimensionSession() {
+    fast::building=false; ++fast::presses;
     detail::cancelAllExternalRotationPlacements();
     resetProjectionPickSession();
     placementState().resetDimensionSession();
 }
 
 void resetWorldSession() {
+    fast::building=false; ++fast::presses;
     detail::cancelAllExternalRotationPlacements();
     resetProjectionPickSession();
     placementState().resetWorldSession();
@@ -730,9 +876,18 @@ bool installHook() {
     gHookStatus.pickBlock = LocalPlayerProjectionPickHook::hook() == 0;
     if (!gHookStatus.pickBlock)
         logger().warn("Projection PickBlock arbitration hook unavailable; vanilla picking unchanged");
-    gPlacementHooksReady.store(true, std::memory_order_release);
+    gHookStatus.continuation=FastContinueObserver::hook()==0;
+
+    gHookStatus.update=FastUpdateObserver::hook()==0;
+    gHookStatus.action=FastActionObserver::hook()==0;
+    logger().info("Fast placement hooks update={} action={} continue={} use={}",
+        gHookStatus.update,gHookStatus.action,gHookStatus.continuation,gHookStatus.trapdoorUse);
     gHookStatus.rotation=detail::installRotationDeliveryHook();
     if (!gHookStatus.rotation) logger().warn("Placement rotation delivery unavailable; retaining current-facing placement");
+    if (!gHookStatus.trapdoorUse || !gHookStatus.rotation)
+        logger().warn("Fast placement unavailable without both use and send hooks");
+    fast::hooksReady=gHookStatus.trapdoorUse && gHookStatus.rotation;
+    gPlacementHooksReady.store(true, std::memory_order_release);
     gHookStatus.materialGrab=structure::detail::installMaterialGrabberHook();
     if (!gHookStatus.materialGrab) logger().warn("Material Grabber hook unavailable; ordinary containers unaffected");
     return true;
@@ -746,6 +901,11 @@ bool uninstallHook() {
         if (unhook()) installed = false;
         else ok = false;
     };
+    fast::hooksReady=false;
+    fast::release();
+    remove(gHookStatus.continuation, [] { return FastContinueObserver::unhook(); });
+    remove(gHookStatus.update, [] { return FastUpdateObserver::unhook(); });
+    remove(gHookStatus.action, [] { return FastActionObserver::unhook(); });
     remove(gHookStatus.materialGrab, [] { return structure::detail::uninstallMaterialGrabberHook(); });
     remove(gHookStatus.rotation, [] { return detail::uninstallRotationDeliveryHook(); });
     remove(gHookStatus.trapdoorUse, [] { return GameModeTrapdoorRepeatHook::unhook(); });

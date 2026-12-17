@@ -160,6 +160,7 @@ inline void runDeliveryChecks(Player& player) {
     for(auto name:{"minecraft:chest","minecraft:hopper","minecraft:dropper","minecraft:dispenser","minecraft:unpowered_repeater","minecraft:unpowered_comparator"}) {
         for(auto status:{detail::ManualTargetStatus::Ready,detail::ManualTargetStatus::MissingMaterial,detail::ManualTargetStatus::None}) {
             reset(player);state.setManualMode(true);Block support;support.name=name;support.interactive=true;player.region.cells[{1,0,0}]=support;
+            if(status==detail::ManualTargetStatus::Ready)setupCrosshair(player,stone);
             detail::fixtureTargetStatus=status;FixtureGameMode gm{player};gm.run({1,0,0},4,HandSlot::Mainhand);
             if(status==detail::ManualTargetStatus::Ready) {
                 check(gm.origins==0&&state.manualPlaceRequested(),"ready ghost takes precedence over supplied interactive support in actual manual hook body");

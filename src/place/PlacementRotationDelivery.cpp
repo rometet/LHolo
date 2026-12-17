@@ -1,5 +1,7 @@
 #include "place/PlacementRotationDelivery.h"
+#include "place/PlacementExecutor.h"
 #include "place/NativeBuildRouting.h"
+#include "place/PlacementSupportPolicy.h"
 #include "place/ExternalRotationDeliveryPolicy.h"
 #include "place/ForwardedOrientationProof.h"
 #include "place/LocalPlacementRotation.h"
@@ -43,6 +45,8 @@
 #include <mutex>
 #include <optional>
 #include <thread>
+#include <type_traits>
+#include <utility>
 
 namespace lholo::place::detail {
 namespace {
@@ -80,7 +84,17 @@ struct PendingRotation {
     float maxPickRange{};
     bool airTarget{};
     ExternalRotationWarmup warmup{};
+    std::optional<DoorPlacementPlan> door{};
     bool strictStair{};
+    bool requiresSneak{};
+    bool explicitRotation{true};
+    bool requireVisibility{};
+    std::uint64_t session{};
+    ClientInstance* placementClient{};
+    PacketSender* placementSender{};
+    std::optional<std::uint64_t> sneakPrimeTick;
+    void const* placementWorld{};
+    int placementDimension{};
     std::uint64_t inventorySwapSerial{}; // timing only; never authorizes delivery
 };
 struct PendingNativeBuild {
@@ -100,6 +114,133 @@ std::optional<PendingRotation> pending;
 std::optional<PendingNativeBuild> pendingNative;
 NativeBuildOwner nativeBuildOwner; // guarded by pendingMutex
 std::atomic_bool available{};
+
+// Only the real AuthInput stream is borrowed. Do not set LocalPlayer's pose,
+// synthesize input ticks, change movement vectors, or send a second action.
+// A previous forced sneak belongs to the exact client/player/world/dimension.
+struct SneakOwner {
+    ClientInstance* client{};
+    LocalPlayer* player{};
+    void const* world{};
+    int dimension{};
+    std::uint64_t session{};
+    PacketSender* sender{};
+    bool operator==(SneakOwner const&) const = default;
+};
+std::optional<SneakOwner> forcedSneakOwner; // guarded by pendingMutex
+
+using SneakInput = PlayerAuthInputPacketPayload::InputData;
+
+// One sender owns the borrowed packet and release obligation through origin().
+// Nested genuine inputs pass through untouched. They cannot consume a stop,
+// claim a vacated queue slot, or certify a prime across a physical release.
+struct InputDelivery {
+    static inline InputDelivery* active{}; // guarded by pendingMutex
+    PlayerAuthInputPacket* packet{};
+    bool acquired{},delivering{},duplicate{},interrupted{};
+    explicit InputDelivery(PlayerAuthInputPacket& input) : packet(&input) {
+        std::lock_guard lock(pendingMutex);
+        if (!active) {
+            active=this;
+            acquired=true;
+            return;
+        }
+        if (active->packet==packet && active->delivering) {
+            duplicate=true;
+            return;
+        }
+        auto const& flags=input.mInputData.get();
+        if (flags.contains(SneakInput::StopSneaking) || flags.contains(SneakInput::SneakReleasedRaw)
+            || flags.contains(SneakInput::PerformBlockActions)
+            || flags.contains(SneakInput::PerformItemInteraction)
+            || flags.contains(SneakInput::PerformItemStackRequest)
+            || input.mItemUseTransaction.get() || input.mItemStackRequest.get()) {
+            active->interrupted=true;
+            if (pending && pending->requiresSneak) pending.reset();
+        }
+    }
+    ~InputDelivery() {
+        if (!acquired) return;
+        std::lock_guard lock(pendingMutex);
+        active=nullptr;
+    }
+    static bool busy() { return active && active->delivering; }
+};
+
+bool hasNativeAction(PlayerAuthInputPacket& input) {
+    auto const& flags=input.mInputData.get();
+    return input.mItemUseTransaction.get() || input.mItemStackRequest.get()
+        || flags.contains(SneakInput::PerformItemInteraction)
+        || flags.contains(SneakInput::PerformItemStackRequest)
+        || flags.contains(SneakInput::PerformBlockActions);
+}
+struct ScopedPlacementSneak {
+    decltype(std::declval<PlayerAuthInputPacket&>().mInputData.get()) flags;
+    std::remove_reference_t<decltype(flags)> const saved;
+    SneakOwner owner;
+    bool priorForced{};
+    bool forceActive{};
+    bool addedStop{},addedSneak{},addedStart{};
+
+    ScopedPlacementSneak(PlayerAuthInputPacket& packet,SneakOwner who)
+        : flags(packet.mInputData.get()),saved(flags),owner(who) {
+        std::lock_guard lock(pendingMutex);
+        if (forcedSneakOwner && *forcedSneakOwner != owner) forcedSneakOwner.reset();
+        priorForced=forcedSneakOwner.has_value();
+        // On the very next genuine input (even cancellation or unrelated
+        // input), restore server intent unless the user really is sneaking.
+        if (priorForced && !saved.contains(SneakInput::Sneaking)
+            && !saved.contains(SneakInput::StartSneaking)
+            && !saved.contains(SneakInput::StopSneaking)) {
+            flags.insert(SneakInput::StopSneaking);
+            addedStop=true;
+        }
+    }
+    void clear(SneakInput bit) {
+        flags.mContainer.set(static_cast<unsigned>(bit),false);
+    }
+    ~ScopedPlacementSneak() {
+        // Do not roll back unrelated native flags added by other sender hooks.
+        if (addedStop) clear(SneakInput::StopSneaking);
+        if (addedSneak) clear(SneakInput::Sneaking);
+        if (addedStart) clear(SneakInput::StartSneaking);
+    }
+    ScopedPlacementSneak(ScopedPlacementSneak const&)=delete;
+    [[nodiscard]] bool userReleasing() const {
+        return saved.contains(SneakInput::StopSneaking)
+            || saved.contains(SneakInput::SneakReleasedRaw);
+    }
+    [[nodiscard]] bool userSneaking() const {
+        return saved.contains(SneakInput::Sneaking) || saved.contains(SneakInput::StartSneaking);
+    }
+    void force() {
+        // Preserve transaction/rotation flags inserted since construction.
+        // Only the synthetic Stop from our constructor may be removed. A real
+        // user release is never overridden (caller drops the assisted action).
+        if (addedStop) clear(SneakInput::StopSneaking);
+        if (userSneaking()) return;
+        flags.insert(SneakInput::Sneaking);
+        addedSneak=true;
+        if (!priorForced) {
+            flags.insert(SneakInput::StartSneaking);
+            addedStart=true;
+        }
+        forceActive=true;
+    }
+    template<class Forward> void forward(Forward&& send) {
+        // A throw can occur after serialization. Retain forced ownership in
+        // that case so the next real input still attempts to release it.
+        if (forceActive) {
+            std::lock_guard lock(pendingMutex);
+            forcedSneakOwner=owner;
+        }
+        send();
+        if (!forceActive && priorForced) {
+            std::lock_guard lock(pendingMutex);
+            if (forcedSneakOwner && *forcedSneakOwner==owner) forcedSneakOwner.reset();
+        }
+    }
+};
 
 struct ScopedExternalInputRotation {
     PlayerAuthInputPacket& input;
@@ -251,15 +392,50 @@ bool stillValid(PendingRotation const& p,ClientInstance& client) {
             && transactionFace(*tx) == p.face
             && tx->mTargetBlockId == p.targetBlockId;
     }
+    if (p.placementClient!=&client || p.placementSender!=&client.getPacketSender()
+        || p.session!=state.placementSessionEpoch() || p.placementWorld!=&p.player->getLevel()
+        || p.placementDimension!=static_cast<int>(p.player->getDimensionId())) return false;
+    if (p.door) {
+        BlockPos const above{p.cell.x,p.cell.y+1,p.cell.z};
+        auto const upper=projection::queryPlacementProjection(*p.player,above);
+        auto plan=*p.door;
+        if (!upper.block || !upper.missing || upper.block->mNetworkId!=plan.upperId
+            || plan.upperKey!=bridgeCellKey(above) || state.recentPlacementActive(plan.upperKey,now)
+            || state.autoPlacementSuppressed(plan.upperKey,now)
+            || !captureDoorNeighbors(region,p.cell,plan) || plan!=*p.door) return false;
+    }
     auto const ghost=projection::queryPlacementProjection(*p.player,p.cell);
+    auto const support=transactionSupport(*tx);
+    {
+        // Every deferred internal use can move during priming.
+        auto const relative=tx->mClickPos.get();
+        auto const eye=p.player->getEyePos();
+        auto const dx=static_cast<float>(support.x)+relative.x-eye.x;
+        auto const dy=static_cast<float>(support.y)+relative.y-eye.y;
+        auto const dz=static_cast<float>(support.z)+relative.z-eye.z;
+        auto const reach=p.player->getPickRange();
+        if (!std::isfinite(dx) || !std::isfinite(dy) || !std::isfinite(dz)
+            || !std::isfinite(reach) || reach<=0.0F
+            || dx*dx+dy*dy+dz*dz>reach*reach) return false;
+        if (p.requireVisibility && !queuedPlacementPathVisible(*p.player,p.cell,support,relative))
+            return false;
+    }
+    Block const* placing=item.mBlock;
+    if (!placing) placing=ghost.block;
     return ghost.block && ghost.missing && ghost.block->mNetworkId==p.ghostId
-        && region.getBlock(transactionSupport(*tx)).mNetworkId==tx->mTargetBlockId;
+        && placing && placementSupportStillValid(region, support, transactionFace(*tx), p.cell, *placing)
+        && (support==p.cell ? !p.requiresSneak
+            : isInteractivePlacementSupport(region.getBlock(support))==p.requiresSneak)
+        && region.getBlock(support).mNetworkId==tx->mTargetBlockId;
 }
 
 LL_TYPE_INSTANCE_HOOK(RotationAuthInputHook,ll::memory::HookPriority::Normal,
     LoopbackPacketSender,&LoopbackPacketSender::$sendToServer,void,Packet& packet) {
     app::hook_lifecycle::DetourGuard guard;
     if (!guard || !available.load(std::memory_order_acquire)) { origin(packet); return; }
+    if (fastSend && equipmentPacket(packet.getId())) {
+        if ((fastSend->equipment && fastSend->equipment != &packet) || ++fastSend->equips != 1) fastSend->conflict=true;
+    }
     // Send-side evidence only: a Place transaction crossing this local sender
     // is not a server acknowledgement. Used by the native build attempt to
     // distinguish "GameMode returned but no use packet was emitted".
@@ -270,11 +446,35 @@ LL_TYPE_INSTANCE_HOOK(RotationAuthInputHook,ll::memory::HookPriority::Normal,
         }
         auto const* transaction=std::get_if<ItemUseInventoryTransaction>(
             &transactionPacket.mVariantTransaction.get());
+        if (fastSend) {
+            if (transaction && transaction->mActionType==ItemUseInventoryTransaction::ActionType::Place) {
+                if (++fastSend->places!=1 || !activeNativeSendObservation()) fastSend->conflict=true;
+            } else if (native_inventory_swap::capturing
+                && std::holds_alternative<NormalTransactionData>(transactionPacket.mVariantTransaction.get())) {
+                if (++fastSend->normals!=1) fastSend->conflict=true;
+            } else fastSend->conflict=true;
+        }
+        if (transaction && transaction->mActionType != ItemUseInventoryTransaction::ActionType::Place) {
+            if (auto* observation = activeNativeSendObservation()) observation->unrelatedUse = true;
+        }
         if (transaction
             && transaction->mActionType
                 == ItemUseInventoryTransaction::ActionType::Place) {
             if (native_inventory_swap::awaitingPlace) native_inventory_swap::placedSameTick = true;
             recordNativePlacePacket();
+            if (auto* observation = activeNativeSendObservation(); observation && observation->expected) {
+                auto const pos = transactionSupport(*transaction);
+                auto const hit = transaction->mClickPos.get();
+                auto const owner = ll::service::getClientInstance();
+                bool const matched = owner && &owner->getPacketSender()==static_cast<PacketSender*>(this)
+                    && (!fastSend || fastItemMatches(*transaction,*observation->expected))
+                    && observation->matches(pos.x,pos.y,pos.z,transactionFace(*transaction),
+                    transaction->mSlot,transaction->mTargetBlockId,hit.x,hit.y,hit.z);
+                origin(packet);
+                if (matched) ++observation->matchingReturns;
+                else if (fastSend) fastSend->conflict=true;
+                return;
+            }
         }
     }
 
@@ -304,6 +504,22 @@ LL_TYPE_INSTANCE_HOOK(RotationAuthInputHook,ll::memory::HookPriority::Normal,
         auto* player=client->getLocalPlayer();
         return player ? static_cast<void const*>(&player->getLevel()) : nullptr;
     };
+    InputDelivery delivery(input);
+    if (!delivery.acquired) {
+        if (!delivery.duplicate) origin(packet);
+        return;
+    }
+    auto* const sneakPlayer=client->getLocalPlayer();
+    if (!sneakPlayer) {
+        { std::lock_guard lock(pendingMutex); forcedSneakOwner.reset();
+          pending.reset(); lastForwardedOrientation.clear(); }
+        origin(packet); return;
+    }
+    ScopedPlacementSneak sneak(input,{client,sneakPlayer,worldIdentity(),
+        static_cast<int>(sneakPlayer->getDimensionId()),PlacementState::getInstance().placementSessionEpoch(),
+        &client->getPacketSender()});
+    auto const forwardPacket=[&] { sneak.forward([&] { origin(packet); }); };
+
     // Observe only after origin returned normally. This is last forwarded
     // client input, never a server acknowledgement or a guessed camera yaw.
     auto const forwardOrientation = [&](std::uint64_t generation, bool fromExternal=false,
@@ -317,14 +533,11 @@ LL_TYPE_INSTANCE_HOOK(RotationAuthInputHook,ll::memory::HookPriority::Normal,
             input.mInteractRotation.get().x,input.mInteractRotation.get().y,
             input.mYHeadRot,input.mCameraOrientation.get().x,
             input.mCameraOrientation.get().y,input.mCameraOrientation.get().z);
-        auto const forwarded=app::invokeNativeCallback([&] { origin(packet); },
+        auto const forwarded=app::invokeNativeCallback([&] { forwardPacket(); },
             [](char const* reason) noexcept { app::reportNativeCallbackFailure("rotation input forward",reason); });
         // Never attribute an old packet to a newly entered world/player or to
         // a native action installed by the original sender during forwarding.
-        bool const unowned=!input.mItemUseTransaction.get() && !input.mItemStackRequest.get()
-            && !input.mInputData.get().contains(Input::PerformItemInteraction)
-            && !input.mInputData.get().contains(Input::PerformItemStackRequest)
-            && !input.mInputData.get().contains(Input::PerformBlockActions);
+        bool const unowned=!hasNativeAction(input);
         bool const coherentAfter=coherentForwardedLook(pitchBefore,yawBefore,
             input.mInteractRotation.get().x,input.mInteractRotation.get().y,
             input.mYHeadRot,input.mCameraOrientation.get().x,
@@ -342,14 +555,20 @@ LL_TYPE_INSTANCE_HOOK(RotationAuthInputHook,ll::memory::HookPriority::Normal,
         else lastForwardedOrientation.clear();
         return forwarded && unowned && unchanged && coherentBefore && coherentAfter;
     };
+    // Honor physical release even on a different sending thread or a
+    // packet that must remain wholly owned by a native action.
+    if (sneak.userReleasing()) {
+        std::lock_guard lock(pendingMutex);
+        if (pending && pending->requiresSneak) pending.reset();
+    }
     // Never overwrite native interaction/stack request/block-action ownership.
-    if (input.mItemUseTransaction.get() || input.mItemStackRequest.get()
-        || input.mInputData.get().contains(Input::PerformItemInteraction)
-        || input.mInputData.get().contains(Input::PerformItemStackRequest)
-        || input.mInputData.get().contains(Input::PerformBlockActions)) {
+    if (hasNativeAction(input)) {
         { std::lock_guard lock(pendingMutex); lastForwardedOrientation.clear();
-          if (pending && pending->requireNativeRotationSync) pending->warmup.reset(); }
-        origin(packet);return;
+          if (pending) {
+              if (pending->requireNativeRotationSync) pending->warmup.reset();
+              pending->sneakPrimeTick.reset();
+          } }
+        forwardPacket();return;
     }
     // QA native-only directional route. The genuine AuthInput is forwarded with
     // the planned rotation first; the native buildBlock is then scheduled after
@@ -374,11 +593,11 @@ LL_TYPE_INSTANCE_HOOK(RotationAuthInputHook,ll::memory::HookPriority::Normal,
         auto& state=PlacementState::getInstance();
         if (!state.enabled() && !state.manualMode() && !state.rangeEnabled()) {
             { std::lock_guard lock(pendingMutex); pendingNative.reset(); }
-            origin(packet);return;
+            forwardPacket();return;
         }
         if (!client->isInGameInputEnabled() || structure::isGuiVisible()) {
             { std::lock_guard lock(pendingMutex); pendingNative.reset(); }
-            origin(packet);return;
+            forwardPacket();return;
         }
         // A previously forwarded, non-owning genuine input with this exact
         // facing already satisfies the earlier-input half of a prime route.
@@ -399,7 +618,7 @@ LL_TYPE_INSTANCE_HOOK(RotationAuthInputHook,ll::memory::HookPriority::Normal,
         }
         auto const* const nativeWorldBefore=worldIdentity();
         auto const nativeTickBefore=static_cast<std::uint64_t>(input.mClientTick.get().mValue);
-        auto const forwarded=app::invokeNativeCallback([&] { origin(packet); },
+        auto const forwarded=app::invokeNativeCallback([&] { forwardPacket(); },
             [](char const* reason) noexcept {
                 app::reportNativeCallbackFailure("native build rotation input",reason);
             });
@@ -487,6 +706,7 @@ LL_TYPE_INSTANCE_HOOK(RotationAuthInputHook,ll::memory::HookPriority::Normal,
     {
         std::lock_guard lock(pendingMutex);
         if (pending && pending->thread==std::this_thread::get_id()) {
+            delivery.delivering=true;
             request=std::move(pending);pending.reset();
         }
     }
@@ -520,6 +740,44 @@ LL_TYPE_INSTANCE_HOOK(RotationAuthInputHook,ll::memory::HookPriority::Normal,
                 static_cast<long long>(request->expires)-static_cast<long long>(GetTickCount64()));
         (void)forwardOrientation(PlacementState::getInstance().manualInputEpoch());return;
     }
+    // Establish sneak on an earlier real input before an interactive use.
+    // This is send-side evidence only, never proof that BDS applied the pose.
+    auto const sneakTick=static_cast<std::uint64_t>(input.mClientTick.get().mValue);
+    auto const validSneakPrime=[&] {
+        auto const& flags=input.mInputData.get();
+        return client->getLocalPlayer()==request->player && worldIdentity()==sneak.owner.world
+            && &client->getPacketSender()==sneak.owner.sender
+            && request->placementDimension==static_cast<int>(request->player->getDimensionId())
+            && request->session==PlacementState::getInstance().placementSessionEpoch()
+            && static_cast<std::uint64_t>(input.mClientTick.get().mValue)==sneakTick
+            && (flags.contains(Input::Sneaking) || (sneak.userSneaking() && flags.contains(Input::StartSneaking)))
+            && (!sneak.addedStart || flags.contains(Input::StartSneaking))
+            && !flags.contains(Input::StopSneaking) && !flags.contains(Input::SneakReleasedRaw)
+            && !hasNativeAction(input);
+    };
+    if (request->requiresSneak) {
+        if (sneak.userReleasing()) {
+            (void)forwardOrientation(PlacementState::getInstance().manualInputEpoch());
+            return;
+        }
+        if (!request->sneakPrimeTick || sneakTick<=*request->sneakPrimeTick
+            || (!sneak.priorForced && !sneak.userSneaking())) {
+            sneak.force();
+            auto const forwarded=app::invokeNativeCallback([&] { forwardPacket(); },
+                [](char const* reason) noexcept { app::reportNativeCallbackFailure("placement sneak prime",reason); });
+            { std::lock_guard lock(pendingMutex); lastForwardedOrientation.clear(); }
+            if (forwarded && validSneakPrime()) {
+                if (!request->sneakPrimeTick || sneakTick>*request->sneakPrimeTick)
+                    request->sneakPrimeTick=sneakTick;
+                std::lock_guard lock(pendingMutex);
+                if (!pending && !delivery.interrupted && available.load(std::memory_order_acquire)
+                    && GetTickCount64()<request->expires
+                    && request->epoch==PlacementState::getInstance().manualInputEpoch())
+                    pending=std::move(request);
+            }
+            return;
+        }
+    }
     // Existing fallback primes two distinct genuine inputs before a later
     // placement. A previous actually forwarded same-session/world/epoch input
     // with matching facing can instead supply send-side orientation evidence;
@@ -548,16 +806,18 @@ LL_TYPE_INSTANCE_HOOK(RotationAuthInputHook,ll::memory::HookPriority::Normal,
         bool const placeNow=!needsWarmup || proven || request->warmup.ready(tick);
         externalRotation.emplace(input,request->pitch,request->yaw);
         if (!placeNow) {
+            if (request->requiresSneak) sneak.force();
             auto const forwarded=forwardOrientation(
                 request->external ? request->worldGeneration : request->epoch,request->external,
                 request->external ? request->ownerToken : 0,
                 request->external ? request->ownerEpoch : 0);
-            if (forwarded) {
+            if (forwarded && (!request->requiresSneak || validSneakPrime())) {
                 request->warmup.forwardedPrime(tick);
                 traceFlexibleDelivery("BDS_PRIME tick=%llu primes=%u yaw=%.2f head=%.2f no-placement=1",
                     static_cast<unsigned long long>(tick),request->warmup.primes,request->yaw,float(input.mYHeadRot));
                 std::lock_guard lock(pendingMutex);
-                if (!pending && GetTickCount64()<request->expires
+                if (!pending && !delivery.interrupted && available.load(std::memory_order_acquire)
+                    && GetTickCount64()<request->expires
                     && request->epoch==PlacementState::getInstance().manualInputEpoch()) pending=std::move(request);
             }
             return;
@@ -571,7 +831,7 @@ LL_TYPE_INSTANCE_HOOK(RotationAuthInputHook,ll::memory::HookPriority::Normal,
     bool attached=false;
     app::invokeNativeCallback([&] {
         auto& payload=*request->payload;
-        auto const* tx=std::get_if<ItemUseInventoryTransaction>(&payload.mVariantTransaction.get());
+        auto* tx=std::get_if<ItemUseInventoryTransaction>(&payload.mVariantTransaction.get());
         if (!tx) return;
         // LHolo's projected placements have an exact, native-predicted target
         // state. Singleplayer's integrated server may still read ServerPlayer
@@ -579,11 +839,28 @@ LL_TYPE_INSTANCE_HOOK(RotationAuthInputHook,ll::memory::HookPriority::Normal,
         // for this exact transaction (never a raw block-state rewrite).
         if (request->external && request->requireNativeRotationSync)
             traceFlexibleDelivery("BDS_PROTOCOL_ONLY local-receiver-override=0 primes=%u",request->warmup.primes);
+        if (!request->external) {
+            auto const& pos=input.mPos.get();
+            if (!std::isfinite(pos.x) || !std::isfinite(pos.y) || !std::isfinite(pos.z)) return;
+            auto const& from=tx->mFromPos.get();
+            if (request->explicitRotation && (request->requireVisibility || from.x!=pos.x || from.y!=pos.y || from.z!=pos.z)) {
+                auto const ghost=projection::queryPlacementProjection(*request->player,request->cell);
+                if (!ghost.block || !ghost.missing || ghost.block->mNetworkId!=request->ghostId
+                    || !queuedPredictionMatches(*request->player,request->cell,*ghost.block,request->item,
+                        transactionFace(*tx),tx->mClickPos.get(),request->pitch,request->yaw)) return;
+            }
+            tx->mFromPos=pos;
+        }
         // Preserve native legacy request ID / slot actions / transaction fields.
         auto transaction=std::make_unique<PackedItemUseLegacyInventoryTransaction>(
             PackedItemUseLegacyInventoryTransaction{payload.mLegacyRequestId.get(),
                 payload.mLegacySetItemSlots.get(),*tx});
         auto& state=PlacementState::getInstance();
+        if (request->requiresSneak) {
+            std::lock_guard lock(pendingMutex);
+            if (delivery.interrupted || request->epoch!=state.manualInputEpoch()
+                || !available.load(std::memory_order_acquire)) return;
+        }
         if (!request->external && !state.easyMultiMode()
             && !state.claimOrdinaryPlacementTick(static_cast<std::uint64_t>(
                 request->player->getLevel().getCurrentTick().tickID))) {
@@ -601,7 +878,8 @@ LL_TYPE_INSTANCE_HOOK(RotationAuthInputHook,ll::memory::HookPriority::Normal,
         // stairs. All other gameplay/local facing stays unchanged.
         if (request->requireNativeRotationSync)
             input.mRot.get()={request->pitch,request->yaw};
-        input.mInteractRotation.get()={request->pitch,request->yaw};
+        if (request->explicitRotation)
+            input.mInteractRotation.get()={request->pitch,request->yaw};
         input.mInputData.get().insert(Input::PerformItemInteraction);
     },[](char const* reason) noexcept { app::reportNativeCallbackFailure("rotation placement attach",reason); });
     // Forward one fresh native input: its tick, movement, camera and main/head
@@ -609,7 +887,8 @@ LL_TYPE_INSTANCE_HOOK(RotationAuthInputHook,ll::memory::HookPriority::Normal,
     if (request->external)
         traceFlexibleDelivery("forward attached=%d packetYaw=%.2f interactYaw=%.2f localYaw=%.2f",
             attached,input.mRot.get().y,input.mInteractRotation.get().y,request->player->getRotation().y);
-    auto const forwarded=app::invokeNativeCallback([&] { origin(packet); },
+    if (attached && request->requiresSneak) sneak.force();
+    auto const forwarded=app::invokeNativeCallback([&] { forwardPacket(); },
         [](char const* reason) noexcept { app::reportNativeCallbackFailure("rotation placement forward",reason); });
     { std::lock_guard lock(pendingMutex); lastForwardedOrientation.clear(); }
     if (attached) input.mItemUseTransaction.reset();
@@ -625,6 +904,7 @@ LL_TYPE_INSTANCE_HOOK(RotationAuthInputHook,ll::memory::HookPriority::Normal,
         // that ambiguous attempt too; never immediately replay an uncertain use.
         auto& state=PlacementState::getInstance();auto const now=GetTickCount64();
         state.recordRecentPlacement(request->cellKey,now,now+500);
+        if (request->door) state.recordRecentPlacement(request->door->upperKey,now,now+500);
         if (forwarded && state.manualMode() && state.manualInputEpoch()==request->epoch) {
             state.setLastManualPlaceAt(now);state.setManualPlaceRequested(false);
         }
@@ -795,15 +1075,21 @@ std::uint32_t lholo_flexible_placement_v2_cancel(
 bool queueRotationPlacement(LocalPlayer& player,BlockPos const& cell,std::int64_t cellKey,
     unsigned ghostId,int slot,ItemStack const& item,float pitch,float yaw,
     std::unique_ptr<ComplexInventoryTransaction> tx,
-    bool requireNativeRotationSync,bool requireStairWarmup,std::uint64_t inventorySwapSerial) {
+    bool requireNativeRotationSync,bool requireStairWarmup,std::uint64_t inventorySwapSerial,bool requiresSneak,bool explicitRotation,DoorPlacementPlan const* door) {
     // Both angles must be validated before borrowing any native packet state.
     // Pitch is the Bedrock interaction pitch in [-90,90]; do not set camera,
     // body/head yaw or invent a second network tick.
     if (!available.load(std::memory_order_acquire) || !tx
         || !std::isfinite(pitch) || !std::isfinite(yaw)
         || std::fabs(pitch)>90.F || slot<0 || slot>=9) return false;
+    auto client=ll::service::getClientInstance();
+    if (!client || client->getLocalPlayer()!=&player) return false;
+    auto* sender=&client->getPacketSender();
     std::lock_guard lock(pendingMutex);
     auto& state=PlacementState::getInstance();auto const now=GetTickCount64();
+    if (pendingNative && pendingNative->expires<=now) pendingNative.reset();
+    if (InputDelivery::busy() || pendingNative || nativeBuildOwner.busy(now)
+        || !available.load(std::memory_order_acquire)) return false;
     if (pending && pending->expires <= now) pending.reset();
     if (pending && pending->external) return false;
     // An existing pending AuthInput placement owns this tick; a second
@@ -816,9 +1102,37 @@ bool queueRotationPlacement(LocalPlayer& player,BlockPos const& cell,std::int64_
     pending.emplace(PendingRotation{&player,std::this_thread::get_id(),state.manualInputEpoch(),now+500,
         cell,cellKey,ghostId,slot,item,pitch,yaw,requireNativeRotationSync,
         std::move(payload)});
+    if (door) pending->door=*door;
     pending->strictStair=requireStairWarmup && requireNativeRotationSync;
+    pending->requiresSneak=requiresSneak;
+    pending->explicitRotation=explicitRotation || requireNativeRotationSync;
+    pending->session=state.placementSessionEpoch();
+    pending->placementClient=&*client;
+    pending->placementSender=sender;
+    pending->requireVisibility=state.easyMultiMode();
+    pending->placementWorld=&player.getLevel();
+    pending->placementDimension=static_cast<int>(player.getDimensionId());
     pending->inventorySwapSerial=inventorySwapSerial;
     return true;
+}
+
+bool ownsQueuedPlacement(LocalPlayer& player,BlockPos const& cell,unsigned ghostId) {
+    auto client=ll::service::getClientInstance();
+    auto const slot=player.getSelectedItemSlot();
+    if (!client || client->getLocalPlayer()!=&player || slot<0 || slot>=9) return false;
+    auto* sender=&client->getPacketSender();
+    auto const* world=&player.getLevel();
+    int const dimension=static_cast<int>(player.getDimensionId());
+    auto const& item=player.getInventory().getItem(slot);
+    std::lock_guard lock(pendingMutex);
+    auto& state=PlacementState::getInstance();
+    return pending && !pending->external && pending->player==&player && pending->cell==cell
+        && pending->placementClient==&*client && pending->placementSender==sender
+        && pending->placementWorld==world && pending->placementDimension==dimension
+        && pending->slot==slot && pending->item.getIdAux()==item.getIdAux()
+        && pending->item.mCount==item.mCount && pending->item.mNetIdVariant.get()==item.mNetIdVariant.get()
+        && pending->ghostId==ghostId && pending->epoch==state.manualInputEpoch()
+        && pending->session==state.placementSessionEpoch() && pending->expires>GetTickCount64();
 }
 
 bool rotationPlacementBusy(LocalPlayer const& player) noexcept {
@@ -826,6 +1140,7 @@ bool rotationPlacementBusy(LocalPlayer const& player) noexcept {
     // native AuthInput ticks synchronize BDS orientation. Avoid hotbar changes
     // or new placement requests until forwarding, expiration or cancellation.
     std::lock_guard lock(pendingMutex);
+    if (InputDelivery::busy()) return true;
     if (!pending) return false;
     auto const now=GetTickCount64();
     auto const epoch=PlacementState::getInstance().manualInputEpoch();
@@ -856,7 +1171,7 @@ bool queueNativeBuild(NativeBuildRequest request) noexcept {
     std::lock_guard lock(pendingMutex);
     if (pending && pending->expires<=now) pending.reset();
     if (pendingNative && pendingNative->expires<=now) pendingNative.reset();
-    if (pending || pendingNative
+    if (InputDelivery::busy() || pending || pendingNative
         || nativeBuildOwner.busy(now)
         || nextNativeBuildSerial==std::numeric_limits<std::uint64_t>::max()) return false;
     PendingNativeBuild value{};
@@ -926,6 +1241,9 @@ bool queueExternalRotationPlacement(LocalPlayer& player, BlockPos const& cell,
     auto& state=PlacementState::getInstance();
     if (state.enabled() || state.manualMode() || state.rangeEnabled()) return false;
     auto const now=GetTickCount64();
+    if (pendingNative && pendingNative->expires<=now) pendingNative.reset();
+    if (InputDelivery::busy() || pendingNative || nativeBuildOwner.busy(now)
+        || !available.load(std::memory_order_acquire)) return false;
     if (pending && pending->expires <= now) pending.reset();
     if (pending && pending->external) return false;
     if (pending && pending->expires>now && pending->epoch==state.manualInputEpoch()) return false;
@@ -970,11 +1288,14 @@ bool installRotationDeliveryHook() {
 }
 bool uninstallRotationDeliveryHook() {
     available.store(false,std::memory_order_release);
+    // Synchronous detour teardown cannot wait for a future genuine input.
+    // If unloaded between start and stop, server-side release is unconfirmed.
+    // Never synthesize a tick or transfer the stop to a later session.
     // Whole-hook shutdown must release every native-owned payload. The
     // selective external cancellation API above is the only path that leaves
     // LHolo's own pending request untouched.
     { std::lock_guard lock(pendingMutex); pending.reset(); pendingNative.reset();
-      lastForwardedOrientation.clear(); nativeBuildOwner.cancelScheduled(); }
+      lastForwardedOrientation.clear(); nativeBuildOwner.cancelScheduled(); forcedSneakOwner.reset(); }
     auto const sendRemoved=RotationAuthInputHook::unhook();
     auto const receiveRemoved=uninstallLocalPlacementRotationHook();
     return sendRemoved && receiveRemoved;

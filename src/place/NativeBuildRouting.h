@@ -12,6 +12,7 @@
 #include <cstdint>
 
 class Player;
+class HitResult;
 
 namespace lholo::place::detail {
 
@@ -24,6 +25,7 @@ struct NativeBuildRequest {
     int itemId{};
     int itemAux{};
     int itemCount{};
+    int fastIdAux{};
     std::uint32_t ghostRuntimeId{};
     std::uint32_t supportNetworkId{};
     std::uint64_t cellKey{};
@@ -42,16 +44,49 @@ struct NativeBuildRequest {
     std::uint8_t mode{};
 };
 
+// Fast-only observation spans selection through the native return.
+struct FastSendTrace {
+    void const* equipment{};
+    unsigned equips{}, normals{}, places{};
+    bool conflict{};
+};
+inline thread_local FastSendTrace* fastSend{};
+template<class Id>
+bool equipmentPacket(Id value) {
+    if constexpr (requires { Id::PlayerEquipment; }) return value==Id::PlayerEquipment;
+    return false;
+}
+template<class Tx>
+bool fastItemMatches(Tx const& tx, NativeBuildRequest const& req) {
+    if constexpr (requires { tx.mItem.get().getIdAux(); }) {
+        auto const& item=tx.mItem.get();
+        return item.getIdAux()==req.fastIdAux && item.mStackSize==req.itemCount;
+    }
+    return false;
+}
 struct NativeBuildResult {
     bool submitted{};     // GameMode::buildBlock return value
     bool sendObserved{};  // a Place transaction crossed the local sender
-    bool localApplied{};  // the target cell was non-air immediately after
+    bool localApplied{};   // the target cell was non-air immediately after
+    bool verifiedPlace{};  // one matching Place returned from the sender
 };
 
 // Per-thread observation of the actual local Place packet. This is a send
 // observation, never a server acknowledgement.
 struct NativeSendObservation {
     unsigned placePackets{};
+    NativeBuildRequest const* expected{};
+    unsigned matchingReturns{};
+    bool unrelatedUse{};
+
+    bool matches(int x, int y, int z, int face, int slot, unsigned supportId,
+                 float hx, float hy, float hz) const noexcept {
+        return expected && x == expected->supportX && y == expected->supportY
+            && z == expected->supportZ && face == expected->face && slot == expected->slot
+            && supportId == expected->supportNetworkId
+            && hx == expected->clickX - x && hy == expected->clickY - y && hz == expected->clickZ - z;
+    }
+    bool verified() const noexcept { return !unrelatedUse && placePackets == 1 && matchingReturns == 1; }
 };
 
 inline NativeSendObservation*& activeNativeSendObservation() noexcept {
@@ -86,6 +121,8 @@ inline void recordNativePlacePacket() noexcept {
     NativeBuildRequest const& request,
     bool applyRotation
 );
+
+NativeBuildResult nativeBuildFromHit(Player&, NativeBuildRequest const&, HitResult const&);
 
 // Implemented by PlacementExecutor.cpp. The delivery module calls this after a
 // genuine native input has established the rotation context. It revalidates

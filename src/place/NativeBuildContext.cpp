@@ -86,10 +86,10 @@ struct ScopedNativeContext {
 
 } // namespace
 
-NativeBuildResult nativeBuildWithContext(
+static NativeBuildResult buildInScope(
     Player& player,
     NativeBuildRequest const& request,
-    bool applyRotation
+    bool applyRotation, HitResult const* realHit
 ) {
     NativeBuildResult result{};
     auto const& gameMode = player.mGameMode.get();
@@ -99,18 +99,21 @@ NativeBuildResult nativeBuildWithContext(
     ScopedNativeContext scope(player, hit, *gameMode, applyRotation);
     if (applyRotation && !scope.rotation) return result;
 
-    hit.mType          = HitResultType::Tile;
-    hit.mBlock         = BlockPos{request.supportX, request.supportY, request.supportZ};
-    hit.mFacing        = request.face;
-    hit.mPos           = Vec3{request.clickX, request.clickY, request.clickZ};
-    hit.mStartPos      = player.getEyePos();
-    hit.mRayDir        = player.getViewVector(1.0f);
-    hit.mIndirectHit   = false;
-    hit.mIsHitLiquid   = false;
-    hit.mLiquidFacing  = 0;
-    hit.mLiquid        = {};
-    hit.mLiquidPos     = {};
-
+    if (realHit) {
+        hit = *realHit;
+    } else {
+        hit.mType          = HitResultType::Tile;
+        hit.mBlock         = BlockPos{request.supportX, request.supportY, request.supportZ};
+        hit.mFacing        = request.face;
+        hit.mPos           = Vec3{request.clickX, request.clickY, request.clickZ};
+        hit.mStartPos      = player.getEyePos();
+        hit.mRayDir        = player.getViewVector(1.0f);
+        hit.mIndirectHit   = false;
+        hit.mIsHitLiquid   = false;
+        hit.mLiquidFacing  = 0;
+        hit.mLiquid        = {};
+        hit.mLiquidPos     = {};
+    }
     auto& context = scope.context;
     context.mHasBuildDirection                = false;
     context.mHasLastBuiltPosition             = false;
@@ -138,6 +141,7 @@ NativeBuildResult nativeBuildWithContext(
     }
 
     NativeSendObservation observation{};
+    observation.expected = &request;
     NativeSendObservationScope observeScope(observation);
     NativeDispatchScope dispatchScope;
     try {
@@ -151,10 +155,20 @@ NativeBuildResult nativeBuildWithContext(
         // native callback boundary reports/logs, and no legacy action is sent.
         throw;
     }
+    result.verifiedPlace = observation.verified();
     result.sendObserved = observation.placePackets != 0;
     result.localApplied = !player.getDimensionBlockSource()
         .getBlock(BlockPos{request.cellX, request.cellY, request.cellZ}).isAir();
     return result;
 }
 
+NativeBuildResult nativeBuildWithContext(Player& player, NativeBuildRequest const& request, bool rotate) {
+    return buildInScope(player, request, rotate, nullptr);
+}
+NativeBuildResult nativeBuildFromHit(Player& player, NativeBuildRequest const& request, HitResult const& hit) {
+    if (request.rotationRequired || hit.mType!=HitResultType::Tile || hit.mIndirectHit || hit.mIsHitLiquid
+        || hit.mBlock!=BlockPos{request.supportX,request.supportY,request.supportZ}
+        || hit.mFacing!=request.face || hit.mPos!=Vec3{request.clickX,request.clickY,request.clickZ}) return {};
+    return buildInScope(player, request, false, &hit);
+}
 } // namespace lholo::place::detail

@@ -201,9 +201,12 @@
     LHOLO_TEXT_KEY("hint.assistedDisabled", HintAssistedDisabled, "")                                    \
     LHOLO_TEXT_KEY("label.placementRadius", LabelPlacementRadius, "")                                    \
     LHOLO_TEXT_KEY("label.easyPlaceColumnDepth", LabelEasyPlaceColumnDepth, "")                        \
+    LHOLO_TEXT_KEY("label.fastRestriction", LabelFastRestriction, "") \
+    LHOLO_TEXT_KEY("checkbox.fastRetain", CheckboxFastRetain, "") \
     LHOLO_TEXT_KEY("label.easyPlaceMaxPerTick", LabelEasyPlaceMaxPerTick, "")                          \
     LHOLO_TEXT_KEY("hint.easyPlaceMaxPerTick", HintEasyPlaceMaxPerTick, "")                            \
     LHOLO_TEXT_KEY("hint.easyPlaceColumnDepth", HintEasyPlaceColumnDepth, "")                          \
+    LHOLO_TEXT_KEY("hint.fastStop", HintFastStop, "") \
     LHOLO_TEXT_KEY("hint.easyPlaceMulti", HintEasyPlaceMulti, "")                                      \
     LHOLO_TEXT_KEY("hint.creativePickBlock", HintCreativePickBlock, "")                                \
     LHOLO_TEXT_KEY("hint.easyPlaceMultiSettings", HintEasyPlaceMultiSettings, "")                      \

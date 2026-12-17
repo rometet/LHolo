@@ -131,6 +131,8 @@ struct MenuModel {
     std::vector<std::string> manualPlacementAllowedItems;
     int placementRadius{4};
     int easyPlaceColumnDepth{4};
+    int fastRestriction{};
+    bool fastRetain{};
     int easyPlaceMaxPerTick{4};
     int autoPlacementBreakCooldownSeconds{10};
     // Easy Place counters (EP-02). A non-destructive copy of the in-process

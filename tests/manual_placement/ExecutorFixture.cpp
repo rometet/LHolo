@@ -1,9 +1,11 @@
 #define LHOLO_FIXTURE_NATIVE_SWAP 1
+#include "place/DoorPlacementPlan.h"
 #include "resourcepacks/WorldPackReloadState.h"
 // Actual PlacementExecutor bodies with explicit offline boundary doubles.
 // These doubles supply query/planner/packet results, never native/server success.
 #include "place/PlacementState.h"
 #include "place/NativeBuildPolicy.h"
+#include "place/PlacementSupportPolicy.h"
 #include "place/NativeBuildRouting.h"
 #include "place/NativePlacementQa.h"
 #include "place/NativeInventorySwap.h"
@@ -147,7 +149,16 @@ struct Block {
     int material{1};
     bool air{}, doubleSlab{}, mismatchAllowed{};
     bool mayPlaceAllowed=true;
+    bool mIsOpaqueFullBlock=true;
     bool interactive{};
+    bool liquid{}, pickable{true}, replaceable{};
+    struct Material { bool mLiquid; };
+    Material getMaterial() const { return {liquid}; }
+    template<class Region> bool mayPick(Region const&, Block const&, bool) const { return pickable; }
+    unsigned replaceableBy{};
+    template<class Region> bool canBeBuiltOver(Block const&, Region const&, BlockPos const&, Block const& placing) const {
+        return replaceable || (replaceableBy && placing.mNetworkId==replaceableBy);
+    }
     bool operator==(Block const& other) const { return mNetworkId==other.mNetworkId; }
     bool isAir() const { return air; }
     std::string const& getTypeName() const { return name; }
@@ -160,6 +171,7 @@ struct Block {
     Block const& getPlacementBlock(Player&,BlockPos const&,uchar,Vec3 const&,int) const;
 };
 struct BlockSource {
+    Block const& getExtraBlock(BlockPos const&) const { return air; }
     Block air{.name="minecraft:air",.states={},.mNetworkId=0,.material=0,.air=true};
     std::map<BlockPos,Block> cells;
     Block const& getBlock(BlockPos const& p) const {
@@ -368,6 +380,8 @@ std::vector<NativeBuildSent> nativeSent;
 bool nativeBuildSucceeds = true;
 bool nativeBuildAppliesLocally = false;
 bool nativeBuildEmitsPacket = false;
+std::function<void(Player&,lholo::place::detail::NativeBuildRequest const&,
+    lholo::place::detail::NativeSendObservation&)> fixtureNativeReceipt;
 bool fixtureThrowAfterNativeBuild{};
 std::function<void()> fixtureAfterNativeBuild;
 Block const* nativeBuildPlacedBlock{};
@@ -412,6 +426,9 @@ NativeBuildResult nativeBuildWithContext(
                 request.face,HandSlot::Mainhand,false);
         }
     }
+    observation.expected=&request;
+    if (fixtureNativeReceipt) fixtureNativeReceipt(player,request,observation);
+    result.verifiedPlace=observation.verified();
     result.sendObserved=observation.placePackets!=0;
     result.localApplied=!player.region.getBlock(
         BlockPos{request.cellX,request.cellY,request.cellZ}).isAir();
@@ -578,14 +595,20 @@ std::vector<i18n::TextKey> hints;
 void showActionHint(i18n::Message const& m) { hints.push_back(m.key); }
 }
 namespace detail {
-int rotatedQueueCalls{};float rotatedQueuePitch{},rotatedQueueYaw{};bool rotatedQueueStrict{};bool rotatedQueueStair{};
+int rotatedQueueCalls{};float rotatedQueuePitch{},rotatedQueueYaw{};bool rotatedQueueStrict{};bool rotatedQueueStair{};bool rotatedQueueSneak{};
 bool fixtureRotationBusy{};
+bool fixtureOwnsCell{};
+bool ownsQueuedPlacement(Player const&,BlockPos const& cell,unsigned) {return fixtureOwnsCell && cell==BlockPos{};}
+bool shouldSuppressInteractivePlacementUse(Player&,BlockPos const&,unsigned);
+std::optional<ItemUseInventoryTransaction> queuedUse;
 bool rotationPlacementBusy(Player const&) noexcept { return fixtureRotationBusy; }
 bool queueRotationPlacement(Player&,BlockPos const&,std::int64_t,unsigned,int,
-    ItemStack const&,float pitch,float yaw,std::unique_ptr<ComplexInventoryTransaction>,
-    bool mustMatchNative,bool mustPrimeStair,std::uint64_t) {
+    ItemStack const&,float pitch,float yaw,std::unique_ptr<ComplexInventoryTransaction> tx,
+    bool mustMatchNative,bool mustPrimeStair,std::uint64_t,bool requiresSneak,bool explicitRotation,DoorPlacementPlan const* = nullptr) {
+    queuedUse=static_cast<ItemUseInventoryTransaction const&>(*tx);
+    if (mustMatchNative && !explicitRotation) return false;
     ++rotatedQueueCalls;rotatedQueuePitch=pitch;rotatedQueueYaw=yaw;
-    rotatedQueueStrict=mustMatchNative;rotatedQueueStair=mustPrimeStair;
+    rotatedQueueStrict=mustMatchNative;rotatedQueueStair=mustPrimeStair;rotatedQueueSneak=requiresSneak;
     return true;
 }
 enum class ManualTargetStatus { None,Ready,MissingMaterial };
@@ -599,7 +622,8 @@ auto& placementState() { return detail::PlacementState::getInstance(); }
 struct ProjectionTarget { BlockPos cell,at;uchar face{};Block const* block{};Vec3 clickPos{};std::optional<detail::PlacementInteractionAngles> interactionRotation{};
     bool requireNativeRotationSync{}; bool floorBand{};
     detail::NativeOrientationClass orientationClass{detail::NativeOrientationClass::Unknown};
-    bool itemSpecificPrediction{}; };
+    bool itemSpecificPrediction{}; std::optional<BlockPos> rayAnchor{};
+    std::optional<detail::DoorPlacementPlan> door{}; };
 std::optional<ProjectionTarget> aimed;
 std::vector<ProjectionTarget> aimedSequence;
 std::size_t aimedSequenceIndex{};
@@ -638,25 +662,15 @@ bool manualSerializedPlacementMatches(Block const& p,Block const& g) {
     return detail::manualPlacementStateMapsMatch(g.name,g.states,p.states);
 }
 bool isFastOpaquePlacementCandidate(Block const& b) { return b.name=="minecraft:stone" || b.name=="minecraft:polished_blackstone_bricks" || b.name=="minecraft:cobbled_deepslate" || b.name=="minecraft:stone_bricks"; }
-bool canNativeBurstPlace(ProjectionTarget const& target) {
-    if (!target.block) return false;
-    if (isFastOpaquePlacementCandidate(*target.block)) return true;
-    if (target.orientationClass == detail::NativeOrientationClass::Stable
-        && !target.interactionRotation && !target.requireNativeRotationSync
-        && target.at != target.cell) {
-        if (target.block->isSlabBlock() && !isDoubleSlab(*target.block)) return true;
-        if (!serializedState(*target.block,"pillar_axis").empty()) return true;
-    }
-    return target.floorBand && !target.interactionRotation && !target.requireNativeRotationSync
-        && detail::floorNativeVerticalDeepslate(target.block->name,
-            serializedState(*target.block,"pillar_axis"),target.face,
-            target.at.x==target.cell.x && target.at.z==target.cell.z
-                && target.at.y+1==target.cell.y);
-}
 std::optional<uchar> deterministicSupportDirection(Block const& b) {
     auto facing=serializedState(b,"facing_direction");
     if(facing.empty()) facing=serializedState(b,"minecraft:facing_direction");
     return detail::deterministicSupportFace(b.name,facing,serializedState(b,"torch_facing_direction"));
+}
+bool slabTrialEnabled() { return false; }
+bool slabPair(Block const& single,Block const& full,ItemStack const& held) {
+    return single.isSlabBlock() && !single.doubleSlab && full.doubleSlab
+        && single.material==full.material && held.key==full.material;
 }
 bool wouldMergeClickedSlab(Block const& a,Block const& b) {
     return a.isSlabBlock()&&b.isSlabBlock()&&!a.doubleSlab&&!b.doubleSlab&&a.material==b.material;
@@ -665,6 +679,11 @@ bool placementPredictionMatches(Block const&,Block const&,Block const*);
 // Rename only the entry symbol; the extracted production planner body and all
 // its decisions stay unchanged. Scheduling tests above supply planner outcomes;
 // routing tests below call this actual body with a controlled predictor result.
+std::int64_t packBlockPos(BlockPos const&);
+bool coverageGlass(std::string_view);
+bool coverageFullSupport(Block const&);
+bool coverageExpansion(std::string_view);
+bool coverageMatches(Block const&, Block const&);
 #define resolveOrientedPlacement resolveOrientedPlacementActual
 #include "PlannerBody.inc"
 #undef resolveOrientedPlacement
@@ -686,6 +705,8 @@ bool recentlyPlaced(BlockPos const& cell,std::uint64_t now);
 #include "EasyMultiZeroSwapMock.h"
 std::int64_t packBlockPos(BlockPos const& p);
 #include "ResumeBody.inc"
+auto coverageStates(Block const& b) { return &b.states; }
+bool coverageFullSupport(Block const& b) { return isFastOpaquePlacementCandidate(b); }
 #include "NativeRouteBody.inc"
 bool resolveOrientedPlacement(Player& player,BlockSource& region,PlacementContext const& context,BlockPos const& cell,
     Block const& b,int aux,Block const* itemBlock,ProjectionTarget& target) {
@@ -759,10 +780,11 @@ struct FixtureGameMode {
 };
 bool isLocalManualBuild(FixtureGameMode& gm) { return gm.local&&placementState().manualMode(); }
 bool aimedBlockAcceptsRightClick(FixtureGameMode& gm,BlockPos const& pos) {
-    return gm.mPlayer.getDimensionBlockSource().getBlock(pos).getBlockType().isInteractiveBlock();
+    return detail::isInteractivePlacementSupport(gm.mPlayer.getDimensionBlockSource().getBlock(pos));
 }
 } // namespace
 namespace detail {
+#include "InteractiveUseBody.inc"
 #include "NotifyBody.inc"
 }
 } // namespace lholo::place
@@ -773,6 +795,7 @@ void check(bool ok,char const* message) {
 }
 using namespace lholo::place;
 void reset(Player& p) {
+    detail::queuedUse.reset();detail::fixtureOwnsCell=false;
     placementState().resetWorldSession();placementState().setEasyPlaceMaxPerTick(1);
     p=Player{};p.mInventory.get()->owner=&p;
     fixtureSwapPlayer=&p;
@@ -789,12 +812,12 @@ void reset(Player& p) {
     gGameTickThread.store(0);gTickActive.store(false);tEventResumeActive=false;
     sent.clear();sentActions.clear();nativeSent.clear();nativeBuildSucceeds=true;gPendingBdsStops.clear();swaps=0;planned=0;plannedCells.clear();planOutcomes.clear();projection::candidates.clear();projection::columnBlocks.clear();projection::rangeQueries=0;aimed.reset();aimedSequence.clear();aimedSequenceIndex=0;fixtureRayDirections.clear();fixtureAimedGhosts.clear();useActualRay=false;fixtureFarRay=false;lastRayDepth=-1;lastRayFloorBand=false;lastRayPick=false;
     predictionInputs.clear();suppliedPrediction=nullptr;lastPredictionSource=nullptr;
-    nativeBuildAppliesLocally=false;nativeBuildPlacedBlock=nullptr;fixtureNativePlayer=&p;fixtureNativeDispatchSeen=false;nativeBuildEmitsPacket=false;fixtureThrowAfterNativeBuild=false;fixtureAfterNativeBuild=nullptr;
+    fixtureNativeReceipt={};nativeBuildAppliesLocally=false;nativeBuildPlacedBlock=nullptr;fixtureNativePlayer=&p;fixtureNativeDispatchSeen=false;nativeBuildEmitsPacket=false;fixtureThrowAfterNativeBuild=false;fixtureAfterNativeBuild=nullptr;
     detail::setQaPlacementSettingsForTest({});
     detail::fixtureQueuedNativeBuild().reset();
     useActualPlanner=false;fixtureRealSupportForNative=false;fixtureDependentSupport=false;queueRotationOnPlan=false;
     orientationProbe=false;throwOnOverride=false;fixtureObserverNeedsSelectedItem=false;fixtureSlabPredictionByHit=false;detail::fixtureRotationBusy=false;detail::rotatedQueueCalls=0;detail::rotatedQueuePitch=0;
-    detail::rotatedQueueYaw=0;detail::rotatedQueueStrict=false;detail::rotatedQueueStair=false;
+    detail::rotatedQueueYaw=0;detail::rotatedQueueStrict=false;detail::rotatedQueueStair=false;detail::rotatedQueueSneak=false;
     normalFactoryAvailable=true;normalFactoryCalls=0;swapSent.clear();structure::hints.clear();detail::fixtureTargetStatus=detail::ManualTargetStatus::None;
 }
 #include "DeliveryChecks.h"
@@ -813,6 +836,319 @@ void reset(Player& p) {
 #include "EasyMultiZeroSwapChecks.h"
 int main() {
     Player player;Block stone;reset(player);
+    {
+        ProjectionTarget plan{{0,0,0},{0,-1,0},1,&stone,{.5f,0,.5f}};
+        plan.orientationClass=detail::NativeOrientationClass::Stable;
+        plan.itemSpecificPrediction=true;
+        player.eye={.5f,2,.5f};player.region.cells[plan.at]=stone;
+        ItemStack live{};live.count=2;
+        for (auto name : {"minecraft:glass","minecraft:tinted_glass","minecraft:light_blue_stained_glass"}) {
+            Block glass=stone; glass.name=name; live.mBlock=&glass; plan.block=&glass;
+            suppliedPrediction=&glass;
+            check(coverageGlass(name) && coveragePrediction(player,plan,live),"exact live glass");
+            Block wrong=glass; wrong.states["color"]="blue"; suppliedPrediction=&wrong;
+            check(!coveragePrediction(player,plan,live),"extra deterministic state");
+            wrong=glass; ++wrong.mNetworkId;
+            check(!coveragePrediction(player,plan,live),"different glass permutation");
+            live.mBlock=nullptr;
+            check(!coveragePrediction(player,plan,live),"ghost only");
+        }
+        check(!coverageGlass("minecraft:ice") && !coverageGlass("other:glass")
+            && !coverageGlass("minecraft:custom_stained_glass"),"glass allowlist");
+        suppliedPrediction=nullptr;reset(player);
+    }
+    {
+        for (auto name : {"minecraft:oak_fence","minecraft:glass_pane","minecraft:iron_bars",
+                          "minecraft:red_stained_glass_pane","minecraft:cobblestone_wall"}) {
+            Block expected=stone; expected.name=name;
+            auto key=expected.name.ends_with("_wall") ? "wall_post_bit" : "connection_east";
+            expected.states={{key,"0"},{"variant","a"}};
+            Block observed=expected; ++observed.mNetworkId;
+            check(!coverageMatches(expected,observed),"unexplained ID change");
+            observed.states[key]="1";
+            check(coverageMatches(expected,observed),"derived connection only");
+            observed.states["variant"]="b"; observed.mismatchAllowed=true;
+            check(!coverageMatches(expected,observed),"official mismatch cannot promote variant");
+            observed.states.erase("variant");
+            check(!coverageMatches(expected,observed),"missing variant");
+        }
+        check(!coverageConnection("other:oak_fence") && !coverageConnection("minecraft:wall")
+            && !coverageConnection("minecraft:oak_fence_gate"),"connection family boundary");
+    }
+    {
+        detail::NativeBuildRequest req{};
+        req.supportX=-4; req.clickX=-3.5f; req.face=1; req.slot=2; req.supportNetworkId=77;
+        detail::NativeSendObservation observation{}; observation.expected=&req;
+        check(observation.matches(-4,0,0,1,2,77,.5f,0,0),"exact packet");
+        check(!observation.matches(-3,0,0,1,2,77,.5f,0,0)
+            && !observation.matches(-4,0,0,1,3,77,.5f,0,0)
+            && !observation.matches(-4,0,0,1,2,77,.6f,0,0),"wrong packet");
+        observation.placePackets=1;
+        check(!observation.verified(),"sender did not return");
+        observation.matchingReturns=1;
+        check(observation.verified(),"single matching return");
+        observation.placePackets=2;
+        check(!observation.verified(),"duplicate packet");
+    }
+    {
+        for (auto name : {"minecraft:oak_stairs","minecraft:iron_trapdoor","minecraft:oak_fence_gate"}) {
+            Block b=stone;b.name=name; ItemStack live{};live.count=2;live.mBlock=&b;
+            ProjectionTarget plan{{0,0,0},{-1,0,0},5,&b,{0,.75f,.5f}};
+            plan.orientationClass=detail::NativeOrientationClass::Stable;
+            plan.itemSpecificPrediction=plan.requireNativeRotationSync=true;
+            plan.interactionRotation=detail::PlacementInteractionAngles{player.rotation.x,player.rotation.y};
+            suppliedPrediction=&b;
+            check(currentInputPlan(player,plan,live),"stable exact queue admission");
+            plan.clickPos.y=.5f;
+            check(currentInputPlan(player,plan,live)==b.name.ends_with("_gate"),"only half-sensitive midpoint waits");
+            plan.clickPos.y=.75f; ++plan.interactionRotation->yaw;
+            check(!currentInputPlan(player,plan,live),"orientation changed");
+        }
+        suppliedPrediction=nullptr;reset(player);
+    }
+    {
+        Block full=stone;full.name="minecraft:double_stone_slab";full.doubleSlab=true;
+        Block half=stone;half.name="minecraft:stone_slab";half.states["top_slot_bit"]="0";
+        ItemStack stack{};stack.key=1;stack.count=2;
+        check(verifiedBottomSlab(half,full,stack),"legal lower intermediate");
+        half.states["minecraft:vertical_half"]="top";
+        check(!verifiedBottomSlab(half,full,stack),"contradictory half");
+        half.states["minecraft:vertical_half"]="bottom";half.material=2;
+        check(!verifiedBottomSlab(half,full,stack),"different slab variant");
+        detail::DoorPlacementPlan snapshot{},fresh{};
+        BlockPos lower{0,0,0};
+        check(detail::captureDoorNeighbors(player.region,lower,snapshot),"door pair free");
+        player.region.cells[{1,1,0}]=stone;
+        check(detail::captureDoorNeighbors(player.region,lower,fresh) && fresh!=snapshot,"hinge neighbor changed");
+        player.region.cells[{0,1,0}]=stone;
+        check(!detail::captureDoorNeighbors(player.region,lower,fresh),"door upper blocked");
+        reset(player);
+    }
+    {
+        Block glass=stone; glass.name="minecraft:glass";glass.material=2;glass.mNetworkId=2;
+        Block fence=glass; fence.name="minecraft:oak_fence";fence.material=3;fence.mNetworkId=3;
+        Block torch=glass;torch.name="minecraft:torch";torch.material=4;torch.mNetworkId=4;
+        torch.states["torch_facing_direction"]="top";
+        auto setup=[&](int fault) {
+            reset(player);placementState().setPlacementMode(PlacementMode::EasyMulti);
+            placementState().setEasyPlaceMaxPerTick(4);
+            fixtureNativeSwapEnabled=useActualPlanner=nativeBuildEmitsPacket=true;
+            player.eye={.5f,2,.5f};player.reach=6;
+            int i=0;
+            for (auto* block : {&stone,&glass,&fence,&torch}) {
+                auto& item=player.inventory.items[i];item={block->material,0,3};item.mBlock=block;
+                int x=3-i++;
+                player.region.cells[{x,-1,0}]=stone;
+                aimedSequence.push_back(ProjectionTarget{{x,0,0},{},1,block});
+            }
+            fixtureNativeReceipt=[fault](Player& p,detail::NativeBuildRequest const& req,
+                                         detail::NativeSendObservation& obs) {
+                auto& held=p.inventory.items[req.slot];
+                if (obs.matches(req.cellX,-1,0,1,req.slot,1,.5f,1,.5f)) ++obs.matchingReturns;
+                if (fault==1 && req.slot==1) ++obs.placePackets;
+                if (!(fault==2 && req.slot==1)) --held.count;
+                p.region.cells[{req.cellX,0,0}]=*held.mBlock;
+                if (fault==3 && req.slot==1) ++p.inventory.items[0].netId;
+            };
+        };
+        setup(0);tickEasyPlaceImpl(player);
+        check(nativeSent.size()==3 && sent.size()==1 && sent.front().slot==3
+            && sent.front().face==1 && sent.front().targetId==1,"real planner stone glass fence torch tail");
+        for (auto name : {"minecraft:oak_log","minecraft:deepslate","minecraft:stone_slab"}) {
+            setup(0);
+            Block axis=fence;axis.name=name;
+            if (axis.isSlabBlock()) axis.states["minecraft:vertical_half"]="bottom";
+            else axis.states["pillar_axis"]="y";
+            aimedSequence[2].block=&axis;
+            player.inventory.items[2].mBlock=&axis;
+            tickEasyPlaceImpl(player);
+            check(nativeSent.size()==3 && sent.size()==1 && player.inventory.items[2].count==2,
+                "glass to slab, log or deepslate uses the actual stack");
+        }
+        for (int fault : {1,2,3}) {
+            setup(fault);tickEasyPlaceImpl(player);
+            check(nativeSent.size()==2 && sent.empty(),"duplicate, missing debit or replaced generation stops mixed chain");
+        }
+        reset(player);
+    }
+    {
+        Block full=stone;full.name="minecraft:double_stone_slab";full.doubleSlab=true;full.mNetworkId=19;
+        Block half=stone;half.name="minecraft:stone_slab";half.states["minecraft:vertical_half"]="bottom";
+        half.mNetworkId=18;
+        for (int fault : {0,1,2,3,4}) {
+            reset(player);placementState().setPlacementMode(PlacementMode::EasyMulti);
+            placementState().setEasyPlaceMaxPerTick(2);player.eye={.5f,2,.5f};
+            projection::candidates={{0,0,0,&full}};
+            player.region.cells[{0,-1,0}]=stone;
+            auto& held=player.inventory.items[0];held={1,0,fault==1?1:2};held.mBlock=&half;
+            nativeBuildEmitsPacket=true;
+            fixtureNativeReceipt=[&](Player& p,detail::NativeBuildRequest const& req,
+                                      detail::NativeSendObservation& obs) {
+                bool const merge=req.supportY==0;
+                if (obs.matches(0,req.supportY,0,1,0,merge?18:1,.5f,merge?.5f:1.f,.5f)) ++obs.matchingReturns;
+                auto& cell=p.region.cells[{0,0,0}];cell=merge?full:half;
+                if (fault==2) cell.states["minecraft:vertical_half"]="top";
+                if (fault!=3) --held.count;
+                if (fault==4) ++obs.placePackets;
+            };
+            trialDoubleSlab(player,ProjectionTarget{{0,0,0},{},1,&full},makePlacementContext(player.eye,player.view,4));
+            check(nativeSent.size()==(fault==0?2u:fault==1?0u:1u),"merge requires two items and exact first receipt");
+            if (!fault) check(held.isNull() && nativeSent.back().pos==BlockPos{0,0,0}
+                && recentlyPlaced({0,0,0},fixtureTime),"merge consumes two on distinct supports under cell lock");
+        }
+        reset(player);
+    }
+    {
+        for (auto name : {"minecraft:stone_slab","minecraft:oak_log","minecraft:deepslate"}) {
+            reset(player);placementState().setPlacementMode(PlacementMode::EasyMulti);
+            player.eye={-2,1,.5f};
+            Block shape=stone;shape.name=name;
+            if (shape.isSlabBlock()) shape.states["minecraft:vertical_half"]="top";
+            else shape.states["pillar_axis"]="x";
+            player.region.cells[{1,0,0}]=stone;
+            auto& held=player.inventory.items[0];held={1,0,2};held.mBlock=&shape;
+            ProjectionTarget plan{};
+            check(resolveOrientedPlacementActual(player,player.region,makePlacementContext(player.eye,player.view,4),
+                {0,0,0},shape,0,&shape,plan) && plan.face==4
+                && (!shape.isSlabBlock() || plan.clickPos.y==.75f)
+                && coveragePrediction(player,plan,held),"exact upper slab or horizontal axis on side support");
+            Block wrong=shape;
+            if (shape.isSlabBlock()) wrong.states["minecraft:vertical_half"]="bottom";
+            else wrong.states["pillar_axis"]="z";
+            suppliedPrediction=&wrong;
+            check(!coveragePrediction(player,plan,held),"changed half or axis blocks fresh dispatch");
+        }
+        reset(player);
+    }
+    // A liquid or replaceable neighbor is not a real click support, even
+    // when the native predictor returns exactly the requested permutation.
+    {
+        BlockPos cell{0,0,0}, west{-1,0,0}, below{0,-1,0};
+        auto& region=player.region;
+        region.cells[below]=stone;
+        for (auto name : {"minecraft:water","minecraft:flowing_water",
+                          "minecraft:lava","minecraft:flowing_lava",
+                          "minecraft:short_grass","minecraft:snow_layer"}) {
+            Block bad=stone;
+            bad.name=name;
+            bad.liquid=bad.name.ends_with("water") || bad.name.ends_with("lava");
+            bad.replaceable=!bad.liquid;
+            region.cells[west]=bad;
+            check(!detail::isValidPlacementSupport(region,west,stone),"invalid support rejected");
+            auto target=selectPlacementTarget(region,cell,{1,0,0},&stone);
+            check(target.at==below && target.face==1,"skip invalid preferred neighbor");
+            check(!detail::placementSupportStillValid(region,west,5,cell,stone),
+                "send boundary rejects replacement support");
+            ProjectionTarget stale{cell,west,5,&stone,Vec3{0.0f,0.5f,0.5f}};
+            check(placeBlock(player,stale,0,{1,0,64})==detail::PlacementDispatchResult::Rejected
+                && sent.empty() && nativeSent.empty() && detail::rotatedQueueCalls==0,
+                "actual dispatch never sends through invalid support");
+            suppliedPrediction=&stone;
+            ProjectionTarget resolved;
+            check(resolveOrientedPlacementActual(player,region,
+                makePlacementContext({-2.0f,0.5f,0.5f},{1,0,0},4),cell,stone,0,&stone,resolved)
+                && resolved.at==below && resolved.face==1,
+                "actual oriented planner chooses alternative support");
+        }
+        Block unpickable=stone; unpickable.pickable=false;
+        region.cells[west]=unpickable;
+        check(!detail::isValidPlacementSupport(region,west,stone),"unpickable support rejected");
+        Block interactive=stone; interactive.interactive=true;
+        region.cells[west]=interactive;
+        check(detail::placementSupportStillValid(region,west,5,cell,stone),
+            "interactive support remains eligible for its existing route");
+        check(!detail::placementSupportStillValid(region,west,4,cell,stone),
+            "wrong face cannot resolve to planned cell");
+        check(detail::placementSupportStillValid(region,cell,5,cell,stone),
+            "explicit air target remains eligible");
+        region.cells[cell]=stone;
+        check(!detail::placementSupportStillValid(region,cell,5,cell,stone),
+            "stale air target rejected");
+        reset(player);
+    }
+
+    {
+        for (auto name: {"minecraft:chest","minecraft:oak_trapdoor","minecraft:oak_fence_gate",
+                         "minecraft:unpowered_repeater","minecraft:hopper"}) {
+            reset(player);
+            Block support=stone; support.name=name; // SDK false negative is intentional.
+            player.region.cells[{-1,0,0}]=support;
+            ProjectionTarget target{{0,0,0},{-1,0,0},5,&stone,Vec3{0.0f,0.5f,0.5f}};
+            check(detail::isInteractivePlacementSupport(support),"interactive family recognized");
+            check(placeBlock(player,target,0,{1,0,64})==detail::PlacementDispatchResult::Queued
+                && detail::rotatedQueueCalls==1 && detail::rotatedQueueSneak
+                && sent.empty() && nativeSent.empty(),"interactive support queues sneak, never raw use");
+        }
+        Block fence=stone;fence.name="minecraft:oak_fence";
+        check(!detail::isInteractivePlacementSupport(fence),"ordinary fence not interaction family");
+        reset(player);
+        // Native right-click arbitration must be narrowly scoped to the
+        // exact adjacent ready ghost, not all interactions with containers.
+        Block chest=stone; chest.name="minecraft:chest";
+        BlockPos support{-1,0,0}, cell{0,0,0};
+        player.region.cells[support]=chest;
+        player.inventory.items[0]={1,0,64,101};
+        aimed=ProjectionTarget{cell,support,5,&stone,Vec3{0.0f,0.5f,0.5f}};
+        check(!detail::shouldSuppressInteractivePlacementUse(player,support,5),
+            "disabled placement leaves ordinary chest interaction");
+        placementState().setEnabled(true);
+        planOutcomes[0]=true;
+        check(!detail::shouldSuppressInteractivePlacementUse(player,support,5),
+            "candidate alone does not steal ordinary use before scheduler admission");
+        detail::fixtureOwnsCell=true;
+        check(detail::shouldSuppressInteractivePlacementUse(player,support,5),
+            "ready ghost owns exact clicked support face");
+        check(!detail::shouldSuppressInteractivePlacementUse(player,support,4),
+            "another face preserves ordinary use");
+        aimed.reset();
+        check(!detail::shouldSuppressInteractivePlacementUse(player,support,5),
+            "no projection preserves ordinary use");
+        aimed=ProjectionTarget{cell,support,5,&stone,Vec3{0.0f,0.5f,0.5f}};
+        player.inventory.items[0]={};
+        check(!detail::shouldSuppressInteractivePlacementUse(player,support,5),
+            "missing material preserves ordinary use");
+        player.inventory.items[0]={1,0,64,101};
+        fixtureGui=true;
+        check(!detail::shouldSuppressInteractivePlacementUse(player,support,5),
+            "GUI preserves ordinary use");
+        fixtureGui=false;
+        placementState().setManualMode(true);heldExempt=true;
+        check(!detail::shouldSuppressInteractivePlacementUse(player,support,5),
+            "manual exempt item preserves ordinary use");
+        reset(player);placementState().setManualMode(true);
+        player.region.cells[support]=chest;
+        setupCrosshair(player,stone);
+        FixtureGameMode gm{player};
+        gm.run(support,4,HandSlot::Mainhand);
+        check(gm.origins==1 && !placementState().manualPlaceRequested(),"manual wrong face stays vanilla");
+        detail::fixtureRotationBusy=true;
+        check(!detail::shouldSuppressInteractivePlacementUse(player,support,5),"busy unrelated request stays vanilla");
+        detail::fixtureRotationBusy=false;
+        Block base=stone;base.mNetworkId=88;
+        player.inventory.items[0].mBlock=&base;
+        player.region.cells[support].replaceableBy=88;
+        check(!detail::shouldSuppressInteractivePlacementUse(player,support,5),"support evaluated against stack block");
+        player.region.cells[support].replaceableBy=0;
+        useActualPlanner=true;
+        Block door=stone;door.name="minecraft:oak_door";door.states["upper_block_bit"]="0";
+        player.region.cells[{0,1,0}]=stone;
+        setupCrosshair(player,door);suppliedPrediction=&door;
+        check(!detail::shouldSuppressInteractivePlacementUse(player,support,5),"blocked door leaves chest usable");
+        check(!detail::queuedPredictionMatches(player,cell,door,player.inventory.items[0],1,{.5f,1,.5f},17,90),
+            "delayed door cannot place through occupied upper half");
+        player.region.cells.erase({0,1,0});
+        Block lichen=stone;lichen.name="minecraft:glow_lichen";lichen.states["multi_face_direction_bits"]="63";
+        setupCrosshair(player,lichen);player.inventory.items[0].itemName=lichen.name;suppliedPrediction=&lichen;
+        check(!detail::shouldSuppressInteractivePlacementUse(player,support,5),"lichen cannot claim chest support");
+        setupCrosshair(player,stone);useActualPlanner=false;
+        auto const savedLook=player.rotation;
+        check(!detail::queuedPredictionMatches(player,cell,stone,player.inventory.items[0],5,{1,.5f,.5f},17,90)
+            && player.rotation.x==savedLook.x && player.rotation.y==savedLook.y,
+            "changed prediction cancels shifted placement and restores look");
+        check(detail::shouldSuppressInteractivePlacementUse(player,support,5)
+            && !detail::shouldSuppressInteractivePlacementUse(player,support,5),"failed second manual press stays vanilla");
+        reset(player);
+    }
     // Protected utility names win even when the SDK's generic flags miss them.
     {
         reset(player);
@@ -936,8 +1272,11 @@ int main() {
             "trapdoor refuses synthetic air support");
         Block interactive=trapdoor;interactive.interactive=true;
         player.region.cells[{-1,0,0}]=interactive;
-        check(!resolveOrientedPlacementActual(player,player.region,makePlacementContext({}, {}, 4),{},trapdoor,0,&trapdoor,target),
-            "trapdoor does not toggle interactive support as a placement");
+        check(resolveOrientedPlacementActual(player,player.region,makePlacementContext({}, {}, 4),{},trapdoor,0,&trapdoor,target)
+            && target.at==BlockPos{-1,0,0},"trapdoor can plan against interactive support");
+        check(placeBlock(player,target,0,{1,0,64})==detail::PlacementDispatchResult::Queued
+            && detail::rotatedQueueSneak && sent.empty() && nativeSent.empty(),
+            "trapdoor against trapdoor uses protected queue rather than toggle");
         player.region.cells[{1,0,0}]=stone;
         check(resolveOrientedPlacementActual(player,player.region,makePlacementContext({}, {}, 4),{},trapdoor,0,&trapdoor,target)
             && target.at==BlockPos{1,0,0} && target.clickPos.y==0.25f,
@@ -1248,6 +1587,78 @@ int main() {
             "creative pick never opens the floor band");
     }
 
+    // Exercise the production far ray and the production tick together.
+    for (int cap : {1,2}) {
+        reset(player);
+        state.setPlacementMode(PlacementMode::EasyMulti);
+        state.setEasyPlaceMaxPerTick(cap);
+        useActualRay=fixtureFarRay=fixtureRealSupportForNative=true;
+        player.eye={.5f,.5f,.5f}; player.view={1,0,0}; player.reach=6;
+        Block absent=stone; absent.material=8; absent.mNetworkId=8;
+        projection::candidates={{1,0,0,&stone},{2,0,0,&stone},{3,0,0,&stone},
+            {4,0,0,&absent},{6,0,0,&stone},{4,0,1,&stone}};
+        player.region.cells[{5,0,0}]=stone;
+        player.inventory.items[0]={1,0,4};
+        planOutcomes[1]=planOutcomes[2]=planOutcomes[4]=planOutcomes[6]=true;
+        tickEasyPlaceImpl(player);
+        check(plannedCells==(cap==1 ? std::vector<int>{3,2} : std::vector<int>{3,2,1})
+            && nativeSent.size()==static_cast<std::size_t>(cap) && nativeSent.front().pos.x==2,
+            "missing far material and rejected plan cost no sends, stay on ray before occluder");
+    }
+    {
+        reset(player);
+        player.eye={.5f,2.5f,.5f}; player.view={0,-.8f,.6f};
+        auto cast=[&](int depth,bool floor,std::vector<BlockPos> const& skip) {
+            return findProjectionTargetActual(player,player.eye,player.view,6,depth,floor,&skip,false,true);
+        };
+        projection::candidates={{0,0,1,&stone},{1,0,1,&stone},{0,0,2,&stone}};
+        player.region.cells[{0,0,1}]=stone;
+        auto floor=cast(1,true,{});
+        check(floor && floor->floorBand && floor->cell==BlockPos{0,0,2}
+            && !cast(1,false,{}), "only an enabled top-face floor strip opens forward");
+        player.region.cells[{0,1,2}]=stone;
+        check(!cast(1,true,{}),"blocked strip cannot place behind occlusion");
+        player.region.cells.clear();
+        player.region.cells[{0,0,1}]=stone;
+        projection::candidates.erase(projection::candidates.begin()+1);
+        check(!cast(1,true,{}),"one-axis row cannot open a floor band");
+        reset(player);
+        player.eye={.5f,3.5f,.5f}; player.view={0,0,1};
+        projection::candidates={{0,3,3,&stone}};
+        for(int y=0;y<=3;++y) projection::columnBlocks[{0,y,3}]=&stone;
+        auto direct=cast(4,true,{});
+        auto lower=cast(4,true,{{0,3,3}});
+        auto next=cast(4,true,{{0,3,3},{0,0,3}});
+        check(direct && direct->cell==BlockPos{0,3,3} && lower && lower->cell==BlockPos{0,0,3}
+            && next && next->cell==BlockPos{0,1,3} && !cast(1,true,{{0,3,3}}),
+            "direct ray first, then enabled anchored column bottom-up with exclusions");
+        player.region.cells[{0,3,3}]=stone;
+        check(cast(4,true,{}).has_value(),"matching completed upper anchor opens a visible column");
+        player.region.cells[{0,3,3}].mNetworkId=10;
+        check(!cast(4,true,{}),"unrelated solid cannot open a hidden layer");
+        player.region.cells[{0,3,3}]=stone;
+        for(int y=0;y<=3;++y) player.region.cells[{0,y,2}]=stone;
+        check(!cast(4,true,{}),"occluded column anchor is unavailable");
+    }
+    for (int fault=0;fault<4;++fault) {
+        reset(player);
+        state.setPlacementMode(PlacementMode::EasyMulti);
+        state.setEasyPlaceMaxPerTick(4);
+        useActualRay=fixtureFarRay=fixtureRealSupportForNative=true;
+        player.eye={.5f,.5f,.5f};player.view={1,0,0};player.reach=6;
+        player.inventory.items[1]={1,0,4};
+        projection::candidates={{1,0,0,&stone},{3,0,0,&stone}};
+        planOutcomes[1]=planOutcomes[3]=true;
+        if (fault==0) state.suppressAutoPlacement(packBlockPos({3,0,0}),2000);
+        if (fault==1) fixtureAfterEquipment=[&]{player.region.cells[{2,0,0}]=stone;};
+        if (fault==2) fixtureAfterEquipment=[&]{player.view={0,0,1};};
+        if (fault==3) { nativeBuildEmitsPacket=true; nativeBuildSucceeds=false; }
+        tickEasyPlaceImpl(player);
+        check(sent.empty() && planned==(fault==0?0:1)
+            && (fault==3 ? nativeSent.size()==1 && recentlyPlaced({3,0,0},fixtureTime)
+                         : nativeSent.empty()),
+            "suppression, changed occlusion/view and uncertain native send forbid nearer retry");
+    }
     // Exact production far-ray body: nearest solid is an occluder, and a
     // successful local placement advances the target toward the eye.
     {
