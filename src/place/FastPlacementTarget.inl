@@ -1,3 +1,5 @@
+#include "block/BlockPlacementRules.h"
+
 // A natural use owns its hit. Subsequent uses must clip the live BlockSource,
 // since the client's cached crosshair may still refer to the original support.
 struct FastTarget {
@@ -8,10 +10,13 @@ struct FastTarget {
 };
 
 bool fastMatches(Block const& ghost,Block const& actual) {
-    return ghost.getTypeName()==actual.getTypeName()
-        && (ghost.mNetworkId==actual.mNetworkId
-            || (coverageConnection(ghost.getTypeName()) ? coverageMatches(ghost,actual)
-                                                        : placementPredictionMatches(actual,ghost)));
+    if(lholo::block::placeableBaseName(ghost.getTypeName())
+        !=lholo::block::placeableBaseName(actual.getTypeName()))return false;
+    if(ghost.getTypeName()==actual.getTypeName() && ghost.mNetworkId==actual.mNetworkId)
+        return true;
+    if(coverageConnection(ghost.getTypeName()))
+        return ghost.getTypeName()==actual.getTypeName() && coverageMatches(ghost,actual);
+    return placementPredictionMatches(actual,ghost);
 }
 
 bool exposedHalf(Block const& slab, unsigned face, float y) {
@@ -25,7 +30,8 @@ bool exposedHalf(Block const& slab, unsigned face, float y) {
 }
 
 std::optional<FastTarget> fastPick(LocalPlayer& p, Vec3 eye,float reach,
-    fast::Stop& reason, HitResult const* initial,std::optional<fast::FirstClick> const& first) {
+    fast::Stop& reason, HitResult const* initial,std::optional<fast::FirstClick> const& first,
+    bool hudOnly=false) {
     using fast::Stop;
     reason=Stop::Hit;
     auto& region=p.getDimensionBlockSource();
@@ -47,7 +53,7 @@ std::optional<FastTarget> fastPick(LocalPlayer& p, Vec3 eye,float reach,
         || f>=6 || !(x*x+y*y+z*z<=reach*reach) || !region.hasChunksAt(at,1,false)) return {};
     auto const& support=region.getBlock(at);
     if (support.isAir() || support.getMaterial().mLiquid) return {};
-    if (!p.isSneaking() && detail::isInteractivePlacementSupport(support)
+    if (!hudOnly && !p.isSneaking() && detail::isInteractivePlacementSupport(support)
         && !coverageConnection(support.getTypeName())) {
         reason=Stop::Interaction;
         return {};
@@ -65,10 +71,13 @@ std::optional<FastTarget> fastPick(LocalPlayer& p, Vec3 eye,float reach,
     reason=Stop::Projection;
     auto ghost=cell==at ? here : projection::queryProjection(p,cell);
     auto const& live=region.getBlock(cell);
+    auto const now=GetTickCount64();
+    auto const key=packBlockPos(cell);
     if (!ghost.block || ghost.block->isAir() || ghost.block->getMaterial().mLiquid
         || (!live.isAir() && (fastMatches(*ghost.block,live)
             || (!merge && !canReplace(cell,live,*ghost.block))))
-        || placementState().autoPlacementSuppressed(packBlockPos(cell),GetTickCount64())) return {};
+        || (!hudOnly && (placementState().autoPlacementSuppressed(key,now)
+            || placementState().recentPlacementActive(key,now)))) return {};
     reason=Stop::Support;
     if (at!=cell && !detail::isValidPlacementSupport(region,at,*ghost.block)) return {};
     reason=Stop::Family;
@@ -81,7 +90,7 @@ std::optional<FastTarget> fastPick(LocalPlayer& p, Vec3 eye,float reach,
     ProjectionTarget plan{cell,at,f,ghost.block,v};
     plan.orientationClass=detail::NativeOrientationClass::Stable;
     plan.itemSpecificPrediction=true;
-    return FastTarget{plan,hit,packBlockPos(cell),merge};
+    return FastTarget{plan,hit,key,merge};
 }
 
 bool fastPredict(LocalPlayer& p,FastTarget const& target,int slot,
@@ -99,22 +108,22 @@ bool fastPredict(LocalPlayer& p,FastTarget const& target,int slot,
         return exposedHalf(live,t.face,relative.y) && live.getTypeName()==block->getTypeName()
             && slabPair(live,*t.block,held);
     }
-    if (block->getTypeName()!=t.block->getTypeName()) return false;
+    if (lholo::block::placeableBaseName(block->getTypeName())
+        !=lholo::block::placeableBaseName(t.block->getTypeName())) return false;
     auto predict=[&](uchar face,Vec3 hit)->Block const& {
         return block->getBlockType().getPlacementBlock(p,t.cell,face,hit,held.getAuxValue());
     };
     auto const& result=predict(t.face,relative);
     if (!fastMatches(*t.block,result)) return false;
     if (first && fast::retain && first->material==t.block->getTypeName()) {
-        // Counterfactual prediction only. The native call always gets the live hit.
-        auto const& remembered=predict(static_cast<uchar>(first->face),{first->x,first->y,first->z});
-        if (!fastMatches(*t.block,remembered)) return false;
-        if (!serializedState(*t.block,"minecraft:cardinal_direction").empty()
-            || !serializedState(*t.block,"direction").empty()
-            || !serializedState(*t.block,"facing_direction").empty()) {
-            auto quadrant=[](float yaw){return static_cast<int>(std::floor((yaw+45.f)/90.f)) & 3;};
-            if (quadrant(first->yaw)!=quadrant(p.getRotation().y)) return false;
-        }
+        // Compare with the first successfully placed block, not a new
+        // counterfactual prediction using the player's current rotation.
+        // This covers stairs (weirdo_direction/upside_down_bit), logs and all
+        // other placement-controlled direction states without retaining power,
+        // open or connection state.
+        if (!fast::retainedDirectionStatesMatch(*first,[&](char const* key){
+            return serializedState(result,key);
+        })) return false;
     }
     return p.getDimensionBlockSource().mayPlace(result,t.cell,t.face,&p,false,relative);
 }

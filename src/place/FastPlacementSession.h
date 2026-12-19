@@ -1,8 +1,12 @@
 #pragma once
+#include "place/NativeInventorySwap.h"
+
 #include <array>
 #include <atomic>
+#include <cstdlib>
 #include <functional>
 #include <string>
+#include <string_view>
 #include <cstdint>
 #include <optional>
 #include <unordered_set>
@@ -23,11 +27,26 @@ inline std::atomic<Stop> lastStop{Stop::Hit};
 inline std::atomic_bool hooksReady{};
 inline std::atomic_bool building{};
 inline std::atomic<U64> presses{};
-inline std::atomic<U64> inventorySync{};
+inline std::atomic<U64>& inventorySync=detail::native_inventory_swap::inventorySync;
 inline std::atomic_int restriction{}; // free, face, plane, column
 inline std::atomic_bool retain{};
 inline void release() noexcept { building=false; }
-bool legacy() noexcept;
+inline bool legacy() noexcept {
+    static bool const value=[] {
+#if defined(_WIN32)
+        char* setting{};
+        std::size_t length{};
+        if(_dupenv_s(&setting,&length,"LHOLO_FAST_LEGACY")!=0)return false;
+        bool const result=setting && std::string_view{setting}=="1";
+        std::free(setting);
+        return result;
+#else
+        char const* setting=std::getenv("LHOLO_FAST_LEGACY");
+        return setting && std::string_view{setting}=="1";
+#endif
+    }();
+    return value;
+}
 inline bool held() noexcept { return building.load(std::memory_order_acquire); }
 struct NaturalUse {
     BlockPos const& at;
@@ -51,11 +70,21 @@ struct Identity {
     bool operator==(Identity const&) const = default;
 };
 
+inline constexpr std::array<std::string_view,17> retainedDirectionStateKeys{
+    "minecraft:cardinal_direction", "direction", "facing_direction",
+    "minecraft:facing_direction", "orientation", "pillar_axis",
+    "weirdo_direction", "upside_down_bit", "top_slot_bit",
+    "minecraft:vertical_half", "torch_facing_direction",
+    "ground_sign_direction", "rail_direction", "lever_direction",
+    "attachment", "minecraft:block_face", "vertical_direction"
+};
+
 struct FirstClick {
     unsigned face;
     float x,y,z,yaw;
     int cx,cy,cz;
     std::string material;
+    std::array<std::string,retainedDirectionStateKeys.size()> directionStates{};
 
     bool allows(int mode,unsigned side,int a,int b,int c) const {
         bool xSame=cx==a,ySame=cy==b,zSame=cz==c;
@@ -67,6 +96,16 @@ struct FirstClick {
         }
     }
 };
+
+template<class SerializedState>
+bool retainedDirectionStatesMatch(FirstClick const& first, SerializedState&& serialized) {
+    for(std::size_t index=0;index<retainedDirectionStateKeys.size();++index) {
+        if(serialized(retainedDirectionStateKeys[index].data())!=first.directionStates[index])
+            return false;
+    }
+    return true;
+}
+
 struct Session {
     Identity owner{};
     U64 tick{}, press{};
@@ -121,7 +160,10 @@ Stop run(Session& session, Adapter& api) {
         }
         if (result!=Result::Applied)
             return result==Result::Corrected ? Stop::Correction : Stop::Uncertain;
-        if (!session.first) session.first=std::move(click);
+        if (!session.first) {
+            api.captureFirstClick(click,*target);
+            session.first=std::move(click);
+        }
     }
 }
 } // namespace lholo::place::fast

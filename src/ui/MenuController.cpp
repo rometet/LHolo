@@ -6,6 +6,7 @@
 #include "overlay/NativeMaterialIconGpu.h"
 
 #include "place/PlaceHelper.h"
+#include "place/NativeInventorySwap.h"
 #include "place/FastPlacementSession.h"
 #include "place/EasyPlaceTelemetry.h"
 #include "projection/Projection.h"
@@ -203,11 +204,20 @@ MenuModel buildStructureMenuModel(float effectiveUiScale) {
     model.correctionSeeThrough = projection::getCorrectionSeeThrough();
     model.missingSeeThrough = projection::getMissingSeeThrough();
     auto const placementModes = place::getPlacementModes();
-    model.easyPlaceEnabled = placementModes.enabled && !placementModes.multi;
-    model.easyPlaceMultiEnabled = placementModes.multi;
-    model.manualPlace = placementModes.manual;
-    model.rangeEnabled = placementModes.range;
+    auto const desiredMode=place::desiredPlacementMode();
+    model.easyPlaceEnabled = desiredMode==place::PlacementMode::Easy;
+    model.easyPlaceMultiEnabled = desiredMode==place::PlacementMode::EasyMulti;
+    model.manualPlace = desiredMode==place::PlacementMode::Manual;
+    model.rangeEnabled = desiredMode==place::PlacementMode::Range;
     model.placementRuntimeReady = place::placementRuntimeReady();
+    model.placementModeActive=place::placementMode()==desiredMode;
+    model.placementStopReason=place::placementStopReasonJa(desiredMode);
+    auto const swapFailure=place::detail::native_inventory_swap::failureSnapshot();
+    if(swapFailure.pending&&(desiredMode==place::PlacementMode::Easy
+        || desiredMode==place::PlacementMode::EasyMulti)) {
+        if(!model.placementStopReason.empty())model.placementStopReason+="\n";
+        model.placementStopReason+="インベントリ交換の同期確認待ちです。自動設置は停止中です。";
+    }
     model.placementModesRevision = placementModes.revision;
     model.experimentalConsent = structure::experimentalConsentGiven();
     model.clientOnlyGrabEnabled=structure::detail::clientOnlyGrabEnabled();
@@ -339,7 +349,7 @@ MenuModel buildStructureMenuModel(float effectiveUiScale) {
     return model;
 }
 
-void applyStructureMenuModel(MenuModel const& model, float effectiveUiScale) {
+void applyStructureMenuModel(MenuModel& model, float effectiveUiScale) {
     bool changed = false;
     auto& session = structure::detail::StructureSession::getInstance();
     auto const languageCount = i18n::languages().size();
@@ -389,12 +399,23 @@ void applyStructureMenuModel(MenuModel const& model, float effectiveUiScale) {
     // revision check still rejects a stale frame that could resurrect a mode
     // the hotkey path has already changed.
     auto const modeBefore = place::desiredPlacementMode();
-    if (place::applyPlacementModes({model.easyPlaceEnabled, model.manualPlace,
+    auto const effectiveBefore=place::placementMode();
+    auto const requestedMode=place::modeFromFlags(
+        model.easyPlaceEnabled,model.rangeEnabled,model.manualPlace,model.easyPlaceMultiEnabled);
+    if(model.placementModeDirty) {
+        // An explicit combo choice also records Off and unavailable desired
+        // routes; a per-frame no-op snapshot must not erase a pending restore.
+        (void)place::setPlacementMode(requestedMode);
+        auto const reason=place::placementStopReasonJa(requestedMode);
+        if(!reason.empty())model.status=reason;
+        model.placementModeDirty=false;
+    } else {
+        (void)place::applyPlacementModes({model.easyPlaceEnabled, model.manualPlace,
             model.rangeEnabled, model.easyPlaceMultiEnabled,
-            model.placementModesRevision})
-        && place::desiredPlacementMode() != modeBefore) {
-        changed = true;
+            model.placementModesRevision});
     }
+    if(place::desiredPlacementMode()!=modeBefore
+        || place::placementMode()!=effectiveBefore)changed=true;
     changed = place::setManualPlacementAllowedItems(model.manualPlacementAllowedItems) || changed;
     if (place::fast::restriction!=model.fastRestriction || place::fast::retain!=model.fastRetain) {
         place::fast::restriction=std::clamp(model.fastRestriction,0,3);

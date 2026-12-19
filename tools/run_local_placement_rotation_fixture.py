@@ -1,4 +1,6 @@
 from pathlib import Path
+from fixture_toolchain import resolve_toolchain, environment, metadata
+from fixture_source import Boundary, SourceExtractor, decode_source
 import subprocess,json,hashlib,os
 import argparse
 parser=argparse.ArgumentParser(description='Compile and exercise the actual local placement receiver body against SDK boundary doubles.')
@@ -8,7 +10,11 @@ root.mkdir(parents=True, exist_ok=True)
 repo=Path(__file__).resolve().parents[1]
 src=repo/'src/place/LocalPlacementRotation.cpp'
 out=root/'receiver-tests';out.mkdir(exist_ok=True)
-s=src.read_text(encoding='utf-8');body=s[s.index('namespace lholo::place::detail {'):]
+source_bytes=src.read_bytes()
+s=decode_source(src)
+parts=SourceExtractor(s,['body'])
+body=parts.region('body',Boundary('namespace lholo::place::detail {'),None).text
+parts.finish('local_rotation')
 prefix=r'''
 #include <array>
 #include <atomic>
@@ -72,23 +78,25 @@ int main(){
 }
 '''
 (out/'test.cpp').write_text(prefix+body+main,encoding='utf-8')
-clangExe=os.environ.get('LHOLO_CLANG_CL',r'E:\LHolo-Toolchain-20261102\clang+llvm-22.1.8-x86_64-pc-windows-msvc\bin\clang-cl.exe')
-cmd=f'''@echo off
-call "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat" >nul
-cd /d "{out}"
-"{clangExe}" /nologo /std:c++20 /EHsc /utf-8 /D_CRT_SECURE_NO_WARNINGS test.cpp /Fetest.exe
-if errorlevel 1 exit /b 2
-test.exe
-exit /b %errorlevel%
-'''
-(out/'run.cmd').write_text(cmd)
+toolchain=resolve_toolchain()
+env=environment(toolchain,out)
+argv=[str(toolchain['clang_cl']),'/nologo','/std:c++20','/EHsc','/utf-8','/D_CRT_SECURE_NO_WARNINGS','test.cpp','/Fetest.exe']
 trace_dir=out/'mods'/'LHolo';trace_dir.mkdir(parents=True,exist_ok=True)
 trace_file=trace_dir/'flexible-placement-trace.log';trace_file.unlink(missing_ok=True)
-r=subprocess.run(['cmd','/c',str(out/'run.cmd')],capture_output=True,cwd=out)
+r=subprocess.run(argv,capture_output=True,cwd=out,env=env)
+(out/'build.log').write_bytes(r.stdout+r.stderr)
+if r.returncode==0:
+    r=subprocess.run([str(out/'test.exe')],capture_output=True,cwd=out,env=env)
 (out/'result.log').write_bytes(r.stdout+r.stderr)
 trace=trace_file.read_text(errors='replace') if trace_file.exists() else ''
 if r.returncode==0 and not ('LHOLO_BLOCK_STATE_MATCH' in trace and 'LHOLO_BLOCK_STATE_MISMATCH' in trace):
     r=subprocess.CompletedProcess(r.args,3,r.stdout, r.stderr+b'\nmissing positive/negative authoritative-state trace\n')
 print((r.stdout+r.stderr).decode('utf-8',errors='replace'))
-(out/'result.json').write_text(json.dumps({'exit':r.returncode,'source_sha256':hashlib.sha256(s.encode()).hexdigest(),'scope':'actual server hook body; native boundaries stubbed'},indent=2))
+(out/'result.json').write_text(json.dumps({'exit':r.returncode,
+ 'input_sha256':hashlib.sha256(source_bytes).hexdigest(),
+ 'source_sha256':hashlib.sha256(s.encode()).hexdigest(),
+ 'extracted_sha256':hashlib.sha256(body.encode()).hexdigest(),
+ 'test_sha256':hashlib.sha256((out/'test.cpp').read_bytes()).hexdigest(),
+ 'toolchain':metadata(toolchain),'argv':argv,
+ 'scope':'actual server hook body; native boundaries stubbed'},indent=2))
 raise SystemExit(r.returncode)

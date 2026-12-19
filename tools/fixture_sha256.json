@@ -1,0 +1,54 @@
+{
+  "bds": {
+    "Decls": "7fdb3fb12fc1a94def63797ee52cd63552f939b7df199bcb22ef8a9991f9c06d",
+    "Exports": "78f20608156e91dbac348bc7404d5b84c560eeabfe4274938f291863b02cda5b",
+    "Hook": "c9c73cc267885d5b19954a17b9ba8fbfa0fca7284d631d424823e520207c5811",
+    "Queue": "a2e3721eb8761d68996d8949899bb93c3e22702804abafe5ceee8c7b3ee80404"
+  },
+  "executor": {
+    "Constants": "c520b0746d3dd3636407cbf8373bb6eb4197a70313e5fcd5ab4db65439bb614a",
+    "InteractiveSuppress": "f0a6d5d09338009e306ef420bf68d8823763737d9161164032c7874bfcd7ef8b",
+    "InteractiveVisible": "eb5a523f75c4d7db952a66988af1e241f1193438156a93e995e5cdf495a25f40",
+    "InventoryFind": "b5f5f7a8ba6baf0b943ca4f83090b7e0511aa99bf6ea6e1b9d6e1976f5df8ce2",
+    "ItemFind": "c22f01aa3b53ba9e7f51c3964505cfad6417aa2975b69069f4ab34c55a8d2ab2",
+    "LifecycleStaging": "76492a2760d9762f050094b8aad2d58d7925a85a1362c89aceef92c047749cc1",
+    "NativeRoute": "6eb588a8ba191fe6b9dc84ebfc39e34c1e5e28fed1ff206aabadf7dbc279aa8e",
+    "NativeTrait": "4eadf0011e2be3a76e5d937f9fee14f700d081df7149c7eb645dc99482a4eb2d",
+    "Notify": "f4b663a817bc3204330bb777322f6078b9c7a08ad633fec01e9b676d8bb4d6f8",
+    "PackBlockPos": "4c933ebea0aa55e74f0ca28834d8802916059145ff59f1d8295d33ade833b0ee",
+    "PlannerCandidates": "94f1fa69a45d863794eca3df8678a4e7a9b36aeb4e37b19a4126a9aacf6630ec",
+    "PlannerResolve": "a445b294f4b386c6bf489dfdcf0d353479358e3554a5b4df4905eca795f9fd13",
+    "PlannerSelect": "e62a433884f318c5dd7eaee3e8434279828217e9ea55f8b92ada2fbb04013df3",
+    "PredictionMatches": "3b2511dc8482c866bfbb7ca966f754d6a7bc58a10f88401adfc78d7d164ef4c4",
+    "Raycast": "4ed3cf22ca52ad5feb36cdb9d542cd302de94c7e98ef593a9116e2374e0e7f5b",
+    "Resume": "71fff134a3240e98e74312bdc801b0f0787b01427628c3c8ee3e08a935222b40",
+    "Swap": "332d888dbd6d577f5ecf0b4a20b3c2970dc6fdc96494609d3aacf4fc51b367b8",
+    "TickEasyPlace": "841e11aafea352ea2049070636cf4ca9c14d9fc8a6720d4372d78b0f8ff3e745",
+    "TickRangePlace": "9edc5eb540e74f4e0dce6daa42a8b931fdcfb5fc7a8ce3df2c2a194c986a6d74"
+  },
+  "expiry_after": {
+    "status": "f7df4580a49d81ff3f2a9fe4f20f406b91e2d7162d7b386b1f52b96950300c6a"
+  },
+  "expiry_before": {
+    "status": "37d630256ea8d83ac732f8b6105da61253ee0e9df2d5d16d8bf26568cbae56ed"
+  },
+  "fast_executor": {
+    "opportunity": "62dfbcf75236a1f63c176fe8e6cdfe3339b4d2a3fa837e730a5652233f6481c2"
+  },
+  "fast_helper": {
+    "held": "57c28a666bab39c87695dad1adb3dcebe815cb5931c21b0ef8118598e77ba808",
+    "route": "a95f9cb7f219c90a6c366f9547a89cc408d82269f03a7bfa7c0c7d9875ad22bb"
+  },
+  "identity": {
+    "BlockIdentity": "e01bfdbc6076345fa79ad53c8b88abb1fc9aff6ce6f50b0ff703ed955adbbe23"
+  },
+  "local_rotation": {
+    "body": "8cc6beed63fca8efb4f00b0375e806ed0e2468dff87472ecfef4692c471c54fc"
+  },
+  "native_context": {
+    "body": "94ee58b258a4281b14c894bc26d9d25f3e9642db949036a07b5386f0357d07f7"
+  },
+  "start_build": {
+    "StartBuildRegion": "ad1ccf45dce804225785edd9eb4add55f75ab5718b59f60dcfe10f68433ddd33"
+  }
+}

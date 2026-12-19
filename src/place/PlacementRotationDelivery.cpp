@@ -114,6 +114,13 @@ std::optional<PendingRotation> pending;
 std::optional<PendingNativeBuild> pendingNative;
 NativeBuildOwner nativeBuildOwner; // guarded by pendingMutex
 std::atomic_bool available{};
+std::thread::id deliveryThread; // guarded by pendingMutex; set by install on the client thread
+
+bool onDeliveryThread() noexcept {
+    std::lock_guard lock(pendingMutex);
+    return available.load(std::memory_order_acquire)
+        && deliveryThread==std::this_thread::get_id();
+}
 
 // Only the real AuthInput stream is borrowed. Do not set LocalPlayer's pose,
 // synthesize input ticks, change movement vectors, or send a second action.
@@ -917,9 +924,10 @@ extern "C" __declspec(dllexport)
 std::uint32_t lholo_flexible_placement_v1_get_status() noexcept {
     auto const& state = lholo::place::detail::PlacementState::getInstance();
     std::uint32_t result{};
-    if (state.enabled()) result |= lholo::flexible_placement_abi::EasyPlaceOwnsPlacement;
+    if (state.enabled() && !state.easyMultiMode()) result |= lholo::flexible_placement_abi::EasyPlaceOwnsPlacement;
     if (state.manualMode()) result |= lholo::flexible_placement_abi::ManualOwnsPlacement;
     if (state.rangeEnabled()) result |= lholo::flexible_placement_abi::RangeOwnsPlacement;
+    if (state.easyMultiMode()) result |= lholo::flexible_placement_abi::ProPlaceOwnsPlacement;
     return result;
 }
 
@@ -939,11 +947,16 @@ lholo_flexible_placement_v2_get_status() noexcept {
     using namespace lholo::flexible_placement_abi;
     FlexiblePlacementStatusV2 result{};
     try {
-        if (!available.load(std::memory_order_acquire)) return result;
         auto const& state = PlacementState::getInstance();
-        if (state.enabled()) result.statusBits |= EasyPlaceOwnsPlacement;
+        // Ownership is independent of rotation-hook availability. Praxis must
+        // never mistake an enabled LHolo mode for Idle just because delivery
+        // is unavailable; the additional bit makes Praxis fail closed.
+        if (state.enabled() && !state.easyMultiMode()) result.statusBits |= EasyPlaceOwnsPlacement;
         if (state.manualMode()) result.statusBits |= ManualOwnsPlacement;
         if (state.rangeEnabled()) result.statusBits |= RangeOwnsPlacement;
+        if (state.easyMultiMode()) result.statusBits |= ProPlaceOwnsPlacement;
+        if (!available.load(std::memory_order_acquire))
+            result.statusBits |= RotationDeliveryUnavailable;
         std::lock_guard lock(pendingMutex);
         if (pending && pending->external
             && (GetTickCount64() >= pending->expires || pending->epoch != state.manualInputEpoch())) {
@@ -958,6 +971,8 @@ lholo_flexible_placement_v2_get_status() noexcept {
         }
     } catch (...) {
         result = {};
+        result.version = kVersion2;
+        result.statusBits = StatusUnknown;
     }
     return result;
 }
@@ -971,6 +986,7 @@ std::uint32_t lholo_flexible_placement_v2_queue(
         | RequestRotationMode | RequestOffsetMode | RequestAdjacentMode;
     constexpr auto modeFlags = RequestRotationMode | RequestOffsetMode | RequestAdjacentMode;
     try {
+        if (!onDeliveryThread()) return QueueRejected;
         if (request.version != kVersion2 || request.reserved != 0 || request.reserved2 != 0
             || (request.flags & ~knownFlags) != 0
             || (request.flags & (RequestGameplay | RequestFocused | RequestGuiClear | RequestModifiers))
@@ -1079,7 +1095,7 @@ bool queueRotationPlacement(LocalPlayer& player,BlockPos const& cell,std::int64_
     // Both angles must be validated before borrowing any native packet state.
     // Pitch is the Bedrock interaction pitch in [-90,90]; do not set camera,
     // body/head yaw or invent a second network tick.
-    if (!available.load(std::memory_order_acquire) || !tx
+    if (!onDeliveryThread() || !available.load(std::memory_order_acquire) || !tx
         || !std::isfinite(pitch) || !std::isfinite(yaw)
         || std::fabs(pitch)>90.F || slot<0 || slot>=9) return false;
     auto client=ll::service::getClientInstance();
@@ -1152,7 +1168,7 @@ bool rotationPlacementBusy(LocalPlayer const& player) noexcept {
 }
 
 bool queueNativeBuild(NativeBuildRequest request) noexcept {
-    if (!available.load(std::memory_order_acquire)
+    if (!onDeliveryThread() || !available.load(std::memory_order_acquire)
         || request.face>=6 || request.slot<0 || request.slot>=9
         || request.itemCount<=0
         || !std::isfinite(request.pitch) || !std::isfinite(request.yaw)
@@ -1210,7 +1226,7 @@ bool queueExternalRotationPlacement(LocalPlayer& player, BlockPos const& cell,
     std::unique_ptr<ComplexInventoryTransaction> tx, std::uint64_t ownerToken,
     std::uint64_t ownerEpoch, std::uint64_t worldGeneration, int dimension,
     std::uint32_t flags, float maxPickRange) {
-    if (!available.load(std::memory_order_acquire) || !tx
+    if (!onDeliveryThread() || !available.load(std::memory_order_acquire) || !tx
         || face >= 6 || slot < 0 || slot >= 9
         || !std::isfinite(pitch) || !std::isfinite(yaw)
         || std::fabs(pitch) > 90.F || !ownerToken || !ownerEpoch
@@ -1284,6 +1300,10 @@ bool installRotationDeliveryHook() {
     if (!installLocalPlacementRotationHook()) return false;
     auto const ok=RotationAuthInputHook::hook()==0;
     if (!ok) uninstallLocalPlacementRotationHook();
+    if(ok) {
+        std::lock_guard lock(pendingMutex);
+        deliveryThread=std::this_thread::get_id();
+    }
     available.store(ok,std::memory_order_release);return ok;
 }
 bool uninstallRotationDeliveryHook() {
@@ -1295,7 +1315,8 @@ bool uninstallRotationDeliveryHook() {
     // selective external cancellation API above is the only path that leaves
     // LHolo's own pending request untouched.
     { std::lock_guard lock(pendingMutex); pending.reset(); pendingNative.reset();
-      lastForwardedOrientation.clear(); nativeBuildOwner.cancelScheduled(); forcedSneakOwner.reset(); }
+      lastForwardedOrientation.clear(); nativeBuildOwner.cancelScheduled(); forcedSneakOwner.reset();
+      deliveryThread={}; }
     auto const sendRemoved=RotationAuthInputHook::unhook();
     auto const receiveRemoved=uninstallLocalPlacementRotationHook();
     return sendRemoved && receiveRemoved;

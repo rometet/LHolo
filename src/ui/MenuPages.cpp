@@ -1067,6 +1067,7 @@ void renderPlacementModeSelector(MenuModel& model, UiMetrics const& metrics) {
     if(ImGui::Combo("##BuildMode",&mode,labels,5)){
         model.manualPlace=mode==1;model.easyPlaceEnabled=mode==2;
         model.easyPlaceMultiEnabled=mode==3;model.rangeEnabled=mode==4;
+        model.placementModeDirty=true;
     }
         if (model.manualPlace || model.easyPlaceEnabled
             || model.easyPlaceMultiEnabled || model.rangeEnabled) {
@@ -1077,7 +1078,12 @@ void renderPlacementModeSelector(MenuModel& model, UiMetrics const& metrics) {
                     : model.easyPlaceEnabled
                         ? i18n::tr(i18n::TextKey::ModeEasy)
                         : i18n::tr(i18n::TextKey::ModeRange);
-            ImGui::TextWrapped(i18n::tr(i18n::TextKey::HintModeEnabled), mode);
+            if(model.placementModeActive)
+                ImGui::TextWrapped(i18n::tr(i18n::TextKey::HintModeEnabled), mode);
+            else
+                ImGui::TextDisabled("選択中のモードは現在停止しています。");
+            if (!model.placementStopReason.empty())
+                ImGui::TextWrapped("%s",model.placementStopReason.c_str());
             if (!model.hasLoadedStructure) {
                 ImGui::TextDisabled(
                     "%s", i18n::tr(i18n::TextKey::HintModeUnavailableNoStructure)

@@ -1,5 +1,6 @@
 #pragma once
 #include "structure/InventoryCountRules.h"
+#include "structure/InventoryCountJournal.h"
 #include "mc/deps/nbt/ByteTag.h"
 #include "mc/deps/nbt/CompoundTag.h"
 #include "mc/deps/nbt/CompoundTagVariant.h"
@@ -24,8 +25,6 @@
 #include <vector>
 
 namespace lholo::structure {
-using InventoryItemCounts = std::map<std::string, int>;
-
 inline std::optional<int> inventoryNumericTag(CompoundTag const& tag, std::string_view key) {
     if (!tag.contains(key)) return std::nullopt;
     auto const& value = tag.at(key);
@@ -60,12 +59,6 @@ inline InventoryItemsListLookup findInventoryItemsList(CompoundTag const& tag, i
     return {};
 }
 
-inline void addInventoryItemCount(InventoryItemCounts& counts, std::string const& id, int amount) {
-    if (id.empty() || amount <= 0) return;
-    auto& value = counts[id];
-    value = inventoryCountAfterStack(value, amount);
-}
-
 // Shared per-read state. The slot budget bounds total work across all 36
 // carried stacks; expandedStorageIds catches crafted or reused dynamic-container
 // ids so one container cannot be counted through a cyclic or duplicated chain.
@@ -73,7 +66,17 @@ struct InventoryReadContext {
     IContainerRegistryAccess* registry{};
     int                      remainingSlots{kInventoryNestedSlotBudget};
     std::vector<std::string> expandedStorageIds;
+    InventoryCountJournal    countJournal;
 };
+
+inline void addInventoryItemCount(
+    InventoryItemCounts& counts, std::string const& id, int amount,
+    InventoryReadContext& context
+) {
+    if (id.empty() || amount <= 0) return;
+    auto position = context.countJournal.record(counts, id);
+    position->second = inventoryCountAfterStack(position->second, amount);
+}
 
 // Returns false when a nested container could not be read completely. Callers
 // treat that as "availability unknown", never as zero owned items.
@@ -85,7 +88,10 @@ inline bool addInventoryStackRecursive(
     if(!stack.mItem.get() || stack.mCount==0)return false;
     auto const itemId = stack.getTypeName();
     if (itemId.empty()) return false;
-    addInventoryItemCount(counts, materialInventoryKey(itemId,stack.getAuxValue()), static_cast<int>(stack.mCount));
+    addInventoryItemCount(
+        counts, materialInventoryKey(itemId,stack.getAuxValue()),
+        static_cast<int>(stack.mCount), context
+    );
 
     if (isShulkerInventoryContainer(itemId)) {
         if (!stack.mUserData) return true;
@@ -97,7 +103,7 @@ inline bool addInventoryStackRecursive(
             return false;
         }
         ShulkerInventorySlotState slots{};
-        auto next = counts;
+        InventoryCountSavepoint transaction(counts, context.countJournal);
         for (auto const& wrapped : *lookup.items) {
             if (!wrapped || wrapped->getId() != Tag::Compound) return false;
             auto const& entry = static_cast<CompoundTag const&>(*wrapped);
@@ -108,11 +114,11 @@ inline bool addInventoryStackRecursive(
             if (!claimShulkerInventorySlot(slots, slot, amount)) return false;
             auto item = ItemStack::fromTag(entry);
             if (item.isNull() || static_cast<int>(item.mCount) != amount
-                || !addInventoryStackRecursive(next, item, context, depth + 1)) {
+                || !addInventoryStackRecursive(counts, item, context, depth + 1)) {
                 return false;
             }
         }
-        counts.swap(next);
+        transaction.keep();
         return true;
     }
 
@@ -158,20 +164,20 @@ inline bool addInventoryStackRecursive(
                     return false;
                 }
                 context.expandedStorageIds.push_back(id);
-                auto next = counts;
+                InventoryCountSavepoint transaction(counts, context.countJournal);
                 bool complete = true;
                 std::size_t occupied{};
                 for (int slot = 0; slot < size; ++slot) {
                     auto const& item = container->getItem(slot);
                     if (!item.isNull()) ++occupied;
-                    if (!addInventoryStackRecursive(next, item, context, depth + 1)) {
+                    if (!addInventoryStackRecursive(counts, item, context, depth + 1)) {
                         complete = false;
                         break;
                     }
                 }
                 if (!complete) return false;
                 if (occupied == 0 && contentItems && !contentItems->empty()) return false;
-                counts.swap(next);
+                transaction.keep();
                 return true;
             }
         }
@@ -187,7 +193,7 @@ inline bool addInventoryStackRecursive(
         return false;
     }
     std::array<bool, 64> slots{};
-    auto next = counts;
+    InventoryCountSavepoint transaction(counts, context.countJournal);
     for (auto const& wrapped : *contentItems) {
         if (!wrapped || wrapped->getId() != Tag::Compound) return false;
         auto const& entry = static_cast<CompoundTag const&>(*wrapped);
@@ -196,7 +202,7 @@ inline bool addInventoryStackRecursive(
         if (amount <= 0 || amount > 127) return false;
         auto item = ItemStack::fromTag(entry);
         if (item.isNull() || static_cast<int>(item.mCount) != amount
-            || !addInventoryStackRecursive(next, item, context, depth + 1)) {
+            || !addInventoryStackRecursive(counts, item, context, depth + 1)) {
             return false;
         }
         // The saved format includes Slot. Validate it when present; older or
@@ -207,7 +213,7 @@ inline bool addInventoryStackRecursive(
             if (!claimInventorySlot(slots, *slot, amount)) return false;
         }
     }
-    counts.swap(next);
+    transaction.keep();
     return true;
 }
 
@@ -216,9 +222,9 @@ inline void addInventoryStack(
     InventoryReadContext& context, bool* complete
 ) {
     try {
-        auto staged = counts;
-        if (addInventoryStackRecursive(staged, stack, context, 0)) {
-            counts.swap(staged);
+        InventoryCountSavepoint transaction(counts, context.countJournal);
+        if (addInventoryStackRecursive(counts, stack, context, 0)) {
+            transaction.commit();
         } else if (complete) {
             *complete = false;
         }

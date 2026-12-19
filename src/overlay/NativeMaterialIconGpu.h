@@ -10,6 +10,17 @@
 #include <cstdlib>
 
 namespace lholo::overlay {
+// finish() may retire the readback before the mapping leaves scope.
+struct NativeIconUnmap {
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
+    NativeIconUnmap(ID3D11DeviceContext* ctx, Microsoft::WRL::ComPtr<ID3D11Texture2D> const& tex)
+        : context(ctx),texture(tex) {}
+    NativeIconUnmap(NativeIconUnmap const&)=delete;
+    NativeIconUnmap& operator=(NativeIconUnmap const&)=delete;
+    ~NativeIconUnmap(){context->Unmap(texture.Get(),0);}
+};
+
 class NativeMaterialIconGpu {
     using Key=ui::native_icons::Key;
     using Batch=ui::native_icons::Batch;
@@ -46,6 +57,7 @@ class NativeMaterialIconGpu {
         auto hr=context->Map(r.texture.Get(),0,D3D11_MAP_READ,D3D11_MAP_FLAG_DO_NOT_WAIT,&mapped);
         if(hr==DXGI_ERROR_WAS_STILL_DRAWING)return;
         if(FAILED(hr)){finish(true);return;}
+        NativeIconUnmap unmap{context,r.texture};
         auto const* base=static_cast<std::uint8_t const*>(mapped.pData);
         auto pixel=[&](unsigned x,unsigned y){return base+std::size_t(y)*mapped.RowPitch+x*4;};
         bool valid=base && mapped.RowPitch>=r.batch.captureWidth()*4 &&
@@ -70,7 +82,6 @@ class NativeMaterialIconGpu {
                 useful[i]=differing>=16;
             }
         }
-        context->Unmap(r.texture.Get(),0);
         if(!valid){finish(true);return;}
         for(std::size_t i=0;i<r.batch.keys.size();++i){
             Com<ID3D11ShaderResourceView> view;

@@ -49,7 +49,8 @@ ProjectionInvalidationResult reconcileProjectionInvalidation(
     if (state.blockToSection.size() < blockCount
         || state.correctionStates.size() < blockCount
         || state.progressCorrect.size() < blockCount
-        || state.progressMaterialTypePresent.size() < blockCount) {
+        || !state.progressMaterialTypePresent
+        || state.progressMaterialTypePresent->size() < blockCount) {
         return result;
     }
 
@@ -251,7 +252,7 @@ ProjectionInvalidationResult reconcileProjectionInvalidation(
         // transform/origin; the old mask is not a valid baseline in between.
         state.progressMaterialBaselineValid = false;
         // A new world coordinate must never retain an observation from the old one.
-        std::fill(state.progressMaterialTypePresent.begin(), state.progressMaterialTypePresent.end(), 0);
+        state.progressMaterialTypePresent = std::make_shared<MaterialPresence>(state.progressMaterialTypePresent->size());
         ++state.progressRevision;
         resetMaterialProgressHistory(state.progressMaterialChanges, state.progressMaterialHistoryBaseRevision, state.progressRevision);
     }
@@ -298,8 +299,7 @@ ProjectionInvalidationResult reconcileProjectionInvalidation(
         for (auto& mesh : state.blockEntityPlaceholderSectionMeshes) mesh.reset();
         state.structureBoundsMesh.reset();
         std::fill(state.progressCorrect.begin(), state.progressCorrect.end(), 0);
-        std::fill(state.progressMaterialTypePresent.begin(),
-            state.progressMaterialTypePresent.end(), 0);
+        state.progressMaterialTypePresent = std::make_shared<MaterialPresence>(state.progressMaterialTypePresent->size());
         ++state.progressRevision;
         resetMaterialProgressHistory(
             state.progressMaterialChanges, state.progressMaterialHistoryBaseRevision,

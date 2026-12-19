@@ -2,6 +2,7 @@
 // Only Bedrock and plugin services are doubles. No scripted hit sequence.
 #include "place/FastPlacementSession.h"
 #include "place/NativeBuildRouting.h"
+#include "block/BlockPlacementRules.h"
 #include <map>
 #include <string>
 #include <cstdio>
@@ -32,11 +33,12 @@ BlockPos neighborOf(BlockPos a,uchar f) {
     return a;
 }
 auto packBlockPos(BlockPos a) {return int64_t(a.x)*1000000+a.y*1000+a.z;}
-struct Block {
+class Block { public:
     unsigned mNetworkId{};
     std::string_view name{"minecraft:air"};
     bool slab{};
     bool mLiquid{};
+    int facingDirection{3};
     auto const& getMaterial() const{return *this;}
     bool canBeBuiltOver(Block const&,auto&,BlockPos,Block const&) const {return name=="minecraft:grass";}
     bool isAir() const{return !mNetworkId;}
@@ -49,12 +51,7 @@ Block air,stone{1,"minecraft:stone"},glass{2,"minecraft:glass"},pane{3,"minecraf
     fence{4,"minecraft:oak_fence"},slab{5,"minecraft:stone_slab",true},logBlock{6,"minecraft:oak_log"};
 Block grass{7,"minecraft:grass"},full{8,"minecraft:double_stone_slab",true},
     upper{9,"minecraft:stone_slab",true},vertical{10,"minecraft:oak_log"},chest{11,"minecraft:chest"},
-    facing{12,"minecraft:furnace"};
-Block const& Block::getPlacementBlock(LocalPlayer&,BlockPos,uchar face,Vec3 hit,int) const {
-    if (name==::slab.name) return face==0 || (face>1 && hit.y>.5f) ? upper : ::slab;
-    if (name==logBlock.name) return face<2 ? vertical:logBlock;
-    return *this;
-}
+    facing{12,"minecraft:furnace"},litFacing{13,"minecraft:lit_furnace"};
 struct Item {
     Block b{};
     int count{};
@@ -135,22 +132,38 @@ class LocalPlayer { public:
         return {};
     }
 };
+Block const& Block::getPlacementBlock(LocalPlayer& player,BlockPos,uchar face,Vec3 hit,int) const {
+    if (name==::slab.name) return face==0 || (face>1 && hit.y>.5f) ? upper : ::slab;
+    if (name==logBlock.name) return face<2 ? vertical:logBlock;
+    if (name==facing.name) {
+        static Block result;
+        result=*this;
+        result.facingDirection=player.getRotation().y==90 ? 2:3;
+        return result;
+    }
+    return *this;
+}
 namespace lholo::place::fast {
 
 
 }
 struct State {
-    bool gui{},hidden{},mode{true},pending{};
+    bool gui{},hidden{},mode{true},pending{},showName{true};
     fast::U64 epoch{1};
     fast::U64 placementSessionEpoch(){return epoch;}
     bool easyMultiMode(){return mode;}
     bool enabled(){return true;}
     bool pendingInventorySwap(){return pending;}
     bool autoPlacementSuppressed(int64_t,int){return false;}
+    std::map<int64_t,fast::U64> recent;
+    fast::U64 now{};
+    bool recentPlacementActive(int64_t cell,fast::U64 time){
+        auto it=recent.find(cell);return it!=recent.end() && time<it->second;
+    }
     void recordLocalPlacement(int64_t,int,fast::U64){}
 } state;
 State& placementState(){return state;}
-int GetTickCount64(){return 0;}
+int GetTickCount64(){return static_cast<int>(state.now);}
 namespace projection {
 struct Ghost {Block* block;bool missing;};
 Ghost queryProjection(LocalPlayer& p,BlockPos a){
@@ -158,7 +171,10 @@ Ghost queryProjection(LocalPlayer& p,BlockPos a){
     auto& b=p.world.ghost[a];return {&b,!b.isAir() && p.world.getBlock(a).isAir()};
 }
 }
-namespace structure {bool isGuiVisible(){return state.gui;}}
+namespace structure {
+bool isGuiVisible(){return state.gui;}
+bool shouldShowProjectedBlockName(){return state.showName;}
+}
 namespace telemetry {enum class Event {NativeLocalConfirm};void count(Event){}}
 namespace ll::service {
 struct Client {
@@ -171,12 +187,20 @@ struct Client {
 } client;
 Client* getClientInstance(){return &client;}
 }
-void updateAimedProjectedBlockName(Block const*){}
-bool placementPredictionMatches(Block const&,Block const&){return false;}
+Block const* aimedBlock{};
+void updateAimedProjectedBlockName(Block const* block){aimedBlock=block;}
+bool placementPredictionMatches(Block const& predicted,Block const& ghost){
+    if(predicted.getTypeName()==ghost.getTypeName())return false;
+    return lholo::block::placeableBaseName(predicted.getTypeName())
+        ==lholo::block::placeableBaseName(ghost.getTypeName());
+}
 std::string serializedState(Block const& b,char const* key){
     if (b.name==slab.name && std::string_view(key)=="minecraft:vertical_half")
         return b.mNetworkId==9?"top":"bottom";
-    if (b.name==facing.name && std::string_view(key)=="facing_direction") return "3";
+    if (b.name==facing.name && std::string_view(key)=="facing_direction")
+        return std::to_string(b.facingDirection);
+    if (b.name==logBlock.name && std::string_view(key)=="pillar_axis")
+        return b.mNetworkId==vertical.mNetworkId ? "y":"x";
     return {};
 }
 bool coverageConnection(std::string_view){return false;}
@@ -191,6 +215,10 @@ int swapCount(Item const& i){return i.count;}
 bool isNonBuildingHotbarItem(Item const& i){return i.protect;}
 auto stackBlock(Item const& i){return &i.b;}
 bool tryNativePredictedSwap(LocalPlayer& p,int src,int dst){
+    detail::native_inventory_swap::beginExchange(&p,
+        static_cast<std::uint64_t>(p.getRuntimeID()),placementState().placementSessionEpoch(),
+        detail::native_inventory_swap::inventorySync.load(std::memory_order_acquire),
+        src,dst,static_cast<int>(p.getDimensionId()));
     ++p.swaps; ++detail::fastSend->normals;
     std::swap(p.slots[src],p.slots[dst]);
     if (p.mutateReturn) ++p.slots[src].generation;
@@ -207,7 +235,6 @@ auto makeNativeBuildRequest(LocalPlayer&,ProjectionTarget const&,int,Item const&
     detail::NativeBuildRequest r{};r.itemCount=i.count;return r;
 }
 namespace lholo::place::detail {
-namespace native_inventory_swap {bool failed{};}
 bool isInteractivePlacementSupport(Block const& b){return b.name=="minecraft:chest";}
 bool isValidPlacementSupport(Region& r,BlockPos a,Block const&){return !r.getBlock(a).isAir();}
 bool nativeBuildBusy(LocalPlayer&){return false;}
@@ -255,9 +282,11 @@ struct Scene {
     int originals{};
     Scene(Vec3 dir={1,0,0}) {
         fastSession={};
+        detail::native_inventory_swap::resetFailed();
         fast::hooksReady=true;
         ll::service::client.latest={};
         state={};
+        aimedBlock=nullptr;
         fast::retain=false;
         fast::restriction=0;
         fast::building=true; ++fast::presses;
@@ -285,6 +314,42 @@ struct Scene {
 };
 #include "FastPreparationChecks.h"
 void checkParity(){
+    { Scene a;CHECK(fastMatches(litFacing,facing));CHECK(!fastMatches(litFacing,stone));
+      fast::FirstClick first{};
+      for(std::size_t i=0;i<fast::retainedDirectionStateKeys.size();++i) {
+        auto const key=fast::retainedDirectionStateKeys[i];
+        if(key=="weirdo_direction")first.directionStates[i]="2";
+        if(key=="upside_down_bit")first.directionStates[i]="1";
+      }
+      auto direction=[&](char const* key)->std::string {
+        if(std::string_view(key)=="weirdo_direction")return "2";
+        if(std::string_view(key)=="upside_down_bit")return "1";
+        return {};
+      };
+      CHECK(fast::retainedDirectionStatesMatch(first,direction));
+      for(std::size_t i=0;i<fast::retainedDirectionStateKeys.size();++i) {
+        auto const saved=first.directionStates[i];
+        first.directionStates[i]=saved+"-mismatch";
+        CHECK(!fast::retainedDirectionStatesMatch(first,direction));
+        first.directionStates[i]=saved;
+        CHECK(fast::retainedDirectionStatesMatch(first,direction));
+      }
+      fast::Stop reason{};
+      auto target=fastPick(a.p,a.p.getEyePos(),a.p.reach,reason,nullptr,{});
+      CHECK(target.has_value());
+      if(target) {
+        target->plan.block=&litFacing;a.p.slots[0]={facing,12};
+        CHECK(fastPredict(a.p,*target,0,{}));
+        target->plan.block=&stone;
+        state.recent[target->key]=100;state.now=50;
+        CHECK(!fastPick(a.p,a.p.getEyePos(),a.p.reach,reason,nullptr,{}));
+        CHECK(fastPick(a.p,a.p.getEyePos(),a.p.reach,reason,nullptr,{},true).has_value());
+        state.now=100;
+        CHECK(fastPick(a.p,a.p.getEyePos(),a.p.reach,reason,nullptr,{}).has_value());
+      }
+    }
+    { Scene a;a.p.rejectAt=1;a.start();CHECK(aimedBlock && aimedBlock->getTypeName()==stone.getTypeName());
+      a.p.world.ghost.clear();runFastPlacement(a.p);CHECK(aimedBlock==nullptr); }
     { Scene a;a.p.slots[0].count=1;a.p.slots[11]={stone,5};
       a.start();CHECK(a.p.uses==6 && a.p.swaps==1 && a.p.equips==1 && !a.p.slots[0].count); }
     { Scene a;for (int i=0;i<9;++i)a.p.slots[i]={stone,6,false,100+i};
@@ -299,6 +364,12 @@ void checkParity(){
             CHECK(detail::native_inventory_swap::failed);
             runFastPlacement(a.p);CHECK(!a.p.uses);
             ++fast::inventorySync;runFastPlacement(a.p);
+            CHECK(detail::native_inventory_swap::failed && !a.p.uses);
+            detail::native_inventory_swap::InventoryOwner owner{&a.p,
+                static_cast<std::uint64_t>(a.p.getRuntimeID()),placementState().placementSessionEpoch(),
+                static_cast<int>(a.p.getDimensionId())};
+            detail::native_inventory_swap::reconcileFailed(owner,owner,36,36,[](int){return true;});
+            runFastPlacement(a.p);
             CHECK(!detail::native_inventory_swap::failed && a.p.uses==6 && a.p.swaps==1);
         }
     }

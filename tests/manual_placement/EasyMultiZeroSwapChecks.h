@@ -9,7 +9,7 @@ inline void runEasyMultiZeroSwapChecks(Player& player) {
     int const before=checks, previousFailures=failures;
     auto setup=[&](int cap) {
         reset(player);
-        detail::native_inventory_swap::failed=false;
+        detail::native_inventory_swap::resetFailed();
         detail::native_inventory_swap::normalSends=0;
         fixtureNativeSwapAttempts=0;
         fixtureNativeSwapSlots.clear();

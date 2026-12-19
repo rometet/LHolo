@@ -43,6 +43,8 @@
 #include "i18n/Translator.h"
 #include "input/ViewMoveBasis.h"
 #include "place/PlacementState.h"
+#include "place/PlacementAvailabilityPolicy.h"
+#include "place/NativeInventorySwap.h"
 #include "place/EasyPlaceBurstPolicy.h"
 #include "place/FloorBandGeometry.h"
 #include "projection/core/ProjectionLiquidCompatColor.h"
@@ -85,7 +87,11 @@
 #include "io/MaterialJeExport.h"
 #include "structure/MaterialCountDelta.h"
 #include "structure/MaterialGrabRules.h"
+#include "structure/MaterialGrabTargetPolicy.h"
 #include "structure/InventoryCountRules.h"
+#include "structure/InventoryCountJournal.h"
+#include "structure/MaterialLedger.h"
+#include "structure/MaterialLedgerWorker.h"
 #include "ui/VerifierHudConsistency.h"
 #include "structure/LoadIntent.h"
 #include "structure/capture/CaptureBounds.h"
@@ -562,6 +568,85 @@ void testSingleTaskWorker() {
     LHOLO_CHECK(pending.submit([&]() noexcept { ++calls; }));
     pending.stop();
     LHOLO_CHECK(calls.load() == 2);
+}
+
+void testPersistentResultWorker() {
+    using lholo::structure::detail::PersistentResultWorker;
+    PersistentResultWorker<int> worker;
+    std::atomic_bool started{}, release{};
+    std::thread::id first, second;
+    LHOLO_CHECK(worker.submit([&] {
+        first = std::this_thread::get_id();
+        started.store(true, std::memory_order_release);
+        started.notify_all();
+        release.wait(false, std::memory_order_acquire);
+        return 11;
+    }));
+    started.wait(false, std::memory_order_acquire);
+    LHOLO_CHECK(!worker.submit([] { return 100; }));
+    release.store(true, std::memory_order_release);
+    release.notify_all();
+    while (worker.busy()) std::this_thread::yield();
+    LHOLO_CHECK(!worker.submit([] { return 99; }));
+    auto firstResult = worker.poll();
+    LHOLO_CHECK(firstResult && *firstResult == 11);
+
+    LHOLO_CHECK(worker.submit([&] { second = std::this_thread::get_id(); return 12; }));
+    while (worker.busy()) std::this_thread::yield();
+    auto secondResult = worker.poll();
+    LHOLO_CHECK(secondResult && *secondResult == 12);
+    LHOLO_CHECK(first == second && first != std::this_thread::get_id());
+
+    LHOLO_CHECK(worker.submit([]() -> int { throw std::runtime_error("ledger failure"); }));
+    while (worker.busy()) std::this_thread::yield();
+    LHOLO_CHECK(!worker.submit([] { return 99; }));
+    LHOLO_CHECK(worker.consumeFailed());
+    LHOLO_CHECK(!worker.poll());
+    LHOLO_CHECK(worker.submit([] { return 13; }));
+    while (worker.busy()) std::this_thread::yield();
+    auto recovered = worker.poll();
+    LHOLO_CHECK(recovered && *recovered == 13 && !worker.consumeFailed());
+
+    lholo::projection::MaterialPresence mask(4097);
+    mask.set(4096,3);
+    auto captured=mask;
+    mask.set(4096,1);
+    mask.set(0,2);
+    LHOLO_CHECK(captured.at(0)==0 && captured.flatten().back()==3);
+    LHOLO_CHECK(mask.at(0)==2 && mask.flatten().back()==1);
+    namespace material = lholo::structure::detail::material;
+    auto current = std::make_shared<material::Palette>();
+    auto stale = std::make_shared<material::Palette>();
+    material::Ledger ledger;
+    ledger.live=true;
+    auto key=ledger.key;
+    LHOLO_CHECK(material::currentProgress(ledger,key));
+    ++key.progressRevision;
+    LHOLO_CHECK(!material::currentProgress(ledger,key));
+    LHOLO_CHECK(material::sameScope(ledger.key,key));
+    ledger.palette = stale;
+    LHOLO_CHECK(!material::currentLedgerResult(ledger, current));
+    ledger.palette = current;
+    LHOLO_CHECK(material::currentLedgerResult(ledger, current));
+
+    PersistentResultWorker<int> draining;
+    std::atomic_bool drainStarted{}, drainRelease{}, drainStopped{};
+    std::atomic_int calls{};
+    LHOLO_CHECK(draining.submit([&] {
+        drainStarted.store(true, std::memory_order_release);
+        drainStarted.notify_all();
+        drainRelease.wait(false, std::memory_order_acquire);
+        ++calls;
+        return 99;
+    }));
+    drainStarted.wait(false, std::memory_order_acquire);
+    std::thread stopper([&] { draining.stop(); drainStopped = true; });
+    LHOLO_CHECK(!drainStopped.load());
+    drainRelease.store(true, std::memory_order_release);
+    drainRelease.notify_all();
+    stopper.join();
+    LHOLO_CHECK(drainStopped.load() && calls.load() == 1);
+    LHOLO_CHECK(!draining.busy() && !draining.poll());
 }
 
 void testWorkerTaskBoundary() {
@@ -1709,7 +1794,38 @@ void testSettingsStore() {
     LHOLO_CHECK(rejectedParse);
     LHOLO_CHECK(preserved.lastStructurePath == settings.lastStructurePath);
     LHOLO_CHECK(preserved.language == settings.language && preserved.uiScale == settings.uiScale);
+    LHOLO_CHECK(lholo::settings::settingsLoadStatus()
+        == lholo::settings::SettingsLoadStatus::Invalid);
+    auto const malformedBytes = readBytes(path);
+    bool rejectedOverwrite{};
+    try { lholo::settings::saveSettingsFile(path, settings); }
+    catch (...) { rejectedOverwrite = true; }
+    LHOLO_CHECK(rejectedOverwrite);
+    LHOLO_CHECK(readBytes(path) == malformedBytes);
 
+    // A future schema is rejected before applying any field and is equally
+    // protected from an automatic shutdown/menu save.
+    {
+        std::ofstream future(path, std::ios::trunc);
+        future << "{\"version\":" << (lholo::settings::kSettingsSchemaVersion + 1)
+               << ",\"lastStructurePath\":\"future\"}";
+    }
+    auto const futureBytes = readBytes(path);
+    bool rejectedFuture{};
+    try { (void)lholo::settings::loadSettingsFile(path, preserved); }
+    catch (...) { rejectedFuture = true; }
+    LHOLO_CHECK(rejectedFuture);
+    LHOLO_CHECK(lholo::settings::settingsLoadStatus()
+        == lholo::settings::SettingsLoadStatus::UnsupportedVersion);
+    LHOLO_CHECK(preserved.lastStructurePath == settings.lastStructurePath);
+    rejectedOverwrite = false;
+    try { lholo::settings::saveSettingsFile(path, settings); }
+    catch (...) { rejectedOverwrite = true; }
+    LHOLO_CHECK(rejectedOverwrite);
+    LHOLO_CHECK(readBytes(path) == futureBytes);
+
+    // Recovery is explicit; it is not inferred from elapsed time or a save.
+    lholo::settings::approveSettingsRecoveryAfterLoadFailure();
     lholo::settings::saveSettingsFile(path, settings);
     auto const locked = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ,
         nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -1722,6 +1838,33 @@ void testSettingsStore() {
         CloseHandle(locked);
         LHOLO_CHECK(readBytes(path) == original);
     }
+
+    // An unreadable config blocks only that path. An unrelated destination
+    // remains writable, and recovery is explicit for the failed path.
+    auto unreadablePath = path;
+    unreadablePath += L".unreadable-directory";
+    std::filesystem::remove_all(unreadablePath, error);
+    LHOLO_CHECK(std::filesystem::create_directory(unreadablePath, error));
+    bool rejectedUnreadable{};
+    try { (void)lholo::settings::loadSettingsFile(unreadablePath, preserved); }
+    catch (...) { rejectedUnreadable = true; }
+    LHOLO_CHECK(rejectedUnreadable);
+    LHOLO_CHECK(lholo::settings::settingsLoadStatus()
+        == lholo::settings::SettingsLoadStatus::Unreadable);
+    rejectedOverwrite = false;
+    try { lholo::settings::saveSettingsFile(unreadablePath, settings); }
+    catch (...) { rejectedOverwrite = true; }
+    LHOLO_CHECK(rejectedOverwrite);
+    auto unrelatedPath = path;
+    unrelatedPath += L".unrelated";
+    bool savedUnrelated{};
+    try { lholo::settings::saveSettingsFile(unrelatedPath, settings); savedUnrelated = true; }
+    catch (...) {}
+    LHOLO_CHECK(savedUnrelated);
+    std::filesystem::remove(unrelatedPath, error);
+    LHOLO_CHECK(readBytes(path) == original);
+    std::filesystem::remove_all(unreadablePath, error);
+    lholo::settings::approveSettingsRecoveryAfterLoadFailure();
 
     wchar_t relativePath[MAX_PATH]{};
     auto const currentDirectory = std::filesystem::current_path();
@@ -2117,7 +2260,12 @@ void testPlacementState() {
     LHOLO_CHECK(state.recentPlacementActive(recentCell,1001));
     state.observePlacementTick(21);
     LHOLO_CHECK(!state.recentPlacementActive(recentCell,1050));
-    LHOLO_CHECK(state.consumeLocalPlacementRollback(recentCell,1040,1050));
+    LHOLO_CHECK(state.handleProjectionBreak(recentCell,1040,1050,false,10));
+    LHOLO_CHECK(!state.autoPlacementSuppressed(recentCell,1050));
+    LHOLO_CHECK(!state.handleProjectionBreak(recentCell+1,1040,1050,true,10));
+    LHOLO_CHECK(state.autoPlacementSuppressed(recentCell+1,11039));
+    LHOLO_CHECK(!state.autoPlacementSuppressed(recentCell+1,11040));
+    LHOLO_CHECK(!state.autoPlacementSuppressionsActive(11040));
     LHOLO_CHECK(!state.recentPlacementActive(recentCell,1050));
     state.recordRecentPlacement(recentCell,1050,1550);
     state.recordLocalPlacement(recentCell,1050,21);
@@ -2126,6 +2274,33 @@ void testPlacementState() {
     LHOLO_CHECK(state.recentPlacementActive(recentCell,1249));
     LHOLO_CHECK(!state.recentPlacementActive(recentCell,1250));
     LHOLO_CHECK(!state.consumeLocalPlacementRollback(recentCell,1090,1250));
+    state.recordLocalPlacement(recentCell,1100,22);
+    state.observePlacementTick(23);
+    LHOLO_CHECK(state.consumeLocalPlacementRollback(recentCell,1150,1160));
+    LHOLO_CHECK(state.recentPlacementActive(recentCell,1659));
+    LHOLO_CHECK(!state.recentPlacementActive(recentCell,1660));
+
+    // The 0/150/500 ms escalation is per cell. Independent cells must each
+    // build their own history rather than inheriting another cell's failures.
+    for(int failureCount=1;failureCount<=3;++failureCount) {
+        auto const cell=recentCell+0x1000+failureCount;
+        std::uint64_t at=3000;
+        for(int index=0;index<failureCount;++index) {
+            auto const tick=40+index*2;
+            state.recordLocalPlacement(cell,at,static_cast<std::uint64_t>(tick));
+            state.observePlacementTick(static_cast<std::uint64_t>(tick+1));
+            LHOLO_CHECK(state.consumeLocalPlacementRollback(cell,at+10,at+20));
+            at+=100;
+        }
+        auto const now=at-80; // Timestamp of the final consume call above.
+        auto const delay=failureCount==1?0u:failureCount==2?150u:500u;
+        if(delay==0) {
+            LHOLO_CHECK(!state.recentPlacementActive(cell,now));
+        } else {
+            LHOLO_CHECK(state.recentPlacementActive(cell,now+delay-1));
+            LHOLO_CHECK(!state.recentPlacementActive(cell,now+delay));
+        }
+    }
 
     constexpr std::int64_t suppressedCell = 0x23456789ALL;
     LHOLO_CHECK(!state.autoPlacementSuppressionsActive(100));
@@ -2327,6 +2502,21 @@ void testPlacementState() {
     LHOLO_CHECK(state.placementMode() == lholo::place::PlacementMode::Manual);
     LHOLO_CHECK(state.setPlacementMode(lholo::place::PlacementMode::Off));
     state.resetWorldSession();
+
+    // Hook availability controls only the effective route. Hotkeys still
+    // update and cancel the remembered intent while that route is stopped.
+    (void)state.setPlacementMode(lholo::place::PlacementMode::Easy,false);
+    LHOLO_CHECK(state.desiredMode()==lholo::place::PlacementMode::Easy);
+    LHOLO_CHECK(state.placementMode()==lholo::place::PlacementMode::Off);
+    toggled=state.toggleMode(lholo::place::PlacementMode::Range,false);
+    LHOLO_CHECK(toggled && *toggled==lholo::place::PlacementMode::Range);
+    LHOLO_CHECK(state.desiredMode()==lholo::place::PlacementMode::Range);
+    LHOLO_CHECK(state.placementMode()==lholo::place::PlacementMode::Off);
+    toggled=state.toggleMode(lholo::place::PlacementMode::Range,false);
+    LHOLO_CHECK(toggled && *toggled==lholo::place::PlacementMode::Off);
+    LHOLO_CHECK(state.desiredMode()==lholo::place::PlacementMode::Off);
+    LHOLO_CHECK(state.restoreDesiredMode(false)==false);
+    LHOLO_CHECK(state.placementMode()==lholo::place::PlacementMode::Off);
 
     state.setRadius(4);
     state.setAutoPlacementBreakCooldownSeconds(10);
@@ -2739,6 +2929,46 @@ void testMaterialAndVerifierHudConsistency() {
     LHOLO_CHECK(!claimInventorySlot(storageSlots, 0, 0));
     LHOLO_CHECK(!claimInventorySlot(storageSlots, 1, 128));
 
+    InventoryItemCounts journalCounts{{"existing", 5}};
+    InventoryCountJournal countJournal;
+    {
+        InventoryCountSavepoint outer(journalCounts, countJournal);
+        countJournal.record(journalCounts, "existing")->second = 8;
+        countJournal.record(journalCounts, "added")->second = 3;
+        {
+            InventoryCountSavepoint nested(journalCounts, countJournal);
+            countJournal.record(journalCounts, "existing")->second = 10;
+            countJournal.record(journalCounts, "nestedOnly")->second = 7;
+        }
+        LHOLO_CHECK(journalCounts.at("existing") == 8);
+        LHOLO_CHECK(journalCounts.at("added") == 3);
+        LHOLO_CHECK(!journalCounts.contains("nestedOnly"));
+        outer.commit();
+    }
+    LHOLO_CHECK(journalCounts.at("existing") == 8 && journalCounts.at("added") == 3);
+    LHOLO_CHECK(countJournal.savepoint() == 0);
+    {
+        InventoryCountSavepoint outer(journalCounts, countJournal);
+        countJournal.record(journalCounts, "existing")->second = 12;
+        countJournal.record(journalCounts, "later")->second = 4;
+        {
+            InventoryCountSavepoint nested(journalCounts, countJournal);
+            countJournal.record(journalCounts, "added")->second = 9;
+            nested.keep();
+        }
+    }
+    LHOLO_CHECK(journalCounts.at("existing") == 8 && journalCounts.at("added") == 3);
+    LHOLO_CHECK(!journalCounts.contains("later"));
+    try {
+        InventoryCountSavepoint transaction(journalCounts, countJournal);
+        countJournal.record(journalCounts, "existing")->second = 20;
+        countJournal.record(journalCounts, "exceptionKey")->second = 1;
+        throw 0;
+    } catch (int) {
+    }
+    LHOLO_CHECK(journalCounts.at("existing") == 8);
+    LHOLO_CHECK(!journalCounts.contains("exceptionKey"));
+
     MaterialCount sameTypeWrongState;
     sameTypeWrongState.add(4,VerificationState::WrongState);
     LHOLO_CHECK(sameTypeWrongState.total==4 && sameTypeWrongState.correct==0
@@ -2912,6 +3142,69 @@ void testMaterialDeltaLedger() {
     LHOLO_CHECK(lholo::structure::detail::computeGrabBudget(rows, inventory, false).empty());
     auto const budget = lholo::structure::detail::computeGrabBudget(rows, inventory, true);
     LHOLO_CHECK(budget.size() == 1 && budget.at("minecraft:stone") == 8);
+
+    using lholo::structure::detail::MaterialGrabBlockPos;
+    using lholo::structure::detail::MaterialGrabTarget;
+    using lholo::structure::detail::materialGrabTargetContains;
+    using lholo::structure::detail::materialGrabTargetMatches;
+    MaterialGrabTarget grabTarget{};
+    grabTarget.primary={10,64,-3};
+    using lholo::structure::detail::ChestPairInfo;
+    int firstChest{},secondChest{};
+    ChestPairInfo aChest{&firstChest,&secondChest,{11,64,-3},2,true};
+    ChestPairInfo bChest{&secondChest,&firstChest,grabTarget.primary,2,false};
+    auto buildGrab=[&]{return makeGrabTarget(grabTarget,[&](auto pos){
+        return pos==grabTarget.primary?aChest:bChest;
+    });};
+    grabTarget=buildGrab();
+    LHOLO_CHECK(grabTarget.hasDoubleChestPartner);
+    bChest.direction=0;
+    LHOLO_CHECK(!buildGrab().hasDoubleChestPartner);
+    bChest.direction=aChest.direction=1;
+    LHOLO_CHECK(!buildGrab().hasDoubleChestPartner);
+    bChest.direction=aChest.direction=2;
+    bChest.paired=nullptr;
+    LHOLO_CHECK(!buildGrab().hasDoubleChestPartner);
+    aChest.paired=nullptr;
+    LHOLO_CHECK(!buildGrab().hasDoubleChestPartner);
+    grabTarget.actorRuntimeId=42;
+    grabTarget.worldGeneration=7;
+    grabTarget.dimension=1;
+    LHOLO_CHECK(materialGrabTargetMatches(grabTarget,{10,64,-3},42,7,1));
+    LHOLO_CHECK(materialGrabTargetMatches(grabTarget,{11,64,-3},42,7,1));
+    LHOLO_CHECK(!materialGrabTargetMatches(grabTarget,{12,64,-3},42,7,1));
+    LHOLO_CHECK(!materialGrabTargetMatches(grabTarget,{10,64,-3},43,7,1));
+    LHOLO_CHECK(!materialGrabTargetMatches(grabTarget,{10,64,-3},42,8,1));
+    LHOLO_CHECK(!materialGrabTargetMatches(grabTarget,{10,64,-3},42,7,0));
+    grabTarget.hasDoubleChestPartner=false;
+    LHOLO_CHECK(!materialGrabTargetContains(grabTarget,{11,64,-3}));
+
+    using lholo::structure::detail::MaterialGrabOpenContext;
+    using lholo::structure::detail::MaterialGrabOpenDecision;
+    using lholo::structure::detail::decideMaterialGrabOpen;
+    MaterialGrabOpenContext open{true,true,true,true,true,true};
+    LHOLO_CHECK(decideMaterialGrabOpen(open)==MaterialGrabOpenDecision::Accept);
+    LHOLO_CHECK(decideMaterialGrabOpen({})==MaterialGrabOpenDecision::Ignore);
+    // A refused/delayed A leaves no armed request that can consume B.
+    open.targetMatches=false;
+    LHOLO_CHECK(decideMaterialGrabOpen(open)==MaterialGrabOpenDecision::Reject);
+    LHOLO_CHECK(decideMaterialGrabOpen({})==MaterialGrabOpenDecision::Ignore);
+    open={true,true,true,true,true,true};
+    open.chordPressed=false;
+    LHOLO_CHECK(decideMaterialGrabOpen(open)==MaterialGrabOpenDecision::Reject);
+    open={true,true,false,true,true,true};
+    LHOLO_CHECK(decideMaterialGrabOpen(open)==MaterialGrabOpenDecision::Reject);
+    open={true,true,true,false,true,true};
+    LHOLO_CHECK(decideMaterialGrabOpen(open)==MaterialGrabOpenDecision::Reject);
+    open={true,true,true,true,false,true};
+    LHOLO_CHECK(decideMaterialGrabOpen(open)==MaterialGrabOpenDecision::Reject);
+    // Double-chest partner coordinates are accepted only for the same owner.
+    grabTarget.hasDoubleChestPartner=true;
+    open={true,true,true,true,
+        materialGrabTargetMatches(grabTarget,{11,64,-3},42,7,1),true};
+    LHOLO_CHECK(decideMaterialGrabOpen(open)==MaterialGrabOpenDecision::Accept);
+    open.ownerMatches=materialGrabTargetMatches(grabTarget,{11,64,-3},42,7,0);
+    LHOLO_CHECK(decideMaterialGrabOpen(open)==MaterialGrabOpenDecision::Reject);
 
     lholo::structure::detail::MaterialHudSnapshot snapshot{};
     LHOLO_CHECK(snapshot.availabilityComplete);
@@ -3609,9 +3902,110 @@ int main() {
         LHOLO_CHECK(grid.candidatesNear(0,0,8).empty());
         LHOLO_CHECK(std::all_of(seen.begin(),seen.end(),[](auto c){return c==1;}));
     }
+    {
+        using namespace lholo::place;
+        PlacementHookState hooks{};
+        hooks.tick=hooks.manualStart=hooks.manualUseItem=hooks.manualStop=hooks.manualBuild=true;
+        hooks.trapdoorUse=hooks.rotation=hooks.continuation=hooks.update=true;
+        LHOLO_CHECK(placementStopReason(PlacementRoute::Easy,hooks)==PlacementStopReason::None);
+        LHOLO_CHECK(placementStopReason(PlacementRoute::Manual,hooks)==PlacementStopReason::None);
+        LHOLO_CHECK(placementStopReason(PlacementRoute::ProPlace,hooks)==PlacementStopReason::None);
+        hooks.rotation=false;
+        LHOLO_CHECK(placementStopReason(PlacementRoute::ProPlace,hooks)==PlacementStopReason::RotationHook);
+        LHOLO_CHECK(placementStopReason(PlacementRoute::Easy,hooks)==PlacementStopReason::None);
+        LHOLO_CHECK(placementStopReason(PlacementRoute::Manual,hooks)==PlacementStopReason::None);
+        hooks.trapdoorUse=false;
+        LHOLO_CHECK(placementStopReason(PlacementRoute::Easy,hooks)==PlacementStopReason::UseHook);
+        hooks.manualStart=false;
+        LHOLO_CHECK(placementStopReason(PlacementRoute::Manual,hooks)==PlacementStopReason::ManualHooks);
+        LHOLO_CHECK(placementStopReason(PlacementRoute::NativeInventorySwap,hooks,false)==PlacementStopReason::NativeSwap);
+        hooks.tick=false;
+        LHOLO_CHECK(placementStopReason(PlacementRoute::Range,hooks)==PlacementStopReason::TickHook);
+    }
+    {
+        using namespace lholo::place::detail::native_inventory_swap;
+        resetFailed();
+        inventorySync.store(41,std::memory_order_release);
+        beginExchange(reinterpret_cast<void const*>(0x1234),77,88,41,18,3,2);
+        markFailed();
+        auto const recorded=failureSnapshot();
+        LHOLO_CHECK(recorded.pending && recorded.record.player==reinterpret_cast<void const*>(0x1234));
+        LHOLO_CHECK(recorded.record.runtimeId==77 && recorded.record.session==88);
+        LHOLO_CHECK(recorded.record.sourceSlot==18 && recorded.record.targetSlot==3 && recorded.record.dimension==2);
+        InventoryOwner owner{recorded.record.player,77,88,2};
+        auto matches=[](int){return true;};
+        LHOLO_CHECK(!reconcileFailed(owner,owner,36,35,matches));
+        LHOLO_CHECK(!reconcileFailed(owner,owner,36,36,[](int i){return i!=18;}));
+        LHOLO_CHECK(!reconcileFailed(owner,owner,36,36,[](int i){return i!=3;}));
+        LHOLO_CHECK(failed.load(std::memory_order_acquire));
+        inventorySync.fetch_add(1,std::memory_order_acq_rel);
+        for(auto other:{InventoryOwner{&owner,77,88,2},InventoryOwner{owner.player,78,88,2},
+            InventoryOwner{owner.player,77,89,2},InventoryOwner{owner.player,77,88,3}}){
+            LHOLO_CHECK(!reconcileFailed(owner,other,36,36,matches));
+            reconcileFailed(other,other,36,36,matches);
+            LHOLO_CHECK(failed.load());
+        }
+        reconcileFailed(owner,owner,36,36,matches);
+        LHOLO_CHECK(!failed.load(std::memory_order_acquire));
+        clearExchangeContext();
+        markFailed();
+        LHOLO_CHECK(!failed.load(std::memory_order_acquire));
+
+        // Every post-swap exit either completes validation or records the
+        // exchange as ambiguous. A later unrelated markFailed cannot reuse a
+        // stale thread-local identity.
+        beginExchange(reinterpret_cast<void const*>(0x2345),78,89,42,19,4,1);
+        {
+            ExchangeValidation validation;
+            validation.arm();
+        }
+        LHOLO_CHECK(failed.load(std::memory_order_acquire));
+        LHOLO_CHECK(!currentExchangeActive);
+        LHOLO_CHECK(failureSnapshot().record.runtimeId==78);
+        auto const recordedGeneration=failedGeneration.load(std::memory_order_acquire);
+        markFailed();
+        LHOLO_CHECK(failedGeneration.load(std::memory_order_acquire)==recordedGeneration);
+        inventorySync.fetch_add(1,std::memory_order_acq_rel);
+        owner={reinterpret_cast<void const*>(0x2345),78,89,1};
+        reconcileFailed(owner,owner,36,36,matches);
+        LHOLO_CHECK(!failed.load(std::memory_order_acquire));
+
+        beginExchange(reinterpret_cast<void const*>(0x3456),79,90,43,20,5,0);
+        {
+            ExchangeValidation validation;
+            validation.arm();
+            validation.complete();
+        }
+        LHOLO_CHECK(!currentExchangeActive);
+        markFailed();
+        LHOLO_CHECK(!failed.load(std::memory_order_acquire));
+
+        // A dimension/world reset may reenter before the caller validates the
+        // native after-image. Preserve that exchange identity across the reset
+        // so the ambiguous result is recorded against the old generation.
+        inventorySync.store(50,std::memory_order_release);
+        beginExchange(reinterpret_cast<void const*>(0x4567),80,91,50,21,6,0);
+        inventorySync.fetch_add(1,std::memory_order_acq_rel);
+        resetFailed(/*preserveCurrentExchange=*/true);
+        LHOLO_CHECK(currentExchangeActive);
+        LHOLO_CHECK(!failed.load(std::memory_order_acquire));
+        {
+            ExchangeValidation validation;
+            validation.arm();
+        }
+        auto const resetFailure=failureSnapshot();
+        LHOLO_CHECK(resetFailure.pending && resetFailure.record.runtimeId==80);
+        LHOLO_CHECK(resetFailure.record.generation==50 && !currentExchangeActive);
+        reconcileFailed(owner,owner,36,36,matches);
+        LHOLO_CHECK(failed.load());
+        resetFailed();
+        LHOLO_CHECK(!failed.load(std::memory_order_acquire));
+        resetFailed();
+    }
     testEpochFailure();
     testImGuiFrameRecovery();
     testSingleTaskWorker();
+    testPersistentResultWorker();
     testSectionBlockSnapshot();
     lholo::tests::runSectionSnapshotChecks([](bool ok) { LHOLO_CHECK(ok); });
     lholo::tests::runSectionBlockTransformCacheChecks([](bool ok) { LHOLO_CHECK(ok); });

@@ -98,25 +98,24 @@ bool PlacementState::applyModeLocked(PlacementMode mode) {
     return true;
 }
 
-bool PlacementState::setPlacementMode(PlacementMode mode) {
+bool PlacementState::setPlacementMode(PlacementMode mode,bool routeAvailable) {
     if (!isValidPlacementMode(static_cast<int>(mode))) mode = PlacementMode::Off;
     std::lock_guard lock(mManualInputMutex);
     mDesiredMode.store(static_cast<int>(mode), std::memory_order_release);
-    return applyModeLocked(mode);
+    return applyModeLocked(routeAvailable ? mode : PlacementMode::Off);
 }
 
-std::optional<PlacementMode> PlacementState::toggleMode(PlacementMode target) {
+std::optional<PlacementMode> PlacementState::toggleMode(PlacementMode target,bool routeAvailable) {
     if (target == PlacementMode::Off
         || !isValidPlacementMode(static_cast<int>(target))) {
         return std::nullopt;
     }
     std::lock_guard lock(mManualInputMutex);
-    auto const current = modeFromFlags(
-        mEnabled.load(std::memory_order_relaxed),
-        mRangeEnabled.load(std::memory_order_relaxed),
-        mManualMode.load(std::memory_order_relaxed),
-        mEasyMultiMode.load(std::memory_order_relaxed)
-    );
+    // Toggle the user's intent, not the transient effective route. While a
+    // hook is unavailable the effective route is Off, but a second press must
+    // still be able to cancel the remembered request instead of reviving it
+    // when the hook recovers.
+    auto const current = desiredMode();
     // The high-speed key is a variant toggle, not an assisted-placement off
     // switch: pressing it again returns to ordinary Easy Place. Every other
     // route keeps the established on/off toggle semantics.
@@ -124,12 +123,15 @@ std::optional<PlacementMode> PlacementState::toggleMode(PlacementMode target) {
         ? (current == PlacementMode::EasyMulti ? PlacementMode::Easy
                                                : PlacementMode::EasyMulti)
         : (current == target ? PlacementMode::Off : target);
-    if (!applyModeLocked(next)) return std::nullopt;
+    bool const desiredChanged=current!=next;
+    bool const effectiveChanged=applyModeLocked(
+        routeAvailable ? next : PlacementMode::Off);
     mDesiredMode.store(static_cast<int>(next), std::memory_order_release);
+    if(!desiredChanged && !effectiveChanged)return std::nullopt;
     return next;
 }
 
-bool PlacementState::applyModes(PlacementModes const& modes) {
+bool PlacementState::applyModes(PlacementModes const& modes,bool routeAvailable) {
     std::lock_guard lock(mManualInputMutex);
     if (modes.revision != mModesRevision) return false;
     // A malformed snapshot can carry more than one flag. Persist and apply the
@@ -139,7 +141,8 @@ bool PlacementState::applyModes(PlacementModes const& modes) {
     // Only an effective change records the new intent. A no-op frame (for
     // example the all-off model built before a re-enable restore) must not
     // overwrite a desired mode that is waiting to be restored.
-    if (applyModeLocked(requested)) {
+    auto const effective=routeAvailable ? requested : PlacementMode::Off;
+    if (applyModeLocked(effective) || (!routeAvailable && requested!=PlacementMode::Off)) {
         mDesiredMode.store(static_cast<int>(requested), std::memory_order_release);
     } else {
         // A malformed snapshot can request a second flag while the effective
@@ -151,7 +154,7 @@ bool PlacementState::applyModes(PlacementModes const& modes) {
             || modes.range != mRangeEnabled.load(std::memory_order_relaxed)
             || modes.manual != mManualMode.load(std::memory_order_relaxed)
             || modes.multi != mEasyMultiMode.load(std::memory_order_relaxed);
-        if (snapshotFlagsChanged) {
+        if (routeAvailable && snapshotFlagsChanged) {
             invalidateManualInputLocked(true);
             ++mModesRevision;
         }
@@ -546,9 +549,10 @@ void PlacementState::resetDimensionSession() {
     setAimedProjectedBlockName({});
 }
 
-bool PlacementState::restoreDesiredMode() {
+bool PlacementState::restoreDesiredMode(bool routeAvailable) {
     std::lock_guard lock(mManualInputMutex);
-    return applyModeLocked(desiredMode());
+    auto const desired=desiredMode();
+    return applyModeLocked(routeAvailable ? desired : PlacementMode::Off);
 }
 
 void PlacementState::resetWorldSession() {

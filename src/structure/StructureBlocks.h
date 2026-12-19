@@ -238,6 +238,12 @@ public:
     template<class F> void forEachValue(F visit) {
         for (auto& value : mCompact ? mPalette : mValues) visit(value);
     }
+    std::size_t storedSize() const noexcept {
+        return mCompact ? mPalette.size() : mValues.size();
+    }
+    value_type const& storedValue(std::size_t index) const {
+        return mCompact ? mPalette[index] : mValues[index];
+    }
     template<class F> void forEachStoredValue(F visit) const {
         for (auto const& value : mCompact ? mPalette : mValues) visit(value);
     }

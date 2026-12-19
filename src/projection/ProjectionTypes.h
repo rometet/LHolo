@@ -10,6 +10,8 @@
 
 #include "structure/LayerDisplayTypes.h"
 
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -117,12 +119,41 @@ inline void resetMaterialProgressHistory(
     return changes;
 }
 
+// Snapshots share pages. Under the projection lock a correction detaches
+// only the affected page. The worker flattens the snapshot for its ledger.
+class MaterialPresence {
+    using Page=std::array<unsigned char,4096>;
+    std::size_t count{};
+    std::vector<std::shared_ptr<Page>> pages;
+public:
+    explicit MaterialPresence(std::size_t size=0):count(size),pages((size+4095)/4096){}
+    std::size_t size() const {return count;}
+    unsigned char at(std::size_t i) const {
+        auto const& page=pages.at(i/4096);
+        return page?(*page)[i%4096]:0;
+    }
+    void set(std::size_t i,unsigned char value){
+        auto& page=pages.at(i/4096);
+        if(!page)page=std::make_shared<Page>();
+        else if(page.use_count()>1)page=std::make_shared<Page>(*page);
+        (*page)[i%4096]=value;
+    }
+    std::vector<unsigned char> flatten() const {
+        std::vector<unsigned char> result(count);
+        for(std::size_t i=0;i<pages.size();++i)if(pages[i])
+            std::copy_n(pages[i]->begin(),std::min(count-i*4096,pages[i]->size()),result.begin()+i*4096);
+        return result;
+    }
+};
+
 struct MaterialProgressSnapshot {
     MaterialProgressKey                         key;
     std::shared_ptr<structure::LoadedStructure const> structure;
     // A full baseline is captured only when the caller has no usable prior key
     // or the bounded change history no longer covers it.
-    std::vector<unsigned char>                  materialTypePresent;
+    // Full baselines share the immutable projection buffer. The material
+    // worker makes its own mutable copy outside the projection state lock.
+    std::shared_ptr<MaterialPresence const> materialTypePresent;
     std::vector<MaterialProgressChange>         changes;
     bool                                        incremental{};
 };

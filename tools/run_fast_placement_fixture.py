@@ -1,30 +1,38 @@
 """Compile the production natural-use router, picker, adapter and loop with LLVM."""
-import hashlib, json, os, subprocess
+import argparse, hashlib, json, os, subprocess
 from pathlib import Path
+from fixture_toolchain import resolve_toolchain, environment, metadata
+from fixture_source import Boundary, SourceExtractor, decode_source
 root=Path(__file__).resolve().parents[1]
-out=root/'build/pro-fast'
+parser=argparse.ArgumentParser()
+parser.add_argument('--out',type=Path,default=root/'build/pro-fast')
+args=parser.parse_args()
+out=args.out.resolve()
 out.mkdir(parents=True,exist_ok=True)
-vc=Path(r'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207')
-sdk=Path(r'C:\Program Files (x86)\Windows Kits\10')
-ver='10.0.26100.0'
-env=dict(os.environ)
-env['INCLUDE']=';'.join(map(str,[vc/'include']+[sdk/'Include'/ver/n for n in ('ucrt','shared','um','winrt')]))
-env['LIB']=';'.join(map(str,[vc/'lib/x64']+[sdk/'Lib'/ver/n/'x64' for n in ('ucrt','um')]))
-env['PATH']=str(vc/'bin/HostX64/x64')+';'+env['PATH']
-env['TEMP']=env['TMP']=str(out)
+toolchain=resolve_toolchain()
+env=environment(toolchain,out)
+(out/'toolchain.json').write_text(json.dumps(metadata(toolchain),indent=2),encoding='utf-8')
 fixture=root/'tests/manual_placement/FastPlacementFixture.cpp'
 files=[fixture]+[root/'src/place'/f for f in ('FastPlacementSession.h','FastPlacementTarget.inl','FastPlacementExecutor.inl','NativeBuildRouting.h')]
-helper=(root/'src/place/PlaceHelper.cpp').read_text(encoding='utf-8')
+helper=decode_source(root/'src/place/PlaceHelper.cpp')
+helper_parts=SourceExtractor(helper,['route','held'])
+route_text=helper_parts.region('route',Boundary('enum class FastCall'),Boundary('LL_TYPE_INSTANCE_HOOK(FastContinueObserver')).text
+held_text=helper_parts.region('held',Boundary('void heldOpportunity'),Boundary('// Only run after the real input handler')).text
+helper_parts.finish('fast_helper')
 route=out/'FastRoute.inc'
-route.write_text(helper[helper.index('enum class FastCall'):helper.index('LL_TYPE_INSTANCE_HOOK(FastContinueObserver')])
-executor=(root/'src/place/PlacementExecutor.cpp').read_text(encoding='utf-8')
+route.write_text(route_text,encoding='utf-8')
+executor=decode_source(root/'src/place/PlacementExecutor.cpp')
+executor_parts=SourceExtractor(executor,['opportunity'])
+opportunity_text=executor_parts.region('opportunity',Boundary('bool fast::canRoute'),Boundary('#endif')).text
+executor_parts.finish('fast_executor')
 opportunity=out/'FastOpportunity.inc'
-opportunity.write_text(executor[executor.index('bool fast::canRoute'):executor.index('#endif',executor.index('bool fast::canRoute'))])
+opportunity.write_text(opportunity_text,encoding='utf-8')
 held=out/'FastHeld.inc'
-held.write_text(helper[helper.index('void heldOpportunity'):helper.index('// Only run after the real input handler')])
+held.write_text(held_text,encoding='utf-8')
 files.extend([opportunity,held,route,fixture.with_name("FastPreparationChecks.h")])
 (out/'sources.json').write_text(json.dumps({p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in files},indent=2))
-subprocess.run([env.get('LHOLO_CLANG_CL','clang-cl.exe'),'/nologo','/std:c++20','/EHsc','/W4','/WX','/MD','/utf-8','/I'+str(root/'src'),'/I'+str(out),'/Fe:fast.exe',str(fixture)],cwd=out,env=env,check=True)
+(out/'extractions.json').write_text(json.dumps({'helper':helper_parts.metadata(),'executor':executor_parts.metadata()},indent=2),encoding='utf-8')
+subprocess.run([str(toolchain['clang_cl']),'/nologo','/std:c++20','/EHsc','/W4','/WX','/MD','/utf-8','/I'+str(root/'src'),'/I'+str(out),'/Fe:fast.exe',str(fixture)],cwd=out,env=env,check=True)
 result=subprocess.run([str(out/'fast.exe')],cwd=out,capture_output=True)
 (out/'run.log').write_bytes(result.stdout+result.stderr)
 print((result.stdout+result.stderr).decode())

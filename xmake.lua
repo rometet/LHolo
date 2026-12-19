@@ -144,6 +144,7 @@ rule_end()
 -- group is defined here. Build the client with `--target_type=client` (default)
 -- and the server plugin with `--target_type=server`.
 local lholo_server_build = (get_config("target_type") or "client") == "server"
+includes("client_version.lua")
 
 if not lholo_server_build then
 
@@ -160,7 +161,7 @@ target("LHolo")
     add_rules("lholo.i18n.resources")
     add_rules("@levibuildscript/linkrule")
     add_shflags("/PDBALTPATH:LHolo.pdb", {force = true})
-    add_rules("@levibuildscript/modpacker", {modVersion = "26.60.0-sync-v1-rc.6"})
+    add_rules("@levibuildscript/modpacker", {modVersion = lholo_client_version})
     add_shflags("/DELAYLOAD:bedrock_runtime.dll", {force = true})
     add_cxflags(
         "/utf-8",
@@ -199,6 +200,8 @@ target("LHolo")
         local package_dir = path.join(os.projectdir(), "bin", target:name())
         os.mkdir(package_dir)
         os.cp(path.join(os.projectdir(), "LICENSE"), path.join(package_dir, "LICENSE"))
+        os.cp(path.join(os.projectdir(), "README.md"), path.join(package_dir, "README.md"))
+        os.cp(path.join(os.projectdir(), "THIRD_PARTY_NOTICES.md"), path.join(package_dir, "THIRD_PARTY_NOTICES.md"))
         os.cp(path.join(os.projectdir(), "src", "vendor", "LICENSE.imgui.txt"), path.join(package_dir, "LICENSE.imgui.txt"))
         -- Distribute the exact initial client preferences selected for fresh
         -- installs. Runtime installs it only if config/config.json is missing.
@@ -284,6 +287,7 @@ target("LHoloAuditBench")
     add_files("tests/bench/**.cpp")
     add_files("src/structure/ProjectionEditApply.cpp")
     add_cxflags("/utf-8")
+    add_syslinks("psapi")
 
 target("LHoloUiBench")
     add_rules("lholo.i18n.resources")
