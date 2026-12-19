@@ -4,14 +4,7 @@ fast::Identity fastOwner(LocalPlayer& p) {
 }
 
 fast::Session fastSession;
-std::optional<fast::U64> fastSwapFailure;
 
-void reconcileFastSwap() {
-    if (fastSwapFailure && *fastSwapFailure!=fast::inventorySync.load()) {
-        detail::native_inventory_swap::failed=false;
-        fastSwapFailure.reset();
-    }
-}
 
 struct FastAdapter {
     LocalPlayer& p;
@@ -52,7 +45,10 @@ struct FastAdapter {
         if (!target && natural && (reason==fast::Stop::Interaction
             || (reason==fast::Stop::Projection && isNonBuildingHotbarItem(p.getInventory().getItem(selected)))))
             natural->passThrough=true;
-        if (target && !completed) updateAimedProjectedBlockName(target->plan.block);
+        updateAimedProjectedBlockName(
+            structure::shouldShowProjectedBlockName() && target
+                ? target->plan.block : nullptr
+        );
         return target;
     }
 
@@ -78,12 +74,14 @@ struct FastAdapter {
 
     bool prepare(FastTarget& t) {
         using fast::Stop;
+        detail::native_inventory_swap::ExchangeValidation exchangeValidation;
         reason=Stop::Material;
         auto const& want=t.merge ? p.getDimensionBlockSource().getBlock(t.plan.cell) : *t.plan.block;
         auto usable=[&](int i) {
             auto const& item=p.getInventory().getItem(i);
             auto* b=item.isNull()?nullptr:stackBlock(item);
-            return b && b->getTypeName()==want.getTypeName() && swapCount(item)>0
+            return b && lholo::block::placeableBaseName(b->getTypeName())
+                ==lholo::block::placeableBaseName(want.getTypeName()) && swapCount(item)>0
                 && !isNonBuildingHotbarItem(item) && !item.mUserData
                 && (!t.merge || slabPair(want,*t.plan.block,item));
         };
@@ -123,10 +121,8 @@ struct FastAdapter {
             auto const previous=swapNetIdentity(outgoing);
             bool const vacant=outgoing.isNull();
             auto const previousBlock=swapBlockId(outgoing);
-            if (!tryNativePredictedSwap(p,slot,dst)) {
-                if (detail::native_inventory_swap::failed) fastSwapFailure=fast::inventorySync.load();
-                return false;
-            }
+            if (!tryNativePredictedSwap(p,slot,dst)) return false;
+            exchangeValidation.arm();
             if (!owned()) return false;
             auto const& returned=p.getInventory().getItem(slot);
             auto const& arrived=p.getInventory().getItem(dst);
@@ -135,8 +131,7 @@ struct FastAdapter {
                 || arrived.getIdAux()!=snapshot.item || swapCount(arrived)!=snapshot.count
                 || returned.isNull()!=vacant || (!vacant &&
                 (swapNetIdentity(returned)!=previous || swapBlockId(returned)!=previousBlock))) {
-                fastSwapFailure=fast::inventorySync.load();
-                detail::native_inventory_swap::failed=true;
+                detail::native_inventory_swap::markFailed();
                 return false;
             }
             swapped=true;
@@ -171,6 +166,7 @@ struct FastAdapter {
             if (!check || check->key!=t.key || check->plan.block!=t.plan.block
                 || !fastPredict(p,*check,slot,session.first)) return false;
         }
+        exchangeValidation.complete();
         return true;
     }
 
@@ -179,6 +175,14 @@ struct FastAdapter {
         auto const& v=t.hit.mPos;
         auto const& at=t.plan.at;
         return {t.plan.face,v.x-at.x,v.y-at.y,v.z-at.z,p.getRotation().y,t.plan.cell.x,t.plan.cell.y,t.plan.cell.z,std::string(t.plan.block->getTypeName())};
+    }
+
+    void captureFirstClick(fast::FirstClick& click,FastTarget const& t) const {
+        auto const& placed=p.getDimensionBlockSource().getBlock(t.plan.cell);
+        for(std::size_t index=0;index<fast::retainedDirectionStateKeys.size();++index) {
+            auto value=serializedState(placed,fast::retainedDirectionStateKeys[index].data());
+            if(!value.empty())click.directionStates[index]=std::string(value);
+        }
     }
 
     fast::Result place(FastTarget const& t) {
@@ -237,7 +241,6 @@ void runFastPlacement(LocalPlayer& p,fast::NaturalUse* use=nullptr) {
         || !detail::native_inventory_swap::nativeSwapEnabled(p)) return;
     auto client=ll::service::getClientInstance();
     if (!client || client->getLocalPlayer()!=&p) return;
-    reconcileFastSwap();
     if (!client->isInGameInputEnabled() || !client->allowPicking() || structure::isGuiVisible()
         || !placementState().enabled() || !placementState().easyMultiMode()) {
         fast::release();

@@ -31,7 +31,8 @@ using HMODULE=void*;using DWORD=unsigned long;using LPCWSTR=wchar_t const*;using
 using uchar=unsigned char;
 namespace lholo::flexible_placement_abi {
 inline constexpr std::uint32_t kVersion=1;inline constexpr std::uint32_t kVersion2=2;
-enum StatusBits : std::uint32_t {EasyPlaceOwnsPlacement=1u<<0,ManualOwnsPlacement=1u<<1,RangeOwnsPlacement=1u<<2};
+enum StatusBits : std::uint32_t {EasyPlaceOwnsPlacement=1u<<0,ManualOwnsPlacement=1u<<1,RangeOwnsPlacement=1u<<2,
+    ProPlaceOwnsPlacement=1u<<3,RotationDeliveryUnavailable=1u<<4,StatusUnknown=1u<<31};
 enum RequestFlags : std::uint32_t {RequestGameplay=1u<<0,RequestFocused=1u<<1,RequestGuiClear=1u<<2,RequestModifiers=1u<<3,RequestAirTarget=1u<<4,RequestRotationSync=1u<<5,RequestRotationMode=1u<<6,RequestOffsetMode=1u<<7,RequestAdjacentMode=1u<<8};
 enum QueueResult : std::uint32_t {QueueRejected=0,QueueAccepted=1,QueueBusy=2,QueueUnavailable=3};
 enum OwnerStatusBits : std::uint32_t {OwnerFeatureEnabled=1u<<0,OwnerGameplay=1u<<1,OwnerFocused=1u<<2,OwnerGuiClear=1u<<3,OwnerModifiers=1u<<4,OwnerWorldMatch=1u<<5,OwnerDimensionMatch=1u<<6,OwnerStackMatch=1u<<7,OwnerModeMatch=1u<<8,OwnerTokenMatch=1u<<9,OwnerEpochMatch=1u<<10,OwnerLive=1u<<31};
@@ -284,6 +285,43 @@ int main(int argc,char** argv){
  reset();queue();fallbackPrime(1);send(2);throwForward=true;send(3);check(!pending&&forwarded.back().attached,"ambiguous placement forward not replayed");throwForward=false;send(4);check(!forwarded.back().attached,"no duplicate transaction after exception");
  reset();queue();send(1);{PlayerAuthInputPacket p;p.mClientTick.get().mValue=2;p.mInputData.get().insert(PlayerAuthInputPacketPayload::InputData::PerformBlockActions);hook.run(p);}check(pending&&pending->warmup.primes==0&&!forwarded.back().attached,"native action ownership resets priming");fallbackPrime(3);send(4);send(5);check(forwarded.back().attached,"clean input sequence resumes safely after conflict");
  reset();queue();send(1);check(lholo_flexible_placement_v2_cancel(44,5)==QueueAccepted,"cancel removes primed request");send(2);check(!forwarded.back().attached,"canceled priming never places");
+
+ // Coverage retained from the retired RotationDeliveryFixture, expressed
+ // against the current two-prime delivery contract and SDK boundary doubles.
+ auto directQueue=[&](float pitch,float yaw,std::int64_t id) {
+     return queueRotationPlacement(player,BlockPos{0,0,0},id,20,0,player.inventory.items[0],
+         pitch,yaw,std::make_unique<ItemUseInventoryTransaction>(),true);
+ };
+ reset();state.setEnabled(true);
+ check(directQueue(-80.F,90.F,80),"vertical rotation admitted");
+ fallbackPrime(80);send(81);send(82);
+ check(forwarded.back().attached && forwarded.back().rotation==Vec2{-80.F,90.F}
+     && forwarded.back().main==Vec2{-80.F,90.F} && forwarded.back().head==90,
+     "vertical pitch and yaw are delivered together after genuine primes");
+ reset();state.setEnabled(true);
+ check(!directQueue(100.F,90.F,81),"invalid pitch queue rejected");
+ send(1);check(!forwarded.back().attached,"out-of-range pitch cannot attach an interaction");
+ reset();state.setEnabled(true);
+ check(!directQueue(std::numeric_limits<float>::quiet_NaN(),90.F,82),"NaN pitch queue rejected");
+ send(1);check(!forwarded.back().attached,"NaN pitch cannot attach an interaction");
+
+ reset();queue();
+ {PlayerAuthInputPacket p;p.mClientTick.get().mValue=1;p.mItemStackRequest=std::make_unique<int>(12);
+  auto flags=p.mInputData.get();hook.run(p);
+  check(p.mItemStackRequest.get() && *p.mItemStackRequest.get()==12 && p.mInputData.get()==flags
+      && pending && pending->warmup.primes==0 && !forwarded.back().attached,
+      "native stack request is preserved and retains ownership");}
+ fallbackPrime(2);send(3);send(4);check(forwarded.back().attached,"clean input resumes after native stack request");
+ reset();queue();
+ {PlayerAuthInputPacket p;p.mClientTick.get().mValue=1;
+  p.mInputData.get().insert(PlayerAuthInputPacketPayload::InputData::PerformItemStackRequest);
+  auto flags=p.mInputData.get();hook.run(p);
+  check(p.mInputData.get()==flags && pending && pending->warmup.primes==0 && !forwarded.back().attached,
+      "native stack request flag alone retains ownership");}
+ reset();state.setEnabled(true);bool wrongThreadAdmitted=true;
+ std::thread other([&]{wrongThreadAdmitted=directQueue(17.F,180.F,83);});other.join();
+ check(!wrongThreadAdmitted,"wrong thread cannot inspect native player or consume request");
+ send(1);check(!forwarded.back().attached,"wrong-thread request never attaches");
  }
  auto const interactiveChecksBefore=checks, interactiveFailuresBefore=failures;
  // Interactive placement uses an earlier real sneak input, exactly one

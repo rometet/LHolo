@@ -803,7 +803,7 @@ void reset(Player& p) {
     fixtureNativeSwapEnabled=false;fixtureNativeSwapReject=false;fixtureNativeSwapAmbiguous=false;
     fixtureNativeSwapAttempts=0;fixtureNativeSwapSlots.clear();fixtureDuringNativeSwap=nullptr;
     fixtureNativeSwapFault=0;fixtureNativeSwapReassignsNetId=true;
-    detail::native_inventory_swap::failed=false;detail::native_inventory_swap::normalSends=0;
+    detail::native_inventory_swap::resetFailed();detail::native_inventory_swap::normalSends=0;
     fixtureClient.player=&p;fixtureClient.inputEnabled=true;
     fixtureHeldSlot=0;fixtureLegacySlotSetterNoop=false;
     fixtureSuppliesSelectCalls=0;fixtureWireOrder.clear();fixtureAfterEquipment=nullptr;

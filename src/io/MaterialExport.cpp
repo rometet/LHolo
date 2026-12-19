@@ -63,11 +63,11 @@ bool writeMaterialTsv(std::filesystem::path const& output, MaterialExportRequest
         if(ledger) {
             stream << "\r\nscope\t" << (snapshot.visibleScope?"visible":"whole")
                 << "\r\nlive_progress\t" << (snapshot.liveProgress?"true":"false");
-            stream << "\r\nmeaning\t\"Remaining = total - placed; shortage = max(remaining - available,0). Unconfirmed is included in remaining. Empty inventory fields mean unknown.\"\r\n";
-            stream << "材料名\t材料キー\tブロックID\tアイテムID\t必要数\t所持数\t不足数\t除外\t作業必要数\t設置済み\t残り\t未確認\taux\r\n";
+            stream << "\r\nmeaning\t\"quantity_kind=item_count uses item units and shortage=max(remaining-available,0). quantity_kind=source_cells uses liquid source-cell units: available is empty and shortage=remaining, not a bucket count. Remaining=total-placed; unconfirmed is included. Other empty inventory fields mean unknown.\"\r\n";
+            stream << "材料名\t材料キー\tブロックID\tアイテムID\t必要数\t所持数\t不足数\tquantity_kind\t除外\t作業必要数\t設置済み\t残り\t未確認\taux\r\n";
         } else {
-        stream << "\r\nmeaning\t\"Inventory shortage compares whole-blueprint requirements to carried inventory; it is not Verifier missing blocks. Unknown counts are empty fields. Counts include decoded local shulker contents; absent box NBT cannot distinguish empty from unavailable. Ignore is a session work selection.\"\r\n";
-        stream << "材料名\t材料キー\tブロックID\tアイテムID\t元必要数\t所持数\t在庫不足\t除外\t作業必要数\r\n";
+        stream << "\r\nmeaning\t\"quantity_kind=item_count compares whole-blueprint item requirements to carried inventory. quantity_kind=source_cells counts liquid source cells: available is empty and shortage=remaining, not a bucket count. This is not Verifier missing blocks. Other unknown counts are empty fields. Counts include decoded local shulker contents; absent box NBT cannot distinguish empty from unavailable. Ignore is a session work selection.\"\r\n";
+        stream << "材料名\t材料キー\tブロックID\tアイテムID\t元必要数\t所持数\t在庫不足\tquantity_kind\t除外\t作業必要数\r\n";
         }
         for (std::size_t index=0; index<snapshot.requirements.size(); ++index) {
             if (cancelled()) return false;
@@ -75,9 +75,10 @@ bool writeMaterialTsv(std::filesystem::path const& output, MaterialExportRequest
             auto const& row = snapshot.requirements[index]; bool const ignored=snapshot.isIgnored(index);
             stream << field(request.names[index]) << '\t' << field(row.key) << '\t' << field(row.typeName)
                 << '\t' << field(row.itemId) << '\t' << row.count << '\t';
-            if (index<snapshot.available.size() && snapshot.available[index]) stream << std::max(0, *snapshot.available[index]);
+            if (!row.sourceCells && index<snapshot.available.size() && snapshot.available[index]) stream << std::max(0, *snapshot.available[index]);
             stream << '\t'; if (auto const shortage=snapshot.shortage(index)) stream << *shortage;
-            stream << '\t' << (ignored ? "true" : "false") << '\t' << (ignored ? 0 : (ledger?row.remaining():row.count));
+            stream << '\t' << (row.sourceCells ? "source_cells" : "item_count")
+                << '\t' << (ignored ? "true" : "false") << '\t' << (ignored ? 0 : (ledger?row.remaining():row.count));
             if(ledger)stream << '\t' << row.placed << '\t' << row.remaining() << '\t' << row.unknown << '\t' << row.itemAux;
             stream << "\r\n";
         }

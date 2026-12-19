@@ -60,6 +60,7 @@
 #include "mc/world/phys/HitResultType.h"
 #include "mc/world/level/Level.h"
 #include "place/FastPlacementSession.h"
+#include "place/PlacementAvailabilityPolicy.h"
 
 #include <Windows.h>
 
@@ -92,6 +93,21 @@ struct PlaceHookStatus {
 
 PlaceHookStatus gHookStatus;
 std::atomic_bool gPlacementHooksReady{};
+PlacementHookState currentHookState() noexcept {
+    return {gHookStatus.tick,gHookStatus.manualStart,gHookStatus.manualUseItem,
+        gHookStatus.manualStop,gHookStatus.manualBuild,gHookStatus.trapdoorUse,
+        gHookStatus.rotation,gHookStatus.continuation,gHookStatus.update,gHookStatus.action};
+}
+PlacementRoute routeForMode(PlacementMode mode) noexcept {
+    switch(mode) {
+    case PlacementMode::Easy:return PlacementRoute::Easy;
+    case PlacementMode::Range:return PlacementRoute::Range;
+    case PlacementMode::Manual:return PlacementRoute::Manual;
+    case PlacementMode::EasyMulti:return PlacementRoute::ProPlace;
+    case PlacementMode::Off:break;
+    }
+    return PlacementRoute::Easy;
+}
 
 bool fastMode() {
     return gPlacementHooksReady.load() && fast::hooksReady && placementState().easyMultiMode()
@@ -704,11 +720,15 @@ PlacementMode desiredPlacementMode() {
 
 bool setPlacementMode(PlacementMode mode) {
     auto const previous = placementState().placementMode();
-    if (!placementState().setPlacementMode(mode)) return false;
+    bool const available=mode==PlacementMode::Off
+        || placementRouteStopReason(routeForMode(mode))==PlacementStopReason::None;
+    if (!placementState().setPlacementMode(mode,available)) return false;
+    if(!available)logger().warn("Placement mode saved as desired but effective route is stopped: hooks unavailable");
     detail::cancelAllExternalRotationPlacements();
-    if (previous == mode) return false;
+    auto const effective=placementState().placementMode();
+    if (previous == effective) return false;
     fast::release();
-    switch (mode) {
+    switch (effective) {
     case PlacementMode::Easy:
         logger().info("Easy-place enabled (ordinary single placement)");
         break;
@@ -729,7 +749,13 @@ bool setPlacementMode(PlacementMode mode) {
 }
 
 std::optional<PlacementMode> togglePlacementMode(PlacementMode target) {
-    auto const next = placementState().toggleMode(target);
+    auto const current=placementState().desiredMode();
+    auto const requested=target==PlacementMode::EasyMulti
+        ? (current==PlacementMode::EasyMulti?PlacementMode::Easy:PlacementMode::EasyMulti)
+        : (current==target?PlacementMode::Off:target);
+    bool const available=requested==PlacementMode::Off
+        || placementRouteStopReason(routeForMode(requested))==PlacementStopReason::None;
+    auto const next = placementState().toggleMode(target,available);
     if (!next) return std::nullopt;
     fast::release();
     detail::cancelAllExternalRotationPlacements();
@@ -754,8 +780,12 @@ std::optional<PlacementMode> togglePlacementMode(PlacementMode target) {
 }
 
 bool applyPlacementModes(PlacementModes const& modes) {
+    auto const requested=modeFromFlags(modes.enabled,modes.range,modes.manual,modes.multi);
+    bool const available=requested==PlacementMode::Off
+        || placementRouteStopReason(routeForMode(requested))==PlacementStopReason::None;
     auto const previous = placementState().modes();
-    if (!placementState().applyModes(modes)) return false;
+    if (!placementState().applyModes(modes,available)) return false;
+    if(!available)logger().warn("Placement menu choice saved as desired but effective route is stopped");
     detail::cancelAllExternalRotationPlacements();
     auto const current = placementState().modes();
     if (previous.enabled == current.enabled && previous.range == current.range
@@ -802,6 +832,8 @@ std::string getAimedProjectedBlockName() {
 
 void resetDimensionSession() {
     fast::building=false; ++fast::presses;
+    fast::inventorySync.fetch_add(1,std::memory_order_acq_rel);
+    detail::native_inventory_swap::resetFailed(/*preserveCurrentExchange=*/true);
     detail::cancelAllExternalRotationPlacements();
     resetProjectionPickSession();
     placementState().resetDimensionSession();
@@ -809,6 +841,8 @@ void resetDimensionSession() {
 
 void resetWorldSession() {
     fast::building=false; ++fast::presses;
+    fast::inventorySync.fetch_add(1,std::memory_order_acq_rel);
+    detail::native_inventory_swap::resetFailed(/*preserveCurrentExchange=*/true);
     detail::cancelAllExternalRotationPlacements();
     resetProjectionPickSession();
     placementState().resetWorldSession();
@@ -816,7 +850,10 @@ void resetWorldSession() {
 
 bool restoreDesiredPlacementMode() {
     auto const previous = placementState().placementMode();
-    if (!placementState().restoreDesiredMode()) return false;
+    auto const desired=placementState().desiredMode();
+    bool const available=desired==PlacementMode::Off
+        || placementRouteStopReason(routeForMode(desired))==PlacementStopReason::None;
+    if (!placementState().restoreDesiredMode(available)) return false;
     detail::cancelAllExternalRotationPlacements();
     auto const current = placementState().placementMode();
     switch (current) {
@@ -843,53 +880,73 @@ bool placementRuntimeReady() {
     return gPlacementHooksReady.load(std::memory_order_acquire);
 }
 
+PlacementStopReason placementRouteStopReason(PlacementRoute route) {
+    return placementStopReason(route,currentHookState());
+}
+
+PlacementStopReason placementRouteStopReasonForPlayer(PlacementRoute route,Player& player) {
+    if(route==PlacementRoute::NativeInventorySwap)
+        return detail::native_inventory_swap::nativeSwapEnabled(player)
+            ? PlacementStopReason::None : PlacementStopReason::NativeSwap;
+    return placementRouteStopReason(route);
+}
+
+std::string placementStopReasonJa(PlacementMode mode) {
+    if(mode==PlacementMode::Off)return {};
+    switch(placementRouteStopReason(routeForMode(mode))) {
+    case PlacementStopReason::None:return {};
+    case PlacementStopReason::TickHook:
+        return "設置Tickフックを初期化できません。LHoloを再読み込みしてください。";
+    case PlacementStopReason::ManualHooks:
+        return "Manual設置に必要な入力フックが不足しています。";
+    case PlacementStopReason::UseHook:
+        return "使用操作フックが利用できないため、この設置モードは停止中です。";
+    case PlacementStopReason::RotationHook:
+        return "回転配送フックが利用できないため、Pro Placeは停止中です。";
+    case PlacementStopReason::FastObserverHooks:
+        return "高速設置の更新・入力観測フックが不足しています。";
+    case PlacementStopReason::NativeSwap:
+        return "ネイティブ・インベントリ交換は利用できません。";
+    }
+    return "設置機能の準備状態を確認できません。";
+}
+
 bool installHook() {
     gPlacementHooksReady.store(false, std::memory_order_release);
+    fast::hooksReady=false;
     resetProjectionPickSession();
-    gHookStatus.tick = LocalPlayerEasyPlaceHook::hook() == 0;
-    if (!gHookStatus.tick) {
+    gHookStatus.tick=LocalPlayerEasyPlaceHook::hook()==0;
+    if(!gHookStatus.tick) {
         logger().error("Failed to install easy-place tick hook");
         return false;
     }
-    gHookStatus.manualStart = GameModeStartBuildHook::hook() == 0;
-    if (!gHookStatus.manualStart) {
-        logger().error("Failed to install required manual-place start hook");
-        return false;
-    }
-    gHookStatus.manualUseItem = GameModeUseItemHook::hook() == 0;
-    if (!gHookStatus.manualUseItem) {
-        logger().error("Failed to install required manual-place air-use hook");
-        return false;
-    }
-    gHookStatus.manualStop = GameModeStopBuildHook::hook() == 0;
-    if (!gHookStatus.manualStop) {
-        logger().error("Failed to install required manual-place stop hook");
-        return false;
-    }
-    gHookStatus.manualBuild = GameModeBuildBlockHook::hook() == 0;
-    if (!gHookStatus.manualBuild) {
-        logger().error("Failed to install required manual-place build hook");
-        return false;
-    }
+    // Route-specific hooks are independent. A Manual-only failure must not
+    // make Easy appear ready, and an Easy failure must not disable Manual UI.
+    gHookStatus.manualStart=GameModeStartBuildHook::hook()==0;
+    gHookStatus.manualUseItem=GameModeUseItemHook::hook()==0;
+    gHookStatus.manualStop=GameModeStopBuildHook::hook()==0;
+    gHookStatus.manualBuild=GameModeBuildBlockHook::hook()==0;
+    if(placementStopReason(PlacementRoute::Manual,currentHookState())!=PlacementStopReason::None)
+        logger().error("Manual placement hooks unavailable: start={} use={} stop={} build={}",
+            gHookStatus.manualStart,gHookStatus.manualUseItem,gHookStatus.manualStop,gHookStatus.manualBuild);
     gHookStatus.trapdoorUse=GameModeTrapdoorRepeatHook::hook()==0;
     if(!gHookStatus.trapdoorUse)logger().warn("Assisted trapdoor repeat guard unavailable");
-    gHookStatus.pickBlock = LocalPlayerProjectionPickHook::hook() == 0;
-    if (!gHookStatus.pickBlock)
+    gHookStatus.pickBlock=LocalPlayerProjectionPickHook::hook()==0;
+    if(!gHookStatus.pickBlock)
         logger().warn("Projection PickBlock arbitration hook unavailable; vanilla picking unchanged");
     gHookStatus.continuation=FastContinueObserver::hook()==0;
-
     gHookStatus.update=FastUpdateObserver::hook()==0;
     gHookStatus.action=FastActionObserver::hook()==0;
-    logger().info("Fast placement hooks update={} action={} continue={} use={}",
-        gHookStatus.update,gHookStatus.action,gHookStatus.continuation,gHookStatus.trapdoorUse);
     gHookStatus.rotation=detail::installRotationDeliveryHook();
-    if (!gHookStatus.rotation) logger().warn("Placement rotation delivery unavailable; retaining current-facing placement");
-    if (!gHookStatus.trapdoorUse || !gHookStatus.rotation)
-        logger().warn("Fast placement unavailable without both use and send hooks");
-    fast::hooksReady=gHookStatus.trapdoorUse && gHookStatus.rotation;
-    gPlacementHooksReady.store(true, std::memory_order_release);
+    if(!gHookStatus.rotation)logger().warn("Placement rotation delivery unavailable");
+    logger().info("Fast placement hooks update={} action={} continue={} use={} rotation={}",
+        gHookStatus.update,gHookStatus.action,gHookStatus.continuation,
+        gHookStatus.trapdoorUse,gHookStatus.rotation);
+    fast::hooksReady=placementStopReason(PlacementRoute::ProPlace,currentHookState())
+        ==PlacementStopReason::None;
+    gPlacementHooksReady.store(true,std::memory_order_release);
     gHookStatus.materialGrab=structure::detail::installMaterialGrabberHook();
-    if (!gHookStatus.materialGrab) logger().warn("Material Grabber hook unavailable; ordinary containers unaffected");
+    if(!gHookStatus.materialGrab)logger().warn("Material Grabber hook unavailable; ordinary containers unaffected");
     return true;
 }
 

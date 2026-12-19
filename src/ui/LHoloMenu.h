@@ -124,6 +124,9 @@ struct MenuModel {
     bool rangeEnabled{};
     // Desired route is on but the executor hooks are unavailable.
     bool placementRuntimeReady{true};
+    bool placementModeActive{};
+    bool placementModeDirty{};
+    std::string placementStopReason;
     std::uint64_t placementModesRevision{};
     bool experimentalConsent{};
     bool clientOnlyGrabEnabled{};

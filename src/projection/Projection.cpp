@@ -213,8 +213,9 @@ std::optional<MaterialProgressSnapshot> captureMaterialProgress(
                 && state.cachedOffsetY == expected.offsetY
                 && state.cachedOffsetZ == expected.offsetZ;
             if (!matches) return std::nullopt;
-            if (state.progressMaterialTypePresent.size()
-                    != state.structure->renderBlocks.size())
+            if (!state.progressMaterialTypePresent
+                    || state.progressMaterialTypePresent->size()
+                        != state.structure->renderBlocks.size())
                 return std::nullopt;
             if (previous
                 && previous->structureGeneration == expected.structureGeneration
@@ -238,7 +239,7 @@ std::optional<MaterialProgressSnapshot> captureMaterialProgress(
                 }
             }
             MaterialProgressSnapshot snapshot{expected, state.structure};
-            snapshot.materialTypePresent = state.progressMaterialTypePresent;
+            snapshot.materialTypePresent = std::make_shared<MaterialPresence>(*state.progressMaterialTypePresent);
             return snapshot;
         }
     );

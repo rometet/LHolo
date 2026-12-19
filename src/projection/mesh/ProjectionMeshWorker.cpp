@@ -91,8 +91,8 @@ bool submitMeshWorkerTask(
             workload,
             workerGeneration
         ]() mutable noexcept {
-            runLeasedWorkerTaskBoundary(
-                gMeshWorkerBusy,
+            // Admission is released by the executor after capture destruction.
+            publishLeasedWorkerTask(
                 workload->task,
                 [&](AsyncSectionBuildResult result) {
                     bool const published=resourcepacks::state().publishIfCurrent(*workload->lease,[&] {
@@ -114,7 +114,7 @@ bool submitMeshWorkerTask(
                     }
                 }
             );
-        });
+        }, &gMeshWorkerBusy);
         if (!admitted) {
             gMeshWorkerBusy.store(false, std::memory_order_release);
             return false;

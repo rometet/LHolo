@@ -209,36 +209,4 @@ WorldEventInterest makeProjectionWorldEventInterest(
     return WorldEventInterest{std::move(boxes)};
 }
 
-bool isLayerVisible(
-    int layer,
-    structure::LayerDisplayMode layerDisplayMode,
-    int displayLayer,
-    int materialIndex,
-    int secondaryMaterialIndex,
-    structure::LayerAxis layerAxis
-) {
-    if (layerAxis == structure::LayerAxis::Material) {
-        // Full material view is still a full projection view. Extra world
-        // blocks have no schematic material index, but correction must not
-        // disappear merely because the UI grouping is set to materials.
-        if (layerDisplayMode == structure::LayerDisplayMode::All) return true;
-        auto const materialVisible = [&](int index) {
-            if (index < 0) return false;
-            switch (layerDisplayMode) {
-            case structure::LayerDisplayMode::Single: return index == displayLayer;
-            case structure::LayerDisplayMode::UpToCurrent: return index <= displayLayer;
-            case structure::LayerDisplayMode::FromCurrent: return index >= displayLayer;
-            default: return true;
-            }
-        };
-        return materialVisible(materialIndex) || materialVisible(secondaryMaterialIndex);
-    }
-    switch (layerDisplayMode) {
-    case structure::LayerDisplayMode::Single: return layer == displayLayer;
-    case structure::LayerDisplayMode::UpToCurrent: return layer <= displayLayer;
-    case structure::LayerDisplayMode::FromCurrent: return layer >= displayLayer;
-    default: return true;
-    }
-}
-
 } // namespace lholo::projection::detail

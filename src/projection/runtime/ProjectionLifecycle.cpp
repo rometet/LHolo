@@ -98,7 +98,9 @@ bool prepareProjectionState(
     state.initialCorrectionScan.reset(state.structure->renderBlocks.size());
     state.missingLayers.resize(state.structure->renderBlocks.size(), MissingLayerBoth);
     state.progressCorrect.resize(state.structure->renderBlocks.size(), 0);
-    state.progressMaterialTypePresent.resize(state.structure->renderBlocks.size(), 0);
+    state.progressMaterialTypePresent = std::make_shared<MaterialPresence>(
+        state.structure->renderBlocks.size()
+    );
     state.progressMaterialBaselineValid = state.initialCorrectionScan.complete();
     // A new structure invalidates any retained per-cell change window. The HUD
     // key's structure generation also changes, so the next capture is a full

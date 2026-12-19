@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <condition_variable>
 #include <functional>
 #include <mutex>
@@ -20,7 +21,8 @@ public:
     SingleTaskWorker& operator=(SingleTaskWorker const&) = delete;
 
     template <class Task>
-    bool submit(Task&& task) {
+    // The owner keeps the optional flag alive until stop() joins.
+    bool submit(Task&& task, std::atomic_bool* completionFlag = nullptr) {
         static_assert(std::is_nothrow_invocable_v<Task>);
         // Allocation, if needed, happens before admission. A throwing conversion
         // leaves the worker unchanged and is handled by the submission owner.
@@ -29,6 +31,7 @@ public:
         if (mStopping || mBusy) return false;
         mTask = std::move(accepted); // std::function move assignment is noexcept.
         mBusy = true;
+        mCompletion = completionFlag;
         mReady.notify_one();
         return true;
     }
@@ -59,6 +62,8 @@ private:
             {
                 std::lock_guard lock(mMutex);
                 mBusy = false;
+                if (mCompletion) mCompletion->store(false, std::memory_order_release);
+                mCompletion = nullptr;
                 if (mStopping) return;
             }
         }
@@ -70,6 +75,7 @@ private:
     std::function<void()> mTask;
     bool mStopping{};
     bool mBusy{};
+    std::atomic_bool* mCompletion{};
     std::thread mThread;
 };
 

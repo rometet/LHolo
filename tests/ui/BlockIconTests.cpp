@@ -1,6 +1,7 @@
 #include "ui/BlockIconCatalog.h"
 #include "ui/BlockIconGeometry.h"
 #include "overlay/BlockIconGpu.h"
+#include <d3d11_1.h>
 #include <atomic>
 #include <cstdio>
 #include <thread>
@@ -59,22 +60,28 @@ void testNativeReadback(ID3D11Device* device,ID3D11DeviceContext* context){
  auto batch=n::queue().takeNative(t);
  check(batch && batch->keys.size()==1,"native cache produces exactly one aux-aware draw request");
  if(!batch){gpu.reset();return;}
- // This fixture emulates the native UI stage in a real WARP render target.
- // It verifies GPU copy, nonblocking readback and owned SRV creation, not
- // Minecraft's own renderer or D3D11-on-12 frame ordering.
- auto w=batch->captureWidth();
- std::vector<std::uint8_t> bytes(w*n::Height*4,0);
- auto pixel=[&](unsigned x,unsigned y,std::array<std::uint8_t,4> color){
-  std::copy(color.begin(),color.end(),bytes.begin()+(std::size_t(y)*w+x)*4);
+ // WARP only. The second RTV models the visible surface, while target
+ // receives synthetic draws in place of the Minecraft UI renderer.
+ Microsoft::WRL::ComPtr<ID3D11DeviceContext1> draw;
+ Microsoft::WRL::ComPtr<ID3D11Texture2D> visible,staging;
+ Microsoft::WRL::ComPtr<ID3D11RenderTargetView> visibleView;
+ bool const created=SUCCEEDED(context->QueryInterface(IID_PPV_ARGS(&draw)))
+     && SUCCEEDED(device->CreateTexture2D(&desc,nullptr,&visible))
+     && SUCCEEDED(device->CreateRenderTargetView(visible.Get(),nullptr,&visibleView));
+ check(created,"WARP independent visible and offscreen targets");
+ if(!created){gpu.reset();return;}
+ float const blue[]{0,0,1,1},bg[]{.1f,.095f,.135f,1};
+ context->ClearRenderTargetView(visibleView.Get(),blue);
+ context->ClearRenderTargetView(target.Get(),bg);
+ auto rect=[&](unsigned x,unsigned y,unsigned size,float r,float g,float b){
+  LONG const left=LONG(batch->x+x),top=LONG(batch->y+y);
+  D3D11_RECT const bounds{left,top,left+LONG(size),top+LONG(size)};
+  float const color[]{r,g,b,1};
+  draw->ClearView(target.Get(),color,&bounds,1);
  };
- for(unsigned y=0;y<n::Height;++y)for(unsigned x=0;x<w;++x){
-  if(x<n::Gutter && y<n::Gutter)pixel(x,y,{255,0,255,255});
-  else if(x>=w-n::Gutter && y>=n::Height-n::Gutter)pixel(x,y,{0,255,0,255});
-  else if(x>15 && x<48 && y>15 && y<48)pixel(x,y,{230,20,10,255});
-  else pixel(x,y,{24,24,34,255});
- }
- D3D11_BOX box{batch->x,batch->y,0,batch->x+w,batch->y+n::Height,1};
- context->UpdateSubresource(back.Get(),0,&box,bytes.data(),w*4,0);
+ rect(0,0,n::Gutter,1,0,1);
+ rect(batch->captureWidth()-n::Gutter,n::Height-n::Gutter,n::Gutter,0,1,0);
+ rect(16,16,32,1,0,0);
  batch->valid[0]=true;
  check(n::queue().publish(*batch),"native fixture receipt published");
  frame();context->Flush();
@@ -85,6 +92,33 @@ void testNativeReadback(ID3D11Device* device,ID3D11DeviceContext* context){
  }
  check(icon.status==ui::BlockIconStatus::Ready && icon.texture!=0,"native captured icon becomes owned GPU texture");
  check(gpu.lookup("minecraft:bed",0).status!=ui::BlockIconStatus::Ready,"native color variant does not share another aux texture");
+ desc.Usage=D3D11_USAGE_STAGING;desc.BindFlags=0;desc.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
+ check(SUCCEEDED(device->CreateTexture2D(&desc,nullptr,&staging)),"WARP sentinel staging texture");
+ if(staging){
+  context->CopyResource(staging.Get(),visible.Get());
+  D3D11_MAPPED_SUBRESOURCE mapped{};
+  bool const readable=SUCCEEDED(context->Map(staging.Get(),0,D3D11_MAP_READ,0,&mapped));
+  check(readable,"WARP sentinel readback");
+  if(readable){
+   {
+    overlay::NativeIconUnmap guard{context,staging};
+    staging.Reset(); // Same ownership transition as finish() before Unmap.
+    bool unchanged=true;
+    for(unsigned y=0;y<desc.Height && unchanged;++y){
+     auto row=static_cast<unsigned char const*>(mapped.pData)+std::size_t(y)*mapped.RowPitch;
+     for(unsigned x=0;x<desc.Width;++x){
+      auto pixel=row+4*x;
+      if(pixel[0] || pixel[1] || pixel[2]!=255 || pixel[3]!=255){unchanged=false;break;}
+     }
+    }
+    check(unchanged,"synthetic offscreen draw leaves visible sentinel unchanged");
+    staging=guard.texture;
+   }
+   bool const remapped=SUCCEEDED(context->Map(staging.Get(),0,D3D11_MAP_READ,0,&mapped));
+   check(remapped,"guard retains staging after owner reset and unmaps before reuse");
+   if(remapped)context->Unmap(staging.Get(),0);
+  }
+ }
  store().reset(true);frame();
  check(gpu.lookup("minecraft:bed",14).status!=ui::BlockIconStatus::Ready,"resource revision invalidates native thumbnail");
  gpu.reset();

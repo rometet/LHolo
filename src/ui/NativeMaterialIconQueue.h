@@ -45,7 +45,7 @@ public:
     std::optional<Batch> takeNative(std::uint64_t now){
         std::lock_guard lock(mutex);
         if(!enabled || busy || pending.empty() || now-lastPresent>250 || width<800 || height<600)return {};
-        Batch b{generation,++ticket,now,width,height};
+        Batch b{generation,++ticket,now,width,height,0,0,{},{}};
         while(!pending.empty() && b.keys.size()<MaxBatch){b.keys.push_back(std::move(pending.front()));pending.pop_front();}
         b.x=(width-b.captureWidth())/2;b.y=(height-Height)/2;
         b.valid.resize(b.keys.size());busy=true;return b;

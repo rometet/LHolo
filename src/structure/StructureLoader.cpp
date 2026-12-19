@@ -1350,6 +1350,27 @@ void renderMaterialHud() {
 }
 
 void renderGui() {
+    using lholo::settings::SettingsLoadStatus;
+    auto const settingsStatus=lholo::settings::settingsLoadStatus();
+    if(settingsStatus==SettingsLoadStatus::Invalid
+        || settingsStatus==SettingsLoadStatus::UnsupportedVersion
+        || settingsStatus==SettingsLoadStatus::Unreadable) {
+        if(ImGui::Begin("設定ファイル保護",nullptr,
+            ImGuiWindowFlags_AlwaysAutoResize|ImGuiWindowFlags_NoCollapse
+            |ImGuiWindowFlags_NoSavedSettings)) {
+            ImGui::TextWrapped("既存の設定ファイルを読み込めないため、自動上書きを停止しています。");
+            if(settingsStatus==SettingsLoadStatus::UnsupportedVersion)
+                ImGui::TextWrapped("このファイルはより新しいLHoloの形式です。");
+            ImGui::TextWrapped("ファイルを修正した場合は再読み込みしてください。内容を確認せず上書きする場合は、明示的な保存操作だけを実行してください。");
+            if(ImGui::Button("再読み込み"))loadSettings();
+            ImGui::SameLine();
+            if(ImGui::Button("上書きを許可して現在設定を保存")) {
+                lholo::settings::approveSettingsRecoveryAfterLoadFailure();
+                saveSettings();
+            }
+        }
+        ImGui::End();
+    }
     lholo::ui::renderStructureMenu();
 }
 

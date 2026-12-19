@@ -12,6 +12,9 @@
 #include <stdexcept>
 #include <atomic>
 #include <limits>
+#include <map>
+#include <mutex>
+#include <set>
 #include <system_error>
 #include <utility>
 
@@ -93,7 +96,68 @@ void writeAtomically(std::filesystem::path const& path, std::string const& conte
     temporary.owned = false;
 }
 
+std::atomic<SettingsLoadStatus> g_settingsLoadStatus{SettingsLoadStatus::Missing};
+std::mutex g_settingsStateMutex;
+std::map<std::filesystem::path, SettingsLoadStatus> g_settingsLoadFailures;
+std::set<std::filesystem::path> g_settingsRecoveryApproved;
+std::filesystem::path g_lastSettingsPath;
+
+std::filesystem::path normalizedSettingsPath(std::filesystem::path const& path) noexcept {
+    std::error_code error;
+    auto absolute = std::filesystem::absolute(path, error);
+    return (error ? path : absolute).lexically_normal();
+}
+
+void noteSettingsLoadStarted(std::filesystem::path const& path) {
+    auto const normalized = normalizedSettingsPath(path);
+    std::lock_guard lock(g_settingsStateMutex);
+    g_lastSettingsPath = normalized;
+    g_settingsRecoveryApproved.erase(normalized);
+}
+
+void noteSettingsLoadFinished(std::filesystem::path const& path, SettingsLoadStatus status) {
+    auto const normalized = normalizedSettingsPath(path);
+    std::lock_guard lock(g_settingsStateMutex);
+    g_lastSettingsPath = normalized;
+    if (status == SettingsLoadStatus::Invalid
+        || status == SettingsLoadStatus::UnsupportedVersion
+        || status == SettingsLoadStatus::Unreadable) {
+        g_settingsLoadFailures[normalized] = status;
+    } else {
+        g_settingsLoadFailures.erase(normalized);
+        g_settingsRecoveryApproved.erase(normalized);
+    }
+    g_settingsLoadStatus.store(status, std::memory_order_release);
+}
+
+bool settingsSaveBlocked(std::filesystem::path const& path) {
+    auto const normalized = normalizedSettingsPath(path);
+    std::lock_guard lock(g_settingsStateMutex);
+    return g_settingsLoadFailures.contains(normalized)
+        && !g_settingsRecoveryApproved.contains(normalized);
+}
+
 } // namespace
+
+SettingsLoadStatus settingsLoadStatus() noexcept {
+    return g_settingsLoadStatus.load(std::memory_order_acquire);
+}
+
+void approveSettingsRecoveryAfterLoadFailure(std::filesystem::path const& path) noexcept {
+    auto const normalized = normalizedSettingsPath(path);
+    std::lock_guard lock(g_settingsStateMutex);
+    if (g_settingsLoadFailures.contains(normalized))
+        g_settingsRecoveryApproved.insert(normalized);
+}
+
+void approveSettingsRecoveryAfterLoadFailure() noexcept {
+    std::filesystem::path path;
+    {
+        std::lock_guard lock(g_settingsStateMutex);
+        path = g_lastSettingsPath;
+    }
+    if (!path.empty()) approveSettingsRecoveryAfterLoadFailure(path);
+}
 
 bool installDefaultSettingsIfMissing(
     std::filesystem::path const& path,
@@ -117,12 +181,25 @@ bool installDefaultSettingsIfMissing(
 }
 
 bool loadSettingsFile(std::filesystem::path const& path, Settings& out) {
-    if (!std::filesystem::exists(path)) return false;
+    enum class Phase { Reading, Parsing, ApplyingFields, UnsupportedVersion };
+    Phase phase = Phase::Reading;
+    noteSettingsLoadStarted(path);
+    try {
+    if (!std::filesystem::exists(path)) {
+        noteSettingsLoadFinished(path, SettingsLoadStatus::Missing);
+        return false;
+    }
     std::ifstream input(path, std::ios::binary);
     if (!input) throw std::runtime_error("无法打开配置文件");
+    phase = Phase::Parsing;
     auto const json = nlohmann::json::parse(input, nullptr, true, true);
     auto const schemaVersion = json.value("version", 0);
+    if (schemaVersion > kSettingsSchemaVersion) {
+        phase = Phase::UnsupportedVersion;
+        throw std::runtime_error("配置文件的 schema 版本高于当前 LHolo");
+    }
 
+    phase = Phase::ApplyingFields;
     auto parsed = out;
     parsed.lastStructurePath = json.value("lastStructurePath", parsed.lastStructurePath);
     if (auto const language = json.find("language");
@@ -354,16 +431,27 @@ bool loadSettingsFile(std::filesystem::path const& path, Settings& out) {
     parsed.savedLayerAxis = json.value("savedLayerAxis", parsed.savedLayerAxis);
     parsed.savedStructurePath = json.value("savedStructurePath", parsed.savedStructurePath);
     out = std::move(parsed);
+    noteSettingsLoadFinished(path, SettingsLoadStatus::Loaded);
     return true;
+    } catch (...) {
+        auto const status = phase == Phase::Reading ? SettingsLoadStatus::Unreadable
+            : phase == Phase::UnsupportedVersion ? SettingsLoadStatus::UnsupportedVersion
+            : SettingsLoadStatus::Invalid;
+        noteSettingsLoadFinished(path, status);
+        throw;
+    }
 }
 
 void saveSettingsFile(std::filesystem::path const& path, Settings const& settings) {
+    if (settingsSaveBlocked(path)) {
+        throw std::runtime_error("既存の配置ファイルを読み込めなかったため、上書き保存を拒否しました");
+    }
     std::error_code error;
     if (!path.parent_path().empty()) std::filesystem::create_directories(path.parent_path(), error);
     if (error) throw std::runtime_error(error.message());
 
     nlohmann::ordered_json json{
-        {"version", 14},
+        {"version", kSettingsSchemaVersion},
         {"lastStructurePath", settings.lastStructurePath},
         {"language", settings.language},
         {"uiScale", settings.uiScale},
@@ -458,6 +546,7 @@ void saveSettingsFile(std::filesystem::path const& path, Settings const& setting
     // Serialize before touching the destination: invalid UTF-8/allocations can
     // throw. Replacement occurs only after a complete, flushed write succeeds.
     writeAtomically(path, json.dump(2));
+    noteSettingsLoadFinished(path, SettingsLoadStatus::Loaded);
 }
 
 } // namespace lholo::settings

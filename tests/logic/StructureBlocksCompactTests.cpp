@@ -25,6 +25,13 @@ int runStructureBlocksCompactTests() {
     auto const compressedBytes=cells.storageBytes();
     check(compressedBytes<originalBytes/3,"storage capacity drops by more than 3x");
     check(cells.size()==total,"cell count unchanged");
+    check(cells.storedSize()==4,"compact stored palette size");
+    for(std::size_t i=0;i<cells.storedSize();++i)
+        check(cells.storedValue(i).materialIndex==static_cast<int>(i),"stored palette access");
+    StructureBlocks simple;
+    simple.push_back({1,2,3});
+    check(simple.storedSize()==1 && simple.storedValue(0).x==1 &&
+        simple.storedValue(0).y==2 && simple.storedValue(0).z==3,"simple stored access");
     std::uint64_t allCounts{};
     cells.forEachCountedValue([&](StructureBlock const& cell,std::uint64_t count) {
         check(cell.materialIndex>=0 && cell.materialIndex<4,"palette material");

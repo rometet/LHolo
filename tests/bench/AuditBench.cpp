@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <deque>
 #include <optional>
+#include <string>
 #include <vector>
 
 namespace {
@@ -392,7 +393,18 @@ void projectionEditMergeBench(int side, std::size_t edits) {
         side, static_cast<unsigned long long>(base->volume), edits, applied, elapsed);
 }
 } // namespace
-int main(int argc, char** argv) {    if (argc == 2 && std::string_view{argv[1]} == "--snapshot-profile") {
+
+int materialLedgerBench(std::size_t cells);
+
+int main(int argc, char** argv) {
+    if (argc == 3 && std::string_view{argv[1]} == "--material-ledger") {
+        try {
+            return materialLedgerBench(static_cast<std::size_t>(std::stoull(argv[2])));
+        } catch (...) {
+            return 2;
+        }
+    }
+    if (argc == 2 && std::string_view{argv[1]} == "--snapshot-profile") {
         snapshotProfile();
         return checksum == 0;
     }

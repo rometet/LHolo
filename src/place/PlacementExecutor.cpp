@@ -114,14 +114,6 @@
 #include <variant>
 
 namespace lholo::place {
-namespace fast {
-static bool const compareLegacy=[] {
-    char value[2]{};
-    return GetEnvironmentVariableA("LHOLO_FAST_LEGACY",value,2)==1 && value[0]=='1';
-}();
-bool legacy() noexcept { return compareLegacy; }
-}
-
 namespace {
 
 using detail::PlacementContext;
@@ -196,23 +188,16 @@ void consumeBrokenProjectionCells(LocalPlayer& player, std::uint64_t now) {
     auto const brokenCells = projection::takeBrokenProjectionCells(player);
     auto const cooldownSeconds = placementState().autoPlacementBreakCooldownSeconds();
 
-    auto const cooldownMs = static_cast<std::uint64_t>(cooldownSeconds) * 1'000;
     for (auto const& broken : brokenCells) {
         // Use the event timestamp, not the consumption timestamp. Events held
         // while placement is inactive therefore still expire after the
         // configured real-time duration and never restart when placement resumes.
         auto const key=packBlockPos(BlockPos{broken.x, broken.y, broken.z});
         // Do not mistake the user's active mining input for a rejected prediction.
-        if ((GetAsyncKeyState(VK_LBUTTON)&0x8000)==0
-            && placementState().consumeLocalPlacementRollback(key,broken.destroyedAt,now)) {
+        if (placementState().handleProjectionBreak(key,broken.destroyedAt,now,
+                (GetAsyncKeyState(VK_LBUTTON)&0x8000)!=0,cooldownSeconds)) {
             LHolo::getInstance().getSelf().getLogger().debug("EASYPLACE_LOCAL_ROLLBACK cell=({},{},{})",broken.x,broken.y,broken.z);
-            continue;
         }
-        if (cooldownSeconds<=0 || now<broken.destroyedAt || now - broken.destroyedAt >= cooldownMs) continue;
-        placementState().suppressAutoPlacement(
-            packBlockPos(BlockPos{broken.x, broken.y, broken.z}),
-            broken.destroyedAt + cooldownMs
-        );
     }
 }
 
@@ -669,6 +654,7 @@ LegacySwapAccess legacySwapAccess(LocalPlayer& player) {
 
 bool tryNativePredictedSwap(LocalPlayer& player, int sourceSlot, int targetSlot) {
     namespace qa = detail::native_inventory_swap;
+    qa::clearExchangeContext();
     if (!qa::nativeSwapEnabled(player) || legacySwapAccess(player) != LegacySwapAccess::Available
         || sourceSlot < kHotbarSlots || sourceSlot >= kInventorySlots
         || targetSlot < 0 || targetSlot >= kHotbarSlots) return false;
@@ -680,6 +666,9 @@ bool tryNativePredictedSwap(LocalPlayer& player, int sourceSlot, int targetSlot)
     if (incoming.isNull()) return false;
     auto client = ll::service::getClientInstance();
     if (!client || client->getLocalPlayer() != &player) return false;
+    qa::beginExchange(&player,static_cast<std::uint64_t>(player.getRuntimeID()),
+        placementState().placementSessionEpoch(),qa::inventorySync.load(std::memory_order_acquire),
+        sourceSlot,targetSlot,static_cast<int>(player.getDimensionId()));
     auto& log = LHolo::getInstance().getSelf().getLogger();
     auto started = std::chrono::steady_clock::now();
     struct Capture { Capture(){qa::capturing=true;qa::normalSends=0;} ~Capture(){qa::capturing=false;} } capture;
@@ -691,6 +680,7 @@ bool tryNativePredictedSwap(LocalPlayer& player, int sourceSlot, int targetSlot)
                 // No slot was written yet, so this is a refusal, not an
                 // ambiguous exchange: report it and leave placement usable.
                 log.warn("ZERO_SWAP no native legacy scope; request refused before mutation");
+                qa::clearExchangeContext();
                 return false;
             }
             touched = true;
@@ -706,11 +696,11 @@ bool tryNativePredictedSwap(LocalPlayer& player, int sourceSlot, int targetSlot)
         bool const ready = image && qa::normalSends==1 && !tx.mCurrentTransaction.get();
         log.debug("ZERO_SWAP source={} target={} normalSends={} localImage={} ready={} us={}", sourceSlot,targetSlot,qa::normalSends,image,ready,
             std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now()-started).count());
-        if (!ready) { qa::failed = true; log.warn("Native inventory exchange uncertain; placement paused"); return false; }
+        if (!ready) { qa::markFailed(); log.warn("Native inventory exchange uncertain; placement paused"); return false; }
         qa::awaitingPlace = true;
         return true;
     } catch (...) {
-        qa::failed = true;
+        qa::markFailed();
         log.warn("Native inventory exchange exception; placement paused; touched={}",touched);
         return false;
     }
@@ -2962,6 +2952,7 @@ AimPrepare prepareOrdinaryAimSelection(LocalPlayer& player, ProjectionTarget con
         if(hotbarSlot<0)return finish(AimPrepare::TickConsumed);
         bool const nativeEnabled = detail::native_inventory_swap::nativeSwapEnabled(player);
         if (nativeEnabled) {
+            detail::native_inventory_swap::ExchangeValidation exchangeValidation;
             // Native Legacy swap runs on the first eligible aim tick; its
             // inventory order and actual after-image validation stay unchanged.
             auto const session=state.placementSessionEpoch();
@@ -2971,6 +2962,7 @@ AimPrepare prepareOrdinaryAimSelection(LocalPlayer& player, ProjectionTarget con
             auto const dimension=player.getDimensionId();
             auto const runtime=static_cast<std::uint64_t>(player.getRuntimeID());
             if (!tryNativePredictedSwap(player, found.slot, hotbarSlot)) return finish(AimPrepare::TickConsumed);
+            exchangeValidation.arm();
             auto client=ll::service::getClientInstance();
             if(!client || client->getLocalPlayer()!=&player || !client->isInGameInputEnabled()
                 || structure::isGuiVisible() || !state.enabled() || state.manualMode()
@@ -2979,21 +2971,22 @@ AimPrepare prepareOrdinaryAimSelection(LocalPlayer& player, ProjectionTarget con
                 || player.getSelectedItemSlot()!=selected || &player.getLevel()!=level
                 || player.getDimensionId()!=dimension || static_cast<std::uint64_t>(player.getRuntimeID())!=runtime
                 || detail::rotationPlacementBusy(player) || detail::nativeBuildBusy(player)) {
-                detail::native_inventory_swap::failed=true;
+                detail::native_inventory_swap::markFailed();
                 return AimPrepare::TickConsumed;
             }
             state.noteHotbarSlotUsed(hotbarSlot, now);
             auto const arrived = findItemSlot(player, *target.block);
             if (arrived.slot != hotbarSlot) {
-                detail::native_inventory_swap::failed = true;
+                detail::native_inventory_swap::markFailed();
                 return finish(AimPrepare::TickConsumed);
             }
             auto const result = selectFoundHotbar(arrived);
-            if (result != AimPrepare::Ready) { detail::native_inventory_swap::failed = true; return finish(AimPrepare::TickConsumed); }
+            if (result != AimPrepare::Ready) { detail::native_inventory_swap::markFailed(); return finish(AimPrepare::TickConsumed); }
             // The held stack changed even if the selected slot number did not.
             aim.selectedSlot = hotbarSlot;
             aim.selectedAux = arrived.item->getAuxValue();
             aim.equipmentPending = true;
+            exchangeValidation.complete();
             return finish(AimPrepare::Ready);
         }
         auto const& toItem = inventory.getItem(hotbarSlot);
@@ -3212,10 +3205,8 @@ void tickEasyPlaceImpl(
         && !placementState().manualMode()
         && !placementState().rangeEnabled()
         && !placementState().easyMultiMode();
-#ifndef LHOLO_FIXTURE_NATIVE_SWAP
-    reconcileFastSwap();
-#endif
-    if (detail::native_inventory_swap::failed && placementActive) return;
+    // Keep read-only aiming/HUD updates alive while an ambiguous exchange is
+    // waiting for a complete inventory image. Dispatch is gated after the ray.
     // A packet event that was coalesced from a non-simulation thread is
     // consumed at the first safe tick. A direct event calls this body with the
     // ticket already supplied. Both paths revalidate the live after-image.
@@ -3282,8 +3273,15 @@ void tickEasyPlaceImpl(
         && !placementState().manualMode() && !placementState().rangeEnabled();
 #ifndef LHOLO_FIXTURE_NATIVE_SWAP
     if (multiPlacement && !fast::legacy()) {
+        // HUD picking is independent of the use gesture, hook admission and
+        // inventory-stop gates. Always replace the name, including with null.
+        fast::Stop reason{};
+        auto hudTarget=fastPick(*player,origin,pickRange,reason,nullptr,{},true);
+        updateAimedProjectedBlockName(
+            showProjectedBlockName && hudTarget ? hudTarget->plan.block : nullptr
+        );
+        if (detail::native_inventory_swap::failed.load(std::memory_order_acquire)) return;
         if (fast::held()) runFastPlacement(*player);
-        else updateAimedProjectedBlockName(nullptr);
         return;
     }
 #endif
@@ -3300,6 +3298,7 @@ void tickEasyPlaceImpl(
     updateAimedProjectedBlockName(
         showProjectedBlockName && target ? target->block : nullptr
     );
+    if (detail::native_inventory_swap::failed.load(std::memory_order_acquire) && placementActive) return;
     // Re-ray and re-plan the CURRENT cell, never dispatch the captured cell.
     // A direct event may follow a same-material sweep only when that exact
     // receipt target is still the live hotbar match and ownership has not moved.
@@ -3676,7 +3675,9 @@ void tickEasyPlaceImpl(
         int const sourceCount = swapCount(*found.item);
         auto const sourceData = swapUserData(*found.item);
         auto const selectedBefore = player->getSelectedItemSlot();
+        detail::native_inventory_swap::ExchangeValidation exchangeValidation;
         if (!tryNativePredictedSwap(*player, source, destination)) return;
+        exchangeValidation.arm();
         ++exchangeCount;
         exchangedSource[source] = true;
         // No references into the inventory or a previous ray survive the
@@ -3693,7 +3694,7 @@ void tickEasyPlaceImpl(
             || static_cast<std::uint64_t>(player->getRuntimeID()) != burstRuntime
             || detail::rotationPlacementBusy(*player)
             || detail::nativeBuildBusy(*player)) {
-            detail::native_inventory_swap::failed = true;
+            detail::native_inventory_swap::markFailed();
             return;
         }
         // The completed native Legacy exchange reassigns the real slot
@@ -3707,7 +3708,7 @@ void tickEasyPlaceImpl(
             || swapCount(*arrival.item) <= 0
             || swapCount(*arrival.item) != sourceCount
             || swapUserData(*arrival.item) != sourceData) {
-            detail::native_inventory_swap::failed = true;
+            detail::native_inventory_swap::markFailed();
             return;
         }
         // The burst may continue to spend the arriving stack under its own
@@ -3742,10 +3743,11 @@ void tickEasyPlaceImpl(
         // post-exchange inventory, exactly as the ordinary path derives it.
         found = findItemSlot(*player, *target->block);
         if (found.slot != destination || !found.item) {
-            detail::native_inventory_swap::failed = true;
+            detail::native_inventory_swap::markFailed();
             return;
         }
         nativeExchangeThisAction = true;
+        exchangeValidation.complete();
     }
     // R19: start the server-synchronized inventory exchange at the FIRST
     // eligible aimed game tick. The old path spent time on full native-facing
@@ -4455,7 +4457,7 @@ bool nativeSwapEnabled(Player& player) {
     auto client = ll::service::getClientInstance();
     return eligible(client && client->getLocalPlayer() == &player,
         player.getPlayerGameType() == GameType::Survival || player.getPlayerGameType() == GameType::Creative,
-        nativeSwapSenderReady(),
+        contentHookReady.load(std::memory_order_acquire) && nativeSwapSenderReady(),
         gGameTickThread.load(std::memory_order_acquire) == GetCurrentThreadId());
 }
 } // namespace native_inventory_swap
@@ -4584,11 +4586,6 @@ void notifyInventorySlotApplied(int containerId, int slot) noexcept {
             telemetry::count(telemetry::Event::ResumeReentrant);
             return;
         }
-#ifndef LHOLO_FIXTURE_NATIVE_SWAP
-        // Only a complete InventoryContent applied by origin can resolve
-        // both legs of an ambiguous fast swap. Never retry it here.
-        if (slot<0) ++fast::inventorySync;
-#endif
         auto const ticket = placementState().inventoryResumeTicket();
         if (!ticket || !ticket->ordinaryEasy
             || (slot >= 0 && slot != ticket->sourceSlot && slot != ticket->targetSlot)) return;

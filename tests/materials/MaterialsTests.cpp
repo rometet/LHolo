@@ -195,8 +195,22 @@ void testExport(std::filesystem::path const& dir) {
     check(bytes.starts_with("\xEF\xBB\xBF"),"UTF-8 BOM");
     check(bytes.find("日本語\t欄\n改行\"\"引用\"\"")!=std::string::npos,"TSV multiline/tab/quotes");
     check(bytes.find("\"'=SUM(1,2)\"")!=std::string::npos,"spreadsheet formula escaped");
-    check(bytes.find("\"liquid:water|item=\"\t\"minecraft:water\"\t\"\"\t8\t\t\tfalse\t8")!=std::string::npos,"unknown counts empty, not zero");
+    check(bytes.find("\"liquid:water|item=\"\t\"minecraft:water\"\t\"\"\t8\t\t\titem_count\tfalse\t8")!=std::string::npos,"unknown counts empty, not zero");
     check(bytes.find("original_total\t184")!=std::string::npos && bytes.find("generation\t103")!=std::string::npos,"original totals and generation metadata");
+    auto liquidRequest=captured;
+    auto liquidSnapshot=std::make_shared<MaterialListSnapshot>(*captured.snapshot);
+    auto& water=liquidSnapshot->requirements[3];
+    water.count=10;water.placed=3;water.progressKnown=true;water.sourceCells=true;
+    liquidSnapshot->available[3]=1; // Even a carried bucket is not the unit of this row.
+    liquidRequest.snapshot=liquidSnapshot;
+    auto const liquidPath=dir/L"liquid-source-cells.tsv";
+    check(writeMaterialTsv(liquidPath,liquidRequest),"liquid quantity-kind export writes");
+    auto const liquidBytes=read(liquidPath);
+    check(liquidBytes.find("quantity_kind=item_count uses item units")!=std::string::npos
+        && liquidBytes.find("shortage=remaining, not a bucket count")!=std::string::npos,
+        "TSV meaning distinguishes item counts from liquid source cells");
+    check(liquidBytes.find("\"水\"\t\"liquid:water|item=\"\t\"minecraft:water\"\t\"\"\t10\t\t7\tsource_cells\tfalse\t7\t3\t7\t0\t0")!=std::string::npos,
+        "water 10 cells minus 3 placed exports 7 remaining cells and an empty available field");
     // JE-compatible bodies route through the same request.format on the real
     // atomic writer; the body rules themselves are covered by LHoloMaterialJePortTests.
     for (auto const format : {lholo::io::MaterialExportFormat::JeCsv,lholo::io::MaterialExportFormat::JeJson}) {

@@ -16,6 +16,20 @@
 
 namespace lholo::settings {
 
+inline constexpr int kSettingsSchemaVersion = 14;
+enum class SettingsLoadStatus {
+    Missing,
+    Loaded,
+    Invalid,
+    UnsupportedVersion,
+    Unreadable,
+};
+// Per-path persistence guard. A failed existing-file load must not be
+// overwritten by shutdown or an unrelated menu save. Recovery is explicit.
+SettingsLoadStatus settingsLoadStatus() noexcept;
+void approveSettingsRecoveryAfterLoadFailure() noexcept;
+void approveSettingsRecoveryAfterLoadFailure(std::filesystem::path const& path) noexcept;
+
 struct Settings {
     std::string lastStructurePath;
     // Interface language locale code, for example "ja_JP" or "en_US".
@@ -127,6 +141,7 @@ bool installDefaultSettingsIfMissing(std::filesystem::path const& path,
                                      std::filesystem::path const& templatePath);
 
 // Returns false when the file does not exist. Throws on read or parse errors.
+// Future schema versions are rejected before any field is applied.
 bool loadSettingsFile(std::filesystem::path const& path, Settings& out);
 
 void saveSettingsFile(std::filesystem::path const& path, Settings const& settings);

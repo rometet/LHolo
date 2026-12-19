@@ -166,6 +166,50 @@ jobs:
           & .\build\windows\x64\release\LHoloVerifierRenderTests.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Build and run audited UI and API tests
+        shell: pwsh
+        run: |
+          $tests = @('LHoloRenderContractTests', 'LHoloBlockIconTests', 'LHoloMaterialJePortTests', 'LHoloHudControlApiTests')
+          xmake build -j4 @tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($test in $tests) {
+            & ".\build\windows\x64\release\$test.exe"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          xmake build -j4 LHoloExportLifecycleTests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\build\windows\x64\release\LHoloExportLifecycleTests.exe (Resolve-Path .\build\windows\x64\release\LHoloExportDialogFixture.dll).Path
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run offline placement fixtures
+        shell: pwsh
+        run: |
+          $fixtureRoot = Join-Path $env:RUNNER_TEMP 'lholo-placement-fixtures'
+          New-Item -ItemType Directory -Force -Path $fixtureRoot | Out-Null
+          python tools/test_fixture_source.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/run_fast_placement_fixture.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/run_placement_executor_fixture.py --out (Join-Path $fixtureRoot 'executor')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/run_bds_rotation_delivery_fixture.py --out (Join-Path $fixtureRoot 'bds-rotation')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/run_native_build_context_fixture.py --out (Join-Path $fixtureRoot 'native-context')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $baseline = '01fca5b0b50ab0e32617fed2a2caa50e5a6cfb87'
+          git fetch --no-tags --depth=1 origin $baseline
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/run_external_placement_expiry_fixture.py --baseline $baseline --out (Join-Path $fixtureRoot 'external-expiry')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/run_local_placement_rotation_fixture.py --out (Join-Path $fixtureRoot 'local-rotation')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Check release metadata
+        shell: pwsh
+        run: |
+          python tools/check_release_metadata.py --source . --package-dir bin/LHolo
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - uses: actions/upload-artifact@v7
         if: ${{ github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/tags/') }}
         with:

@@ -26,21 +26,30 @@ std::function<void()> fixtureDuringNativeSwap;
 bool tryNativePredictedSwap(LocalPlayer& player,int sourceSlot,int destinationSlot) {
     ++fixtureNativeSwapAttempts;
     fixtureNativeSwapSlots.emplace_back(sourceSlot,destinationSlot);
+    namespace qa=detail::native_inventory_swap;
+    qa::clearExchangeContext();
+    // Refusal and slot validation happen before the mutation boundary.
+    if (qa::failed || fixtureNativeSwapReject) return false;
+    if (sourceSlot<9 || sourceSlot>=36 || destinationSlot<0 || destinationSlot>=9
+        || player.inventory.items[sourceSlot].isNull()) return false;
+    ItemStack const incoming=player.inventory.items[sourceSlot];
+    ItemStack const outgoing=player.inventory.items[destinationSlot];
+    qa::beginExchange(&player,static_cast<std::uint64_t>(player.getRuntimeID()),
+        placementState().placementSessionEpoch(),
+        qa::inventorySync.load(std::memory_order_acquire),
+        sourceSlot,destinationSlot,player.getDimensionId());
+    // Model reentry from the native legacy scope, after the exchange identity
+    // exists and before its after-image can be validated by the caller.
     if (fixtureDuringNativeSwap) {
         auto callback=std::move(fixtureDuringNativeSwap);
         fixtureDuringNativeSwap=nullptr;
         callback();
     }
-    if (detail::native_inventory_swap::failed || fixtureNativeSwapReject) return false;
-    if (sourceSlot<9 || sourceSlot>=36 || destinationSlot<0 || destinationSlot>=9
-        || player.inventory.items[sourceSlot].isNull()) return false;
     if (fixtureNativeSwapAmbiguous) {
         std::swap(player.inventory.items[sourceSlot],player.inventory.items[destinationSlot]);
-        detail::native_inventory_swap::failed=true;
+        qa::markFailed();
         return false;
     }
-    ItemStack const incoming=player.inventory.items[sourceSlot];
-    ItemStack const outgoing=player.inventory.items[destinationSlot];
     std::swap(player.inventory.items[sourceSlot],player.inventory.items[destinationSlot]);
     if (fixtureNativeSwapFault==3) player.inventory.items[destinationSlot].count=0;
     if (fixtureNativeSwapFault==4) player.inventory.items[destinationSlot].userData="foreign-owner";
@@ -62,7 +71,7 @@ bool tryNativePredictedSwap(LocalPlayer& player,int sourceSlot,int destinationSl
     bool const image=same(player.inventory.items[sourceSlot],outgoing)
         && same(player.inventory.items[destinationSlot],incoming);
     if (!image || detail::native_inventory_swap::normalSends!=1) {
-        detail::native_inventory_swap::failed=true;
+        qa::markFailed();
         return false;
     }
     detail::native_inventory_swap::awaitingPlace=true;

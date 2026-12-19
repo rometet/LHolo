@@ -4,9 +4,15 @@
 // one normal ItemStackRequest. No server behavior pack or custom command.
 #include "structure/ClientOnlyGrab.h"
 #include "place/PlacementExecutor.h"
+#include "place/NativeInventorySwap.h"
 #include "structure/MaterialTracker.h"
 #include "structure/MaterialGrabRules.h"
+#include "structure/MaterialGrabTargetPolicy.h"
+#include "structure/NativeMaterialQuantity.h"
+#include "mc/world/level/block/actor/ChestBlockActor.h"
+#include "mc/world/level/block/actor/BlockActorType.h"
 #include "structure/InventoryContents.h"
+#include "place/PlacementState.h"
 #include "structure/StructureUiState.h"
 #include "structure/StructureSession.h"
 #include "app/HookLifecycle.h"
@@ -98,6 +104,7 @@ struct SilentSession {
     SharedTypes::Legacy::ContainerType type{SharedTypes::Legacy::ContainerType::Container};
     FullContainerName sourceName{};
     ContainerEnumName expectedSource{ContainerEnumName::LevelEntityContainer};
+    MaterialGrabTarget target{};
     std::vector<Slot> slots;
     std::optional<ItemStackRequestId> requestId;
     std::vector<BatchReceipt> batch;
@@ -105,6 +112,52 @@ struct SilentSession {
 };
 std::mutex mutex;
 SilentSession sess;
+
+MaterialGrabBlockPos grabBlockPos(BlockPos const& pos) noexcept {
+    return {pos.x,pos.y,pos.z};
+}
+
+MaterialGrabTarget makeGrabTarget(
+    LocalPlayer& player, BlockPos const& pos, std::string const& blockId
+) {
+    MaterialGrabTarget target{};
+    target.primary=grabBlockPos(pos);
+    target.actorRuntimeId=static_cast<std::uint64_t>(player.getRuntimeID());
+    target.worldGeneration=place::detail::PlacementState::getInstance().placementSessionEpoch();
+    target.dimension=static_cast<int>(player.getDimensionId());
+    if(blockId=="minecraft:chest" || blockId=="minecraft:trapped_chest") {
+        auto& blocks=player.getDimension().getBlockSourceFromMainChunkSource();
+        return makeGrabTarget(target,[&](MaterialGrabBlockPos at)->ChestPairInfo {
+            BlockPos const here{at.x,at.y,at.z};
+            auto const& block=blocks.getBlock(here);
+            auto* actor=blocks.getBlockEntity(here);
+            if(block.getTypeName()!=blockId || !actor || actor->mType!=BlockActorType::Chest
+                || grabBlockPos(actor->getPosition())!=at)return {};
+            auto* chest=static_cast<ChestBlockActor*>(actor);
+            if(!chest->mLargeChestPaired)return {};
+            return {chest,chest->mLargeChestPaired,grabBlockPos(chest->mLargeChestPairedPosition.get()),
+                nativeMaterialDirection(block),chest->mPairLead};
+        });
+    }
+    return target;
+}
+
+bool grabOwnerMatches(MaterialGrabTarget const& target) {
+    auto client=ll::service::getClientInstance();
+    auto* player=client?client->getLocalPlayer():nullptr;
+    return player
+        && target.actorRuntimeId==static_cast<std::uint64_t>(player->getRuntimeID())
+        && target.worldGeneration==place::detail::PlacementState::getInstance().placementSessionEpoch()
+        && target.dimension==static_cast<int>(player->getDimensionId());
+}
+
+bool hasMaterialGrabBudget(LocalPlayer& player) {
+    auto hud=StructureUiState::getInstance().materialHudView();
+    if(!hud || !hud->ready || hud->requirements.empty())return false;
+    bool complete=true;
+    auto const carried=structure::countInventoryItems(player,&complete);
+    return !computeGrabBudget(hud->requirements,carried,complete).empty();
+}
 
 // A name is not stack identity: distinguish aux, block variants, custom data,
 // enchantments and container contents using Bedrock's own descriptor encoding.
@@ -174,20 +227,17 @@ bool armFromPacketBlock(BlockPos const& pos,char const* trigger) {
     auto client=ll::service::getClientInstance();
     auto* player=client?client->getLocalPlayer():nullptr;
     if(!player || !StructureSession::getInstance().loaded())return false;
-    auto hud=StructureUiState::getInstance().materialHudView();
-    if(!hud || !hud->ready || hud->requirements.empty())return false;
+    if(!hasMaterialGrabBudget(*player))return false;
     auto const& block=player->getDimension()
         .getBlockSourceFromMainChunkSource().getBlock(pos);
     if(!validContainerBlock(&block))return false;
-    bool complete=true;
-    auto const carried=structure::countInventoryItems(*player,&complete);
-    if(computeGrabBudget(hud->requirements,carried,complete).empty())return false;
     std::lock_guard lock(mutex);
     if(sess.phase!=SilentSession::Phase::Idle)return false;
     sess={};
     sess.phase=SilentSession::Phase::Armed;
     sess.begun=GetTickCount64();
     auto const& id=block.getTypeName();
+    sess.target=makeGrabTarget(*player,pos,id);
     sess.expectedSource=id=="minecraft:barrel"
         ? ContainerEnumName::BarrelContainer
         : (id=="minecraft:shulker_box" || id.ends_with("_shulker_box"))
@@ -294,10 +344,8 @@ LL_TYPE_INSTANCE_HOOK(SilentContainerOpenHook,ll::memory::HookPriority::Normal,
     NetworkIdentifier const& source,ContainerOpenPacket const& packet) {
     app::hook_lifecycle::DetourGuard guard;
     if(guard && installed.load(std::memory_order_acquire) && enabled()) {
-        // Remote servers can skip the local GameMode hook altogether.
-        // Last-chance arming happens BEFORE origin() can create a UIScene.
-        if(packet.mType==SharedTypes::Legacy::ContainerType::Container)
-            armFromPacketBlock(*packet.mPos,"ContainerOpen");
+        // Arm only from an actual outgoing use action or GameMode. A container
+        // open packet alone must never turn an unrelated GUI into a grab.
         std::lock_guard lock(mutex);
         if(enabled() && chordPressed()) {
             static std::atomic<int> diagnosticCount{};
@@ -306,17 +354,36 @@ LL_TYPE_INSTANCE_HOOK(SilentContainerOpenHook,ll::memory::HookPriority::Normal,
                     "MATERIAL_GRAB_CLIENT_ONLY_OPEN_TRACE phase={} age_ms={}",
                     static_cast<int>(sess.phase),GetTickCount64()-sess.begun);
         }
-        if(sess.phase==SilentSession::Phase::Armed
-            && GetTickCount64()-sess.begun<kOpenTimeout
-            && packet.mType==SharedTypes::Legacy::ContainerType::Container) {
-            sess.phase=SilentSession::Phase::Open;
-            sess.containerId=packet.mContainerId;
-            sess.type=packet.mType;
-            log("SERVER_CONTAINER_OPEN",static_cast<int>(packet.mContainerId));
-            return; // No UIScene -> HUD and camera stay in the world.
+        if(sess.phase==SilentSession::Phase::Armed) {
+            auto const decision=decideMaterialGrabOpen({
+                true,chordPressed(),GetTickCount64()-sess.begun<kOpenTimeout,
+                packet.mType==SharedTypes::Legacy::ContainerType::Container,
+                grabOwnerMatches(sess.target),
+                materialGrabTargetContains(sess.target,grabBlockPos(*packet.mPos))});
+            if(decision==MaterialGrabOpenDecision::Accept) {
+                sess.phase=SilentSession::Phase::Open;
+                sess.containerId=packet.mContainerId;
+                sess.type=packet.mType;
+                log("SERVER_CONTAINER_OPEN",static_cast<int>(packet.mContainerId));
+                return; // No UIScene -> HUD and camera stay in the world.
+            }
+            if(decision==MaterialGrabOpenDecision::Reject) {
+                // A delayed response for A must not consume B's ordinary GUI.
+                sess={};
+                log("CONTAINER_TARGET_REJECTED",static_cast<int>(packet.mContainerId));
+            }
         }
     }
     origin(source,packet);
+}
+namespace swapSync=lholo::place::detail::native_inventory_swap;
+swapSync::InventoryOwner inventoryOwner() {
+    auto client=ll::service::getClientInstance();
+    auto* player=client?client->getLocalPlayer():nullptr;
+    if(!player)return {};
+    return {player,static_cast<std::uint64_t>(player->getRuntimeID()),
+        place::detail::PlacementState::getInstance().placementSessionEpoch(),
+        static_cast<int>(player->getDimensionId())};
 }
 LL_TYPE_INSTANCE_HOOK(SilentInventoryContentHook,ll::memory::HookPriority::Normal,
     LegacyClientNetworkHandler,&LegacyClientNetworkHandler::$handle,void,
@@ -325,6 +392,11 @@ LL_TYPE_INSTANCE_HOOK(SilentInventoryContentHook,ll::memory::HookPriority::Norma
     bool consumed=false;
     if(guard && installed.load(std::memory_order_acquire)) {
         std::lock_guard lock(mutex);
+        if(sess.phase!=SilentSession::Phase::Idle && !grabOwnerMatches(sess.target)) {
+            // World/dimension/actor changed: consume nothing and send no close
+            // for the old container into the new session.
+            sess={};
+        }
         if(sess.phase==SilentSession::Phase::Open
             && sess.containerId==packet.mInventoryId) {
             sess.slots.clear();
@@ -363,9 +435,23 @@ LL_TYPE_INSTANCE_HOOK(SilentInventoryContentHook,ll::memory::HookPriority::Norma
             }
         }
     }
+    bool const inventoryPacket=guard && !consumed && installed.load(std::memory_order_acquire)
+        && packet.mInventoryId==ContainerID::Inventory;
+    auto const before=inventoryPacket?inventoryOwner():swapSync::InventoryOwner{};
     if(!consumed)origin(source,packet);
-    if(guard && !consumed && installed.load(std::memory_order_acquire)
-        && packet.mInventoryId==ContainerID::Inventory) {
+    if(inventoryPacket && installed.load(std::memory_order_acquire)) {
+        auto client=ll::service::getClientInstance();
+        auto* player=client?client->getLocalPlayer():nullptr;
+        if(!player || player!=before.player)return;
+        auto& inventory=player->getInventory();
+        if(!swapSync::reconcileFailed(before,inventoryOwner(),inventory.getContainerSize(),
+            packet.mSlots->size(),[&](int i){
+                auto const& desc=packet.mSlots->at(i);
+                auto const& held=inventory.getItem(i);
+                if(desc.mStackSize==0)return held.isNull() && (!desc.mImpl || !desc.mImpl->isValid());
+                return !held.isNull() && desc.mStackSize==held.mCount
+                    && desc.mNetIdVariant.get()==held.mNetIdVariant.get() && sameGrabIdentity(desc,held);
+            }))return;
         lholo::place::detail::notifyInventorySlotApplied(
             static_cast<int>(packet.mInventoryId),-1);
     }
@@ -377,6 +463,7 @@ LL_TYPE_INSTANCE_HOOK(SilentInventorySlotHook,ll::memory::HookPriority::Normal,
     bool ignore=false;
     if(guard && installed.load(std::memory_order_acquire)) {
         std::lock_guard lock(mutex);
+        if(sess.phase!=SilentSession::Phase::Idle && !grabOwnerMatches(sess.target)) sess={};
         ignore=sess.phase!=SilentSession::Phase::Idle
             && sess.containerId!=ContainerID::None
             && sess.containerId==packet.mInventoryId;
@@ -394,6 +481,7 @@ LL_TYPE_INSTANCE_HOOK(SilentResponseHook,ll::memory::HookPriority::Normal,
     app::hook_lifecycle::DetourGuard guard;
     if(guard && installed.load(std::memory_order_acquire)) {
         std::lock_guard lock(mutex);
+        if(sess.phase!=SilentSession::Phase::Idle && !grabOwnerMatches(sess.target)) sess={};
         if(sess.phase==SilentSession::Phase::Waiting && sess.requestId) {
             for(auto const& resp:*packet.mResponses) {
                 if(resp.mClientRequestId->mRawId!=sess.requestId->mRawId)continue;
@@ -481,14 +569,14 @@ LL_TYPE_INSTANCE_HOOK(SilentUseHook,ll::memory::HookPriority::High,
         && validContainerBlock(target)) {
         auto client=ll::service::getClientInstance();
         auto* player=client?client->getLocalPlayer():nullptr;
-        auto hud=StructureUiState::getInstance().materialHudView();
         // A local world runs client and integrated-server Player instances
         // in the same process. Their pointers differ even for the same human.
         // Compare the server-assigned actor identity instead of addresses.
         bool const sameActor=player
             && mPlayer.getOrCreateUniqueID()==player->getOrCreateUniqueID();
         bool const hasStructure=static_cast<bool>(StructureSession::getInstance().loaded());
-        bool const needs=hud && hud->ready && !hud->requirements.empty();
+        bool const needs=sameActor && hasStructure && player
+            && hasMaterialGrabBudget(*player);
         if(!sameActor || !hasStructure || !needs) {
             static std::atomic<int> rejectedCount{};
             if(rejectedCount.fetch_add(1,std::memory_order_relaxed)<12)
@@ -504,6 +592,7 @@ LL_TYPE_INSTANCE_HOOK(SilentUseHook,ll::memory::HookPriority::High,
                 sess={};
                 sess.phase=SilentSession::Phase::Armed;
                 auto const blockId=target->getTypeName();
+                sess.target=makeGrabTarget(*player,at,blockId);
                 sess.expectedSource=blockId=="minecraft:barrel"
                     ? ContainerEnumName::BarrelContainer
                     : ((blockId=="minecraft:shulker_box" ||
@@ -524,6 +613,7 @@ bool submitBatch(LocalPlayer& player) {
     std::vector<ItemStackNetIdVariant> destinationIds;
     {
         std::lock_guard lock(mutex);
+        if(sess.phase!=SilentSession::Phase::Idle && !grabOwnerMatches(sess.target)) sess={};
         if(sess.phase!=SilentSession::Phase::Ready)return false;
         auto const now=GetTickCount64();
         if(now-sess.begun>kMaxSessionMs
@@ -629,6 +719,7 @@ bool submitBatch(LocalPlayer& player) {
     entry.mActions->swap(preparedActions);    req.mRequests->swap(requests);
     {
         std::lock_guard lock(mutex);
+        if(sess.phase!=SilentSession::Phase::Idle && !grabOwnerMatches(sess.target)) sess={};
         if(sess.phase!=SilentSession::Phase::Waiting)return false;
         sess.requestId=requestId;
     }
@@ -646,10 +737,16 @@ LL_TYPE_INSTANCE_HOOK(SilentTickHook,ll::memory::HookPriority::Low,
     if(!guard || !installed.load(std::memory_order_acquire))return;
     auto now=GetTickCount64();
     SilentSession::Phase phase;std::uint64_t start=0,last=0;
+    bool ownerChanged=false;
     {
         std::lock_guard lock(mutex);
+        if(sess.phase!=SilentSession::Phase::Idle && !grabOwnerMatches(sess.target)) {
+            sess={};
+            ownerChanged=true;
+        }
         phase=sess.phase;start=sess.begun;last=sess.lastSent;
     }
+    if(ownerChanged)return; // Do not close the old container in a new world.
     if(phase!=SilentSession::Phase::Idle && now-start>kMaxSessionMs) {
         closeSession();
         return;
@@ -664,6 +761,7 @@ LL_TYPE_INSTANCE_HOOK(SilentTickHook,ll::memory::HookPriority::Low,
             std::vector<BatchReceipt> moves;
             {
                 std::lock_guard lock(mutex);
+                if(sess.phase!=SilentSession::Phase::Idle && !grabOwnerMatches(sess.target)) sess={};
                 if(sess.phase!=SilentSession::Phase::AwaitingInventory)return;
                 moves=sess.batch;
             }
@@ -798,6 +896,7 @@ void setClientOnlyGrabEnabled(bool enable) {
 }
 
 bool installClientOnlyGrabHooks() {
+    swapSync::contentHookReady=false;
     installed=false;
     if(SilentContainerOpenHook::hook()!=0)return false;
     if(SilentInventoryContentHook::hook()!=0)goto failOpen;
@@ -808,6 +907,7 @@ bool installClientOnlyGrabHooks() {
     requestTraceInstalled.store(SilentRequestTraceHook::hook()==0,
         std::memory_order_release);
     installed=true;
+    swapSync::contentHookReady=true;
     LHolo::getInstance().getSelf().getLogger().info(
         "MATERIAL_GRAB_CLIENT_ONLY_HOOKS_READY enabled={}",enabled());
     return true;
@@ -819,6 +919,7 @@ failOpen: SilentContainerOpenHook::unhook();
     return false;
 }
 bool uninstallClientOnlyGrabHooks() {
+    swapSync::contentHookReady=false;
     installed=false;
     if(requestTraceInstalled.exchange(false,std::memory_order_acq_rel))
         SilentRequestTraceHook::unhook();

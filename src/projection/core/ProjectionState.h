@@ -255,7 +255,11 @@ struct ProjectionState {
     // Bit 0: real body has expected item/block type (may have wrong states);
     // bit 1: liquid layer has expected type. Completeness still uses
     // progressCorrect. This separate mask is only for material quantity.
-    std::vector<uchar>              progressMaterialTypePresent;
+    // Copy-on-write so full HUD baselines can share this buffer without
+    // copying every cell while the projection state lock is held.
+    std::shared_ptr<MaterialPresence> progressMaterialTypePresent{
+        std::make_shared<MaterialPresence>()
+    };
     // False while a transform/move/structure change has invalidated the mask
     // and the correction scan is rebuilding it. Capture must not publish a
     // partially rebuilt mask during that window.

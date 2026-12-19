@@ -1,5 +1,7 @@
 from pathlib import Path
-import subprocess,json
+from fixture_toolchain import resolve_toolchain, environment, metadata
+from fixture_source import SourceExtractor, decode_source
+import subprocess,json,hashlib
 import argparse
 parser=argparse.ArgumentParser(description='Prove expired external status owners are retired; baseline must demonstrate the original regression.')
 parser.add_argument('--out', type=Path, required=True)
@@ -11,14 +13,6 @@ repo=Path(__file__).resolve().parents[1]
 baseline=subprocess.check_output(['git','show',args.baseline+':src/place/PlacementRotationDelivery.cpp'],cwd=repo)
 (root/'PlacementRotationDelivery.cpp.before').write_bytes(baseline)
 files={'before':root/'PlacementRotationDelivery.cpp.before','after':repo/'src/place/PlacementRotationDelivery.cpp'}
-def function(s):
- p=s.index('lholo_flexible_placement_v2_get_status() noexcept {')
- start=s.index('{',p); depth=1; end=start+1
- while depth:
-  if s[end]=='{': depth+=1
-  elif s[end]=='}': depth-=1
-  end+=1
- return s[p:end]
 prefix=r'''
 #include "place/FlexiblePlacementBridge.h"
 #include <atomic>
@@ -30,8 +24,9 @@ std::uint64_t clockMs=1000;
 std::uint64_t GetTickCount64(){return clockMs;}
 void traceFlexibleDelivery(char const*, ...) noexcept {}
 struct PlacementState {
- bool e{},m{},r{}; std::uint64_t epoch=5;
+ bool e{},m{},r{},pro{}; std::uint64_t epoch=5;
  bool enabled()const{return e;}bool manualMode()const{return m;}bool rangeEnabled()const{return r;}
+ bool easyMultiMode()const{return pro;}
  std::uint64_t manualInputEpoch()const{return epoch;}
  static PlacementState& getInstance(){static PlacementState s;return s;}
 };
@@ -53,21 +48,36 @@ int main(){
 }
 '''
 results={}
+toolchain=resolve_toolchain()
 for tag,p in files.items():
  out=root/('status-'+tag);out.mkdir(exist_ok=True)
- (out/'test.cpp').write_text(prefix+function(p.read_text(encoding='utf-8-sig'))+main,encoding='utf-8')
- cmd=f'''@echo off
-call "C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat" >nul
-cd /d "{out}"
-"E:\\rufu client\\.tools\\llvm-22.1.8\\bin\\clang-cl.exe" /nologo /std:c++20 /EHsc /utf-8 /I"{repo/'src'}" test.cpp /Fetest.exe
-if errorlevel 1 exit /b 2
-test.exe
-exit /b %errorlevel%
-'''
- (out/'run.cmd').write_text(cmd)
- r=subprocess.run(['cmd','/c',str(out/'run.cmd')],capture_output=True,cwd=out)
+ env=environment(toolchain,out)
+ source_bytes=p.read_bytes()
+ parts=SourceExtractor(decode_source(p),['status'])
+ body=parts.function('status','lholo_flexible_placement_v2_get_status() noexcept {').text
+ parts.finish('expiry_'+tag)
+ (out/'test.cpp').write_text(prefix+body+main,encoding='utf-8')
+ argv=[str(toolchain['clang_cl']),'/nologo','/std:c++20','/EHsc','/utf-8','/I'+str(repo/'src'),'test.cpp','/Fetest.exe']
+ r=subprocess.run(argv,capture_output=True,cwd=out,env=env)
+ (out/'build.log').write_bytes(r.stdout+r.stderr)
+ if r.returncode:
+  raise RuntimeError(f"{tag} compilation failed, see {out / 'build.log'}")
+ r=subprocess.run([str(out/'test.exe')],capture_output=True,cwd=out,env=env)
  (out/'run.log').write_bytes(r.stdout+r.stderr)
- results[tag]={'exit':r.returncode,'output':(r.stdout+r.stderr).decode('utf-8',errors='replace')}
+ results[tag]={'exit':r.returncode,'output':(r.stdout+r.stderr).decode('utf-8',errors='replace'),
+  'input_sha256':hashlib.sha256(source_bytes).hexdigest(),
+  'extracted_sha256':hashlib.sha256(body.encode()).hexdigest(),
+  'test_sha256':hashlib.sha256((out/'test.cpp').read_bytes()).hexdigest(),
+  'toolchain':metadata(toolchain),'argv':argv}
  print(tag,results[tag])
 (root/'STATUS_EXPIRY_RESULTS.json').write_text(json.dumps(results,indent=2))
-assert results['before']['exit']==1 and results['after']['exit']==0,results
+expected = [
+ 'FAIL expired request not reported as competing owner',
+ 'FAIL expired payload released without waiting for another queue call',
+ 'FAIL retired input epoch not reported busy',
+ 'FAIL retired epoch payload released',
+ 'STATUS_EXPIRY checks=8 failures=4',
+]
+for tag, code, lines in [('before', 1, expected), ('after', 0, ['STATUS_EXPIRY checks=8 failures=0'])]:
+ if results[tag]['exit'] != code or results[tag]['output'].splitlines() != lines:
+  raise RuntimeError(f'Unexpected {tag} status regression result: {results[tag]}')

@@ -2,6 +2,8 @@
 // thread; the worker consumes immutable palette metadata and correction deltas.
 #include "structure/MaterialTracker.h"
 #include "structure/InventoryContents.h"
+#include "structure/MaterialLedger.h"
+#include "structure/MaterialLedgerWorker.h"
 #include "structure/NativeMaterialQuantity.h"
 #include "structure/MaterialObservation.h"
 #include "structure/StructureLoader.h"
@@ -11,53 +13,35 @@
 #include "structure/SchematicRuntime.h"
 #include "structure/ClientOnlyGrab.h"
 #include "projection/Projection.h"
-#include "app/FutureResult.h"
-#include "app/NativeCallbackBoundary.h"
 #include "mc/client/player/LocalPlayer.h"
 #include "mc/world/item/ItemStack.h"
 #include <Windows.h>
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <chrono>
-#include <future>
 #include <map>
+#include <chrono>
 #include <unordered_map>
 #include <utility>
 #include <stdexcept>
 
 namespace lholo::structure::detail {
 namespace {
-using Key=projection::MaterialProgressKey;
-using Input=projection::MaterialProgressSnapshot;
+namespace material = lholo::structure::detail::material;
+using material::Definition;
+using material::Input;
+using material::Key;
+using material::Ledger;
+using material::Palette;
+using material::ScopeCounts;
+using material::buildLedger;
+using material::currentLedgerResult;
 constexpr std::uint64_t interval=400;
 std::atomic_bool invalidated{}, inventoryRequested{};
-struct Definition {
-    std::size_t bucket{};
-    unsigned quantity{};
-    std::array<int,3> partner{};
-    bool paired{}, secondary{};
-    std::string family;
-};
-struct Palette {
-    std::shared_ptr<LoadedStructure const> source;
-    std::unordered_map<Block const*,Definition> definitions;
-    std::vector<MaterialRequirement> rows;
-};
-struct ScopeCounts {
-    std::vector<MaterialUnits> rows;
-};
-struct Ledger {
-    Key key{};
-    bool live{};
-    std::shared_ptr<Palette const> palette;
-    ScopeCounts whole,visible;
-    std::vector<std::uint8_t> observations;
-    // Only multi-cell objects need an explicit relationship.
-    std::unordered_map<std::size_t,std::size_t> partners;
-};
+struct PaletteBuilder;
 struct Worker {
-    std::optional<std::future<Ledger>> pending;
+    std::unique_ptr<PersistentResultWorker<Ledger>> executor;
+    std::shared_ptr<PaletteBuilder> building;
     std::optional<Ledger> baseline;
     std::shared_ptr<Palette const> palette;
     InventoryItemCounts inventory;
@@ -65,18 +49,27 @@ struct Worker {
     std::uint64_t nextScan{},nextInventory{},publishedToken{},publishedHudRevision{};
     bool dirty{true}, requested{};
     std::optional<Key> publishedKey;
+
+    void reset() {
+        if(executor)executor->stop();
+        executor.reset();building.reset();baseline.reset();palette.reset();
+        inventory={};inventoryComplete=false;
+        nextScan=nextInventory=publishedToken=publishedHudRevision=0;
+        dirty=true;requested=false;publishedKey.reset();
+    }
 };
 Worker& worker(){static Worker value;return value;}
-bool sameScope(Key const& a,Key const& b) {
-    auto copy=a;copy.progressRevision=b.progressRevision;return copy==b;
-}
-Definition const* definition(Palette const& p,Block const* b) {
-    auto it=p.definitions.find(b);return it==p.definitions.end()?nullptr:&it->second;
-}
-std::shared_ptr<Palette const> makePalette(std::shared_ptr<LoadedStructure const> const& loaded) {
-    auto p=std::make_shared<Palette>();p->source=loaded;
+constexpr std::size_t paletteStoredCellsPerTick=8192;
+constexpr std::size_t paletteDefinitionsPerTick=32;
+struct PaletteBuilder {
+    std::shared_ptr<Palette> palette;
     std::map<std::string,std::size_t> identities;
-    auto add=[&](Block const* b){
+    std::size_t offset{};
+    explicit PaletteBuilder(std::shared_ptr<LoadedStructure const> const& loaded) {
+        palette=std::make_shared<Palette>();palette->source=loaded;
+    }
+    void add(Block const* b){
+        auto& p=palette;
         if(!b || p->definitions.contains(b))return;
         Definition def{};
         auto const name=b->getTypeName();
@@ -125,84 +118,10 @@ std::shared_ptr<Palette const> makePalette(std::shared_ptr<LoadedStructure const
         }
         if(def.paired)def.family=name;
         p->definitions.emplace(b,def);
-    };
-    loaded->renderBlocks.forEachStoredValue([&](auto const& cell){add(cell.block);add(cell.liquid);});
-    return p;
-}
-bool visibleCell(Ledger const& l,StructureBlock const& entry){
-    if(!l.live)return true;
-    auto const& s=*l.palette->source;
-    auto layer=layerOf({{s.sizeX,s.sizeY,s.sizeZ},{},l.key.rotation,l.key.mirror},
-        {entry.x,entry.y,entry.z},l.key.layerAxis);
-    return projection::isLayerVisible(layer,l.key.layerDisplayMode,l.key.displayLayer,
-        entry.materialIndex,entry.liquidMaterialIndex,l.key.layerAxis);
-}
-void accumulate(Ledger& l,std::size_t index,bool add,bool body=true,bool liquid=true){
-    auto const& cells=l.palette->source->renderBlocks;
-    auto entry=cells[index];
-    auto apply=[&](Definition const* d,MaterialUnits value,bool visible){
-        if(!d || !d->quantity)return;
-        auto update=[&](ScopeCounts& counts){
-            auto& row=counts.rows[d->bucket];
-            if(add)addUnits(row,value);
-            else if(!subtractUnits(row,value))throw std::runtime_error("material ledger delta mismatch");
-        };
-        update(l.whole);if(visible)update(l.visible);
-    };
-    if(body)if(auto d=definition(*l.palette,entry.block);d && d->quantity){
-        auto it=l.partners.find(index);
-        if(it==l.partners.end())apply(d,observedUnits(d->quantity,l.observations[index],false),visibleCell(l,entry));
-        else {
-            auto peer=it->second;
-            if(index==materialPairOwner(index,peer,d->secondary))apply(d,pairedUnits(l.observations[index],l.observations[peer]),
-                visibleCell(l,entry)||visibleCell(l,cells[peer]));
-        }
     }
-    if(liquid)if(auto d=definition(*l.palette,entry.liquid);d && d->quantity)
-        apply(d,observedUnits(d->quantity,l.observations[index],true),visibleCell(l,entry));
-}
-Ledger buildLedger(std::shared_ptr<Palette const> palette, std::optional<Input> input, std::optional<Ledger> old) {
-    if(input && input->incremental && old && old->palette==palette && sameScope(old->key,input->key)) {
-        auto l=std::move(*old);
-        auto const& cells=palette->source->renderBlocks;
-        for(auto const& change:input->changes){
-            if(change.index>=cells.size() || l.observations[change.index]!=change.before)
-                throw std::runtime_error("material observation history mismatch");
-            auto pair=l.partners.find(change.index);
-            auto owner=change.index;
-            if(pair!=l.partners.end()){
-                auto const* def=definition(*l.palette,cells[change.index].block);
-                owner=materialPairOwner(change.index,pair->second,def->secondary);
-            }
-            accumulate(l,owner,false,true,false);
-            accumulate(l,change.index,false,false,true);
-            l.observations[change.index]=change.after;
-            accumulate(l,owner,true,true,false);
-            accumulate(l,change.index,true,false,true);
-        }
-        l.key=input->key;return l;
-    }
-    Ledger l;l.palette=std::move(palette);l.live=input.has_value();
-    if(input)l.key=input->key;
-    auto const& cells=l.palette->source->renderBlocks;
-    l.observations=input?std::move(input->materialTypePresent):std::vector<std::uint8_t>(cells.size(),0);
-    if(l.observations.size()!=cells.size())throw std::runtime_error("material observation size mismatch");
-    l.whole.rows.resize(l.palette->rows.size());l.visible.rows.resize(l.palette->rows.size());
-    for(std::size_t i=0;i<cells.size();++i){
-        auto e=cells[i];auto d=definition(*l.palette,e.block);
-        if(!d || !d->quantity || !d->paired || l.partners.contains(i))continue;
-        auto peer=cells.find(e.x+d->partner[0],e.y+d->partner[1],e.z+d->partner[2]);
-        if(!peer || *peer==i || l.partners.contains(*peer))continue;
-        auto other=definition(*l.palette,cells[*peer].block);
-        if(!other || !other->paired || !other->quantity)continue;
-        if(materialPairMatches(d->family,other->family,d->partner,other->partner,
-            d->secondary,other->secondary,d->bucket,other->bucket)){
-            l.partners.emplace(i,*peer);l.partners.emplace(*peer,i);
-        }
-    }
-    for(std::size_t i=0;i<cells.size();++i)accumulate(l,i,true);
-    return l;
-}
+    void add(StructureBlock const& cell){add(cell.block);add(cell.liquid);}
+    std::shared_ptr<Palette const> finish(){return std::move(palette);}
+};
 MaterialListSnapshot makeView(Ledger const& l,ScopeCounts const& counts,Worker const& w,
     std::uint64_t token,std::string const& source,bool visible){
     MaterialListSnapshot view;view.scope={l.palette->source->generation,token};view.source=source;
@@ -260,13 +179,20 @@ void tickMaterialTracker(LocalPlayer& player){
     auto& w=worker();auto& ui=StructureUiState::getInstance();
     auto const loaded=StructureSession::getInstance().loaded();
     bool reset=invalidated.exchange(false,std::memory_order_acq_rel);
-    if(reset || (w.palette && w.palette->source!=loaded)){
-        w.palette.reset();w.baseline.reset();w.publishedKey.reset();w.requested=false;w.dirty=true;w.nextScan=0;w.nextInventory=0;
+    bool const sourceChanged=(w.palette && w.palette->source!=loaded)
+        || (w.building && w.building->palette->source!=loaded);
+    if(reset || sourceChanged){
+        w.building.reset();w.palette.reset();w.baseline.reset();w.publishedKey.reset();
+        w.requested=false;w.dirty=true;w.nextScan=0;w.nextInventory=0;
     }
-    if(w.pending && w.pending->wait_for(std::chrono::milliseconds{0})==std::future_status::ready){
+    // Sample once. A completion later this tick must be collected before resubmission.
+    bool const idle=!w.executor || !w.executor->busy();
+    if(w.executor && idle){
         try{
-            auto result=app::takeFutureResult(w.pending);
-            if(w.palette && result.palette==w.palette){w.baseline=std::move(result);w.dirty=true;}
+            if(w.executor->consumeFailed()){w.baseline.reset();w.dirty=true;w.nextScan=0;}
+            if(auto result=w.executor->poll();result && w.palette && currentLedgerResult(*result,w.palette)){
+                w.baseline=std::move(*result);w.dirty=true;
+            }
         }catch(...){w.baseline.reset();w.dirty=true;w.nextScan=0;}
     }
     if(!loaded)return;
@@ -274,7 +200,29 @@ void tickMaterialTracker(LocalPlayer& player){
     w.requested |= requested;
     bool const active=requested || (w.requested && !ui.materialListReady()) || ui.guiVisible() || ui.materialHudEnabled() || clientOnlyGrabEnabled();
     if(!active)return;
-    if(!w.palette)w.palette=makePalette(loaded);
+    if(!w.palette){
+        if(!w.building)w.building=std::make_shared<PaletteBuilder>(loaded);
+        auto& builder=*w.building;
+        auto const& blocks=loaded->renderBlocks;
+        auto const stored=blocks.storedSize();
+        if(builder.offset>stored){w.building.reset();return;}
+        auto const end=builder.offset+std::min(paletteStoredCellsPerTick,stored-builder.offset);
+        try{
+            auto const deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(1);
+            auto const limit=builder.palette->definitions.size()+paletteDefinitionsPerTick;
+            while(builder.offset<end){
+                builder.add(blocks.storedValue(builder.offset++));
+                if(builder.palette->definitions.size()>=limit ||
+                    (builder.offset%64==0 && std::chrono::steady_clock::now()>=deadline))break;
+            }
+        }catch(...){
+            w.building.reset();
+            throw;
+        }
+        if(builder.offset<stored)return;
+        w.palette=builder.finish();
+        w.building.reset();
+    }
     auto key=projection::getMaterialProgressKey();
     if(key && key->structureGeneration!=loaded->generation)key.reset();
     auto now=GetTickCount64();
@@ -285,19 +233,19 @@ void tickMaterialTracker(LocalPlayer& player){
         w.inventory=std::move(inventory);w.inventoryComplete=complete;w.nextInventory=now+interval;
     }
     // Reject old layer/origin immediately even while a delta worker owns the baseline.
-    if(w.publishedKey && (!key || !sameScope(*w.publishedKey,*key))){
+    if(w.publishedKey && (!key || *w.publishedKey!=*key)){
         ui.retireMaterialLedgerProgress();
         w.publishedKey.reset();w.dirty=true;
     }
     auto const currentView=ui.materialListView();
-    bool ready=w.baseline && w.baseline->live && key && sameScope(w.baseline->key,*key);
+    bool ready=w.baseline && material::currentProgress(*w.baseline,key);
     // Avoid presenting an obsolete transform while a fresh baseline is in flight.
-    if(currentView && currentView->liveProgress && !ready && !w.pending){
+    if(currentView && currentView->liveProgress && !ready && idle){
         w.dirty=true;
     }
     if(w.baseline && (w.dirty || requested || force || w.publishedToken!=ui.materialListToken() ||
         w.publishedHudRevision!=ui.materialHudRevision()))publish(w,ui,ready);
-    if(!w.pending && now>=w.nextScan){
+    if(idle && now>=w.nextScan){
         bool need=!w.baseline || (key && (!w.baseline->live || w.baseline->key!=*key));
         if(need){
             std::optional<Input> input;
@@ -308,24 +256,26 @@ void tickMaterialTracker(LocalPlayer& player){
             }
             auto old=input && input->incremental?std::move(w.baseline):std::optional<Ledger>{};
             if(old)w.baseline.reset();
-            auto palette=w.palette;
-            w.pending.emplace(std::async(std::launch::async,[palette,input=std::move(input),old=std::move(old)]() mutable{
-                return buildLedger(std::move(palette),std::move(input),std::move(old));
-            }));
-            w.nextScan=now+interval;
+            try{
+                if(!w.executor)w.executor=std::make_unique<PersistentResultWorker<Ledger>>();
+                auto palette=w.palette;
+                bool const accepted=w.executor->submit([palette,input=std::move(input),old=std::move(old)]() mutable{
+                    return buildLedger(std::move(palette),std::move(input),std::move(old));
+                });
+                w.nextScan=accepted?now+interval:now+50;
+                if(!accepted)w.dirty=true;
+            }catch(...){
+                // A moved incremental baseline is never reused after a failed
+                // submission. The next scan builds a complete baseline instead.
+                w.baseline.reset();w.dirty=true;w.nextScan=0;
+            }
         }
     }
 }
 void shutdownMaterialTracker(){
     schematic::shutdown();
     auto& w=worker();
-    if(w.pending){
-        auto inFlight=app::takePendingValue(w.pending);
-        app::invokeNativeCallback([&]{(void)inFlight.get();},[](char const* reason) noexcept{
-            app::reportNativeCallbackFailure("material ledger shutdown",reason);
-        });
-    }
-    w=Worker{};
+    w.reset();
     invalidated.store(false,std::memory_order_release);inventoryRequested.store(false,std::memory_order_release);
     StructureUiState::getInstance().clearMaterials();
 }

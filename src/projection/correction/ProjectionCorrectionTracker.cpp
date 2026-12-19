@@ -180,7 +180,8 @@ CorrectionProgressChanges updateCorrectionTracker(ProjectionState& state, BlockS
         return changes;
     auto const count = state.structure->renderBlocks.size();
     if (state.missingLayers.size() < count || state.correctionStates.size() < count
-        || state.progressCorrect.size() < count || state.progressMaterialTypePresent.size() < count
+        || state.progressCorrect.size() < count || !state.progressMaterialTypePresent
+        || state.progressMaterialTypePresent->size() < count
         || state.progressErrorKind.size() < count || state.blockToSection.size() < count)
         throw std::runtime_error("correction cell storage is not aligned");
     struct DirtySection {
@@ -208,7 +209,7 @@ CorrectionProgressChanges updateCorrectionTracker(ProjectionState& state, BlockS
         auto const transformed = transformStructurePosition(entry, *state.structure, mirrorMode, rotationTurns);
         BlockPos const position{state.anchor.x + offsetX + transformed.x, state.anchor.y + offsetY + transformed.y,
                                 state.anchor.z + offsetZ + transformed.z};
-        std::uint8_t observation = state.progressMaterialTypePresent[index];
+        std::uint8_t observation = state.progressMaterialTypePresent->at(index);
         auto classify = [&]() -> ClassifiedCorrectionCell {
             auto const* expected = transformExpectedBlock(entry.block, transformSettings, identityTransform);
             auto const* expectedLiquid = transformExpectedBlock(entry.liquid, transformSettings, identityTransform);
@@ -275,10 +276,10 @@ CorrectionProgressChanges updateCorrectionTracker(ProjectionState& state, BlockS
         };
         auto const classification = classify();
         auto const nextState = classification.correction;
-        auto const previousMaterial = state.progressMaterialTypePresent[index];
+        auto const previousMaterial = state.progressMaterialTypePresent->at(index);
         auto const materialPresent = observation;
         if (previousMaterial != materialPresent) {
-            state.progressMaterialTypePresent[index] = materialPresent;
+            state.progressMaterialTypePresent->set(index,materialPresent);
             ++state.progressRevision;
             recordMaterialProgressChange(
                 state.progressMaterialChanges, state.progressMaterialHistoryBaseRevision,

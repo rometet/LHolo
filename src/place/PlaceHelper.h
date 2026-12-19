@@ -17,6 +17,7 @@
 #pragma once
 
 #include "place/PlacementModes.h"
+#include "place/PlacementAvailabilityPolicy.h"
 
 #include <optional>
 #include <string>
@@ -55,9 +56,10 @@ PlacementMode desiredPlacementMode();
 // for the selected route; the legacy per-flag setters were removed so runtime
 // state and the persisted desired mode cannot drift apart.
 bool setPlacementMode(PlacementMode mode);
-// Toggle one route from its key: the active route turns Off, otherwise the
-// target becomes the single active route. Returns the new mode, or nullopt when
-// the target is invalid/none or no effective transition occurred.
+// Toggle one route from its key: the active desired route turns Off, otherwise
+// the target becomes the single desired route. Returns the new desired mode, or
+// nullopt for an invalid/Off target or when neither desired nor effective mode changes.
+// An unavailable route is remembered as desired while its effective mode stays Off.
 [[nodiscard]] std::optional<PlacementMode> togglePlacementMode(PlacementMode target);
 // Applies a menu snapshot. Returns false only for a stale revision; an
 // accepted no-op returns true (the caller compares modes if it needs change).
@@ -90,5 +92,10 @@ bool uninstallHook();
 // True only when every hook the assisted-placement executor needs is installed.
 // The UI uses this to separate a desired mode from its actual availability.
 bool placementRuntimeReady();
+// Hook availability is reported per route. Selecting an unavailable route keeps
+// it as desired mode but leaves the effective mode Off.
+PlacementStopReason placementRouteStopReason(PlacementRoute route);
+PlacementStopReason placementRouteStopReasonForPlayer(PlacementRoute route,Player& player);
+std::string placementStopReasonJa(PlacementMode mode);
 
 } // namespace lholo::place

@@ -152,25 +152,27 @@ public:
     [[nodiscard]] PlacementModes modes() const;
     // Single effective mode derived from the three exclusive flags.
     [[nodiscard]] PlacementMode placementMode() const;
-    // User intent, kept across a world transition. It differs from
-    // placementMode() only while a transition is clearing the previous
-    // world's input.
+    // User intent, kept across world transitions and hook-availability
+    // failures. It differs from placementMode() while the effective route is
+    // cleared or stopped.
     [[nodiscard]] PlacementMode desiredMode() const;
     // Applies one exclusive mode and remembers it as the desired mode. This is
     // the path used by the settings load, the toggle hotkeys and the menu.
     // Returns true only when the effective mode changed.
-    bool setPlacementMode(PlacementMode mode);
+    bool setPlacementMode(PlacementMode mode,bool routeAvailable=true);
     // Keyboard-toggle semantics: the target route turns Off when it is already
     // the effective route, otherwise it replaces the current route. Returns the
-    // newly applied mode, or nullopt for an invalid/Off target or no change.
+    // newly selected desired mode, or nullopt for an invalid/Off target or
+    // no change. If the route is unavailable, the desired mode changes while
+    // the effective route remains Off.
     // The flag transition, desired-mode record and revision bump are performed
     // under one lock so a toggle cannot interleave with a menu snapshot.
-    [[nodiscard]] std::optional<PlacementMode> toggleMode(PlacementMode target);
+    [[nodiscard]] std::optional<PlacementMode> toggleMode(PlacementMode target,bool routeAvailable=true);
     // Applies a menu's complete mode choice only while its snapshot is current.
     // Also records the requested mode as the desired mode. Returns false only
     // for a stale snapshot; an accepted no-op returns true so callers can keep
     // the existing idempotent-apply contract.
-    [[nodiscard]] bool applyModes(PlacementModes const& modes);
+    [[nodiscard]] bool applyModes(PlacementModes const& modes,bool routeAvailable=true);
     [[nodiscard]] std::vector<std::string> manualPlacementAllowedItems() const;
     // Returns true only when a valid edit changed the stored list.
     bool setManualPlacementAllowedItems(std::vector<std::string> const& items);
@@ -245,6 +247,16 @@ public:
     void recordRecentPlacement(std::int64_t cell, std::uint64_t now, std::uint64_t expiresAt);
     void observePlacementTick(std::uint64_t tick);
     void recordLocalPlacement(std::int64_t cell, std::uint64_t now, std::uint64_t tick);
+    // A rejected prediction already has a per-cell retry delay.
+    bool handleProjectionBreak(std::int64_t cell, std::uint64_t destroyedAt,
+                               std::uint64_t now, bool mining, int cooldownSeconds) {
+        if (!mining && consumeLocalPlacementRollback(cell,destroyedAt,now)) return true;
+        if (cooldownSeconds>0 && now>=destroyedAt) {
+            auto const duration=static_cast<std::uint64_t>(cooldownSeconds)*1000;
+            if (now-destroyedAt<duration) suppressAutoPlacement(cell,destroyedAt+duration);
+        }
+        return false;
+    }
     [[nodiscard]] bool consumeLocalPlacementRollback(std::int64_t cell, std::uint64_t destroyedAt, std::uint64_t now);
     [[nodiscard]] bool autoPlacementSuppressionsActive(std::uint64_t now);
     [[nodiscard]] bool autoPlacementSuppressed(std::int64_t cell, std::uint64_t now) const;
@@ -259,7 +271,7 @@ public:
 
     // Applies the remembered desired mode after the caller has finished
     // clearing the previous world. Returns true only when a mode changed.
-    bool restoreDesiredMode();
+    bool restoreDesiredMode(bool routeAvailable=true);
 
     // Monotonic session boundary for pending ordinary use-on Stop actions;
     // unlike manualInputEpoch this does not change on a normal button release.
