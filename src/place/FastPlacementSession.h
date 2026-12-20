@@ -15,9 +15,9 @@ class LocalPlayer;
 namespace lholo::place::fast {
 using U64 = std::uint64_t;
 enum class Stop { Hit, Support, Projection, Family, Visited, Material, Inventory, Prediction,
-                  Owner, Equipment, Uncertain, Correction, Busy, Interaction, Count };
+                  Owner, Equipment, Uncertain, Correction, Busy, Interaction, Budget, Count };
 inline constexpr std::array reasons{"hit","support","projection","family","visited","material",
-    "inventory","prediction","owner","equipment","uncertain","correction","busy","interaction"};
+    "inventory","prediction","owner","equipment","uncertain","correction","busy","interaction","tick limit"};
 static_assert(reasons.size()==static_cast<unsigned>(Stop::Count));
 inline std::atomic<Stop> lastStop{Stop::Hit};
 inline std::atomic_bool hooksReady{};
@@ -95,6 +95,11 @@ struct Session {
     int pendingEquipment{-1};
     std::array<U64,9> lastUsed{};
     U64 useSequence{};
+    // All tick, continue and natural callbacks share this ceiling, including
+    // repeated presses and failed dispatches on the same game tick.
+    static constexpr unsigned maxAttempts=16;
+    unsigned attempts{};
+    U64 inventoryRevision{};
     std::optional<FirstClick> first;
     int hand{-1};
     // Preserve ambiguous sends across ticks until there is new evidence.
@@ -112,7 +117,9 @@ struct Session {
 
     void enter(Identity id,U64 now,U64 gesture) {
         if (owner!=id) { *this={}; owner=id; }
-        if (now!=tick) { tick=now; thisTick.clear(); }
+        if (now!=tick) { tick=now; thisTick.clear(); attempts=0; }
+        auto const revision=inventorySync.load();
+        if (inventoryRevision!=revision) { inventoryRevision=revision; uncertain.clear(); }
         if (gesture!=press) { press=gesture; first.reset(); uncertain.clear(); hand=-1; }
     }
 };
@@ -128,10 +135,12 @@ Stop run(Session& session, Adapter& api) {
     session.active=true;
     for (;;) {
         if (!api.owned()) return Stop::Owner;
+        if (session.attempts>=Session::maxAttempts) return Stop::Budget;
         auto target=api.pick();
         if (!target) return api.reason;
         auto key=target->key;
         if (session.thisTick.contains(key)) return Stop::Visited;
+        ++session.attempts;
         if (!api.prepare(*target)) return api.reason;
         if (!api.owned()) return Stop::Owner;
         session.thisTick.insert(key);

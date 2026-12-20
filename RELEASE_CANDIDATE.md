@@ -1,4 +1,36 @@
-# LHolo — 26.60 source candidate
+# LHolo v26.60.0-sync-v1-rc.7 実機確認
+
+Windows x64、Minecraft Bedrock 1.26.60.05、LeviLamina Client 26.60.8 用です。対象はクライアントのみです。
+
+Minecraft を完全に終了し、既存の mods/LHolo を別の場所にバックアップしてください。ZIP 内の LHolo を mods に上書きし、config と schematics が残っていることを確認します。元に戻す場合もゲームを終了してからバックアップを復元します。
+
+## 公開前のチェック
+
+- [ ] 新規導入と rc.6 からの更新で起動でき、設定、設計図、キー割り当てが維持される。
+- [ ] サバイバルでホットバーを満杯にし、3素材を交互に置く。残り1個からの補充、空きスロット、手動の持ち替え、右クリックを離した直後を確認する。
+- [ ] 高速設置中にハーフブロックの上下を狙い分ける。ドア下段とベッド足側は床の上面を狙う。両マスを表示し、上段や頭側が塞がっているときは設置しないことを確認する。
+- [ ] オブザーバー、ピストン、階段の向きを確認する。通常設置、手動、範囲設置、Praxis Flexible との切り替えも確認する。
+- [ ] BDS で連続設置し、再接続後にブロックと所持数が一致するか確認する。ローカルの送信観測だけではサーバーの確定を判断できない。
+- [ ] 大規模な設計図の投影、材料アイコン、書き出し、リソースパック変更、ワールド再入場を試し、長時間のメモリ使用量と描画を確認する。
+
+高速モードの安全上限は同一 Tick 合計16回の試行です。従来の 1～4 の設定は旧方式用です。送信結果が不明な場合は、状態変化やインベントリの再同期を待つか、入力を離してから再度操作してください。
+
+## ビルドと配布
+
+LLVM 22.1.8 の clang-cl、VS 2022、Windows SDK、xmake 3.1.1、Python 3、PowerShell 7 を使用します。配布処理はクリーンなコミットで実行します。依存ソースの初回取得に GitHub CLI を使います。
+
+```powershell
+xmake f -p windows -a x64 -m release --target_type=client --native_placement_qa=n --waterlogged_geometry_probe=n -y
+xmake -b LHolo
+python tools/run_fast_placement_fixture.py
+./tools/Package-Client.ps1 -Tag v26.60.0-sync-v1-rc.7
+```
+
+公開時は同じコミットの CI と実機結果を確認し、dist 内のクライアント、ソース、依存ソース、ビルド情報を同じタグに添付します。CI で再ビルドした DLL を使う場合はハッシュを再確認し、異なる場合はその DLL でも実機確認してください。PDB やゲーム内のログ、個人設定は配布しません。
+
+---
+
+# Historical rc.6 notes (2026-12-10)
 
 Status: **v26.60.0-sync-v1-rc.6 release candidate; binary publication pending CI and provenance review**. Windows x64 / Minecraft Bedrock 1.26.60.05 / LeviLamina Client 26.60.8. This is not a 26.70 port.
 

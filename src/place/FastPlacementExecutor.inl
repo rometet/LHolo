@@ -93,11 +93,17 @@ struct FastAdapter {
     bool prepare(FastTarget& t) {
         using fast::Stop;
         reason=Stop::Material;
+        if (t.second && session.thisTick.contains(packBlockPos(t.companion))) {
+            reason=Stop::Visited;
+            return false;
+        }
         auto const& want=t.merge ? p.getDimensionBlockSource().getBlock(t.plan.cell) : *t.plan.block;
         auto usable=[&](int i) {
             auto const& item=p.getInventory().getItem(i);
             auto* b=item.isNull()?nullptr:stackBlock(item);
-            return b && b->getTypeName()==want.getTypeName() && swapCount(item)>0
+            bool const matches=t.second ? !item.isNull() && item.getIdAux()==t.pairedItem
+                                        : b && b->getTypeName()==want.getTypeName();
+            return matches && swapCount(item)>0
                 && !isNonBuildingHotbarItem(item) && !item.mUserData
                 && (!t.merge || slabPair(want,*t.plan.block,item));
         };
@@ -125,6 +131,10 @@ struct FastAdapter {
         }
         bool const changing=slot!=selected;
         auto snapshot=evidence(t,slot);
+        trace.runtime=session.owner.runtime;
+        trace.item=snapshot.item;
+        trace.count=snapshot.count;
+        trace.slot=slot;
         auto const& source=p.getInventory().getItem(slot);
         auto const blockId=swapBlockId(source);
         reason=Stop::Inventory;
@@ -133,10 +143,12 @@ struct FastAdapter {
             // The existing 0tick primitive verifies both live slots and the
             // single native Normal transaction before returning success.
             if (dst<0 || !owned()) return false;
+            trace.slot=dst;
             auto const& outgoing=p.getInventory().getItem(dst);
             auto const previous=swapNetIdentity(outgoing);
             bool const vacant=outgoing.isNull();
             auto const previousBlock=swapBlockId(outgoing);
+            if (dst==selected) session.pendingEquipment=dst;
             if (!tryNativePredictedSwap(p,slot,dst)) {
                 if (detail::native_inventory_swap::failed) fastSwapFailure=fast::inventorySync.load();
                 return false;
@@ -172,6 +184,7 @@ struct FastAdapter {
             reason=Stop::Equipment;
             if (!owned() || (!trace.equips && !sendEquipmentBeforeNativeBuild(
                 p,selected,p.getInventory().getItem(selected)))) return false;
+            if (trace.conflict || trace.equips!=1 || !owned() || !unchanged()) return false;
             session.pendingEquipment=-1;
         }
         if (trace.conflict || trace.places || !owned()) return false;
@@ -183,6 +196,7 @@ struct FastAdapter {
                 || !unchanged()) return false;
             auto check=fastPick(p,eye,reach,reason,&t.hit,session.first);
             if (!check || check->key!=t.key || check->plan.block!=t.plan.block
+                || check->second!=t.second || (t.second && check->companion!=t.companion)
                 || !fastPredict(p,*check,slot,session.first)) return false;
         }
         return true;
@@ -226,9 +240,11 @@ struct FastAdapter {
         auto client=ll::service::getClientInstance();
         if (!client || client->getLocalPlayer()!=&p || session.owner!=fastOwner(p)) return Result::Corrected;
         auto& region=p.getDimensionBlockSource();
-        if (!submitted || trace.conflict || trace.places>1
+        if (t.second && (submitted || trace.places)) session.thisTick.insert(packBlockPos(t.companion));
+        if (!submitted || trace.conflict || trace.places!=1
+            || (t.second && !fastMatches(*t.second,region.getBlock(t.companion)))
             || !fastMatches(*t.plan.block,region.getBlock(t.plan.cell))) {
-            if (trace.places || trace.conflict || submitted) {
+            if (trace.places || trace.conflict) {
                 auto observed=evidence(t,selected);
                 // A locally depleted stack does not prove a rejection.
                 session.uncertain[t.key]=observed.count ? observed : before;
@@ -236,6 +252,7 @@ struct FastAdapter {
             return Result::NoProgress;
         }
         placementState().recordLocalPlacement(t.key,GetTickCount64(),session.tick);
+        if (t.second) placementState().recordLocalPlacement(packBlockPos(t.companion),GetTickCount64(),session.tick);
         ++completed;
         session.lastUsed[selected]=++session.useSequence;
         telemetry::count(telemetry::Event::NativeLocalConfirm);

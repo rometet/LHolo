@@ -7,6 +7,8 @@ decls=source[source.index('struct PendingRotation'):source.index('LL_TYPE_INSTAN
 start=source.index(',Packet& packet) {')+len(',Packet& packet) {')
 end=source.index('\n}\n}\n\nextern "C" __declspec(dllexport)',start)
 hook=source[start:end]
+exports=source[source.index('extern "C" __declspec(dllexport)',end):source.index('bool queueRotationPlacement')]
+(out/'RotationDeliveryExports.inc').write_text(exports,encoding='utf-8')
 queue=source[source.index('bool queueRotationPlacement'):source.rindex('\n}')]
 for name,text in [('Decls',decls),('Hook',hook),('Queue',queue)]: (out/('RotationDelivery'+name+'.inc')).write_text(text,encoding='utf-8')
 cl=Path(os.environ.get('LHOLO_CLANG_CL','clang-cl.exe'));vc=Path(r'C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Tools/MSVC/14.44.35207');sdk=Path(r'C:/Program Files (x86)/Windows Kits/10');v='10.0.26100.0'

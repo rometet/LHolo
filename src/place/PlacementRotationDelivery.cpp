@@ -23,6 +23,7 @@
 #include "mc/network/LoopbackPacketSender.h"
 #include "mc/network/packet/InventoryTransactionPacketPayload.h"
 #include "mc/network/packet/InventoryTransactionPacket.h"
+#include "mc/network/packet/MobEquipmentPacket.h"
 #include "mc/network/packet/LegacySetSlot.h"
 #include "mc/network/packet/PlayerAuthInputPacket.h"
 #include "mc/world/actor/player/Inventory.h"
@@ -92,7 +93,7 @@ struct PendingRotation {
     std::uint64_t session{};
     ClientInstance* placementClient{};
     PacketSender* placementSender{};
-    std::optional<std::uint64_t> sneakPrimeTick;
+    std::optional<std::uint64_t> sneakPrimeTick{};
     void const* placementWorld{};
     int placementDimension{};
     std::uint64_t inventorySwapSerial{}; // timing only; never authorizes delivery
@@ -444,7 +445,12 @@ LL_TYPE_INSTANCE_HOOK(RotationAuthInputHook,ll::memory::HookPriority::Normal,
     app::hook_lifecycle::DetourGuard guard;
     if (!guard || !available.load(std::memory_order_acquire)) { origin(packet); return; }
     if (fastSend && equipmentPacket(packet.getId())) {
-        if ((fastSend->equipment && fastSend->equipment != &packet) || ++fastSend->equips != 1) fastSend->conflict=true;
+        auto const& equip=static_cast<MobEquipmentPacket const&>(packet);
+        auto const& stack=equip.mItem.get();
+        if (++fastSend->equips!=1 || (fastSend->equipment && fastSend->equipment!=&packet)
+            || !fastSend->matchesEquipment(static_cast<std::uint64_t>(equip.mRuntimeId.get()),
+                equip.mSlot,equip.mSelectedSlot,equip.mContainerId==ContainerID::Inventory,
+                stack.getIdAux(),stack.mStackSize)) fastSend->conflict=true;
     }
     // Send-side evidence only: a Place transaction crossing this local sender
     // is not a server acknowledgement. Used by the native build attempt to

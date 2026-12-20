@@ -43,13 +43,16 @@ struct Block {
     auto getTypeName() const{return name;}
     auto const& getBlockType() const{return *this;}
     bool isSlabBlock() const{return slab;}
+    bool mayPlace(auto&,BlockPos) const{return true;}
     Block const& getPlacementBlock(LocalPlayer&,BlockPos,uchar,Vec3,int) const;
 };
 Block air,stone{1,"minecraft:stone"},glass{2,"minecraft:glass"},pane{3,"minecraft:glass_pane"},
     fence{4,"minecraft:oak_fence"},slab{5,"minecraft:stone_slab",true},logBlock{6,"minecraft:oak_log"};
 Block grass{7,"minecraft:grass"},full{8,"minecraft:double_stone_slab",true},
     upper{9,"minecraft:stone_slab",true},vertical{10,"minecraft:oak_log"},chest{11,"minecraft:chest"},
-    facing{12,"minecraft:furnace"};
+    facing{12,"minecraft:furnace"},doorLower{13,"minecraft:oak_door"},doorUpper{14,"minecraft:oak_door"},
+    bedFoot{15,"minecraft:bed"},bedHead{16,"minecraft:bed"};
+bool isTwoBlockDoor(Block const& b){return b.name==doorLower.name;}
 Block const& Block::getPlacementBlock(LocalPlayer&,BlockPos,uchar face,Vec3 hit,int) const {
     if (name==::slab.name) return face==0 || (face>1 && hit.y>.5f) ? upper : ::slab;
     if (name==logBlock.name) return face<2 ? vertical:logBlock;
@@ -92,6 +95,7 @@ class LocalPlayer { public:
     float getPickRange(){return reach;}
     std::array<Item,36> slots{};
     int selected{},rays{},uses{},swaps{},equips{},releaseAt{},physicalReleaseAt{},rejectAt{},rollbackAt{},badCount{};
+    bool missingEquipment{},missingPlace{};
     Vec3 eye{.5f,.25f,.5f},dir{1,0,0};
     float reach{7};
     GameType game{GameType::Survival};
@@ -152,6 +156,8 @@ struct State {
     void noteEasyMultiExternalRequest(bool down){external=down&&easyMultiPlacementActive();}
     bool pendingInventorySwap(){return pending;}
     bool autoPlacementSuppressed(int64_t,int){return false;}
+    bool rollbackCooldown{};
+    bool recentPlacementActive(int64_t,int){return rollbackCooldown;}
     void recordLocalPlacement(int64_t,int,fast::U64){}
 } state;
 State& placementState(){return state;}
@@ -180,8 +186,14 @@ struct Client {
 Client* getClientInstance(){return &client;}
 }
 void updateAimedProjectedBlockName(Block const*){}
-bool placementPredictionMatches(Block const&,Block const&){return false;}
+namespace block { Item makePlacementItem(Block const& b){return {b,1};} }
+bool placementPredictionMatches(Block const& b,Block const&,Block const* upperBlock=nullptr){
+    return upperBlock && b.mNetworkId==13 && upperBlock->mNetworkId==14;
+}
 std::string serializedState(Block const& b,char const* key){
+    if(isTwoBlockDoor(b) && std::string_view(key)=="upper_block_bit")return b.mNetworkId==13?"0":"1";
+    if(b.name==bedFoot.name && std::string_view(key)=="head_piece_bit")return b.mNetworkId==15?"0":"1";
+    if(b.name==bedFoot.name && std::string_view(key)=="direction")return "0";
     if (b.name==slab.name && std::string_view(key)=="minecraft:vertical_half")
         return b.mNetworkId==9?"top":"bottom";
     if (b.name==facing.name && std::string_view(key)=="facing_direction") return "3";
@@ -208,7 +220,9 @@ bool tryNativePredictedSwap(LocalPlayer& p,int src,int dst){
 bool selectActualHotbarSlot(LocalPlayer& p,int slot){p.selected=slot;return true;}
 bool sendEquipmentBeforeNativeBuild(LocalPlayer& p,int,Item const&){
     if (p.mutateEquip) p.world.blocks[{2,0,0}]=stone;
-    ++p.equips;++detail::fastSend->equips;return true;
+    ++p.equips;
+    if (!p.missingEquipment) ++detail::fastSend->equips;
+    return true;
 }
 std::vector<int> gPendingBdsStops;
 auto makeNativeBuildRequest(LocalPlayer&,ProjectionTarget const&,int,Item const& i){
@@ -272,10 +286,12 @@ NativeBuildResult nativeBuildFromHit(LocalPlayer& p,NativeBuildRequest const&,Hi
     CHECK(item.count>0 && (merge || p.world.ghost[a].name==item.b.name));
     p.supports.push_back(h.mBlock); p.targets.push_back(a);
     p.materials.push_back(item.b.mNetworkId);
-    ++fastSend->places;
+    if (!p.missingPlace) ++fastSend->places;
     if (p.duplicate) ++fastSend->places;
     Vec3 hit{h.mPos.x-h.mBlock.x,h.mPos.y-h.mBlock.y,h.mPos.z-h.mBlock.z};
     p.world.blocks[a]=merge ? full : item.b.getPlacementBlock(p,a,h.mFacing,hit,0);
+    if (isTwoBlockDoor(item.b)) p.world.blocks[neighborOf(a,1)]=doorUpper;
+    if (item.b.name==bedFoot.name) p.world.blocks[neighborOf(a,3)]=bedHead;
     if (p.game==GameType::Survival && p.uses!=p.badCount) --item.count;
     if (p.uses==p.physicalReleaseAt) fixtureRightButtonDown=false;
     if (p.uses==p.releaseAt) fast::building=false;
@@ -339,6 +355,39 @@ struct Scene {
 };
 #include "FastPreparationChecks.h"
 void checkParity(){
+    { Scene a;a.p.slots[0]={glass,2};a.p.slots[2]={stone,7};a.p.missingEquipment=true;
+      a.start();CHECK(!a.p.uses && fastSession.pendingEquipment==2);
+      a.p.missingEquipment=false;runFastPlacement(a.p);
+      CHECK(a.p.uses==6 && a.p.equips==2); }
+    { Scene a;a.p.missingPlace=true;a.start();
+      CHECK(a.p.uses==1 && fast::lastStop==fast::Stop::Uncertain && !fastSession.first); }
+    for (bool door:{false,true}) for (int fault:{0,1,2,3}) {
+        Scene a({0,-1,0}); auto& p=a.p;
+        BlockPos cell{0,-7,0};auto other=neighborOf(cell,door?1:3);
+        p.world.ghost.clear();
+        p.slots[0]={door?doorLower:bedFoot,4};
+        p.world.ghost[cell]=p.slots[0].b;
+        if (!door) p.world.blocks[neighborOf(other,0)]=stone;
+        if (fault!=1) p.world.ghost[other]=door?doorUpper:bedHead;
+        if (fault==2) p.world.blocks[other]=glass;
+        if (fault==3) p.world.ghost[other]=glass;
+        a.start();
+        CHECK(p.uses==(fault?0:1) && p.slots[0].count==(fault?4:3));
+        if (!fault) CHECK(fastSession.thisTick.contains(packBlockPos(other)));
+    }
+    { Scene a;auto& p=a.p;p.slots[0].count=40;
+      for (int i=0;i<19;++i) {
+          p.eye.z=i+.5f;p.world.blocks[{8,0,i}]=stone;p.world.ghost[{7,0,i}]=stone;
+          if (i==0) p.world.ghost.erase({6,0,0});
+          if (i==12) ++fast::presses;
+          runFastPlacement(p);
+      }
+      CHECK(p.uses==16 && fast::lastStop==fast::Stop::Budget);
+      ++p.tick;runFastPlacement(p);CHECK(p.uses==17); }
+    { Scene a;state.rollbackCooldown=true;a.start();CHECK(!a.p.uses);
+      state.rollbackCooldown=false;runFastPlacement(a.p);CHECK(a.p.uses==6); }
+    { Scene a;a.p.rollbackAt=1;a.start();++a.p.tick;runFastPlacement(a.p);CHECK(a.p.uses==1);
+      ++fast::inventorySync;runFastPlacement(a.p);CHECK(a.p.uses==7); }
     { Scene a;
       for (int i=0;i<9;++i) a.p.slots[i]={stone,12};
       a.p.slots[12]={glass,6};a.p.slots[13]={pane,6};

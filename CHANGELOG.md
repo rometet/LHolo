@@ -1,5 +1,13 @@
 # Changelog
 
+## v26.60.0-sync-v1-rc.7 (Windows x64 client candidate)
+
+- Keep recently used materials on a full hotbar, refill the selected empty slot and recheck the live hit when the cursor moves on the same face.
+- Fast Easy Place shares a 16-attempt safety limit across callbacks per game tick. Check equipment identity and local placement evidence, respect rollback cooldowns and re-evaluate uncertain attempts after inventory resynchronization.
+- Support paired doors and beds when both projected cells and the native prediction agree. Keep physical button release and Praxis Flexible ownership checks.
+- Include the post-rc.6 material icons, inventory counting, export and chunked capture updates. Restore menu, material, resource reload and rotation regression builds.
+- Client only. No Sync server update.
+
 ## v26.60.0-sync-v1-rc.6 (release candidate) — 26.60 candidate (2026-12-10)
 
 - Promote native Legacy inventory exchange to the normal Easy/EasyMulti path, preserving local verification, ownership guards and the configured placement cap. No QA flag is required.

@@ -1122,7 +1122,7 @@ void renderExperimentalPage(MenuModel& model, MenuActions const& actions, UiMetr
             }
         };
         if(includeMode)renderPlacementModeSelector(model,metrics);
-        if (!place::fast::legacy()) {
+        if (!model.legacyFastPlacement) {
             ImGui::TextWrapped("%s", i18n::tr(i18n::TextKey::HintEasyPlaceMulti));
             if (model.easyPlaceMultiEnabled) {
                 renderSteppedInt("FastRestriction", i18n::tr(i18n::TextKey::LabelFastRestriction),
@@ -1150,7 +1150,7 @@ void renderExperimentalPage(MenuModel& model, MenuActions const& actions, UiMetr
             i18n::tr(i18n::TextKey::SectionGrabMaterials),
             grabGestureDisplay(model.clientOnlyGrabModifiers).c_str());
         ImGui::Dummy(ImVec2(0.0f, metrics.gap * 0.25f));
-        if (place::fast::legacy()) {
+        if (model.legacyFastPlacement) {
         ImGui::TextDisabled("%s", i18n::tr(i18n::TextKey::HintEasyPlaceMultiSettings));
         ImGui::BeginDisabled(!model.easyPlaceMultiEnabled);
         renderSteppedInt(

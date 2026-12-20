@@ -4,9 +4,17 @@ from pathlib import Path
 root=Path(__file__).resolve().parents[1]
 out=root/'build/pro-fast'
 out.mkdir(parents=True,exist_ok=True)
-vc=Path(r'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207')
-sdk=Path(r'C:\Program Files (x86)\Windows Kits\10')
-ver='10.0.26100.0'
+programs=Path(os.environ['ProgramFiles(x86)'])
+vswhere=programs/'Microsoft Visual Studio/Installer/vswhere.exe'
+studio=subprocess.check_output([str(vswhere),'-latest','-products','*','-requires',
+    'Microsoft.VisualStudio.Component.VC.Tools.x86.x64','-property','installationPath'],text=True).strip()
+if not studio:
+    raise SystemExit('MSVC x64 build tools are required')
+def newest(paths):
+    return max(paths,key=lambda p:tuple(map(int,p.name.split('.'))))
+vc=newest(p for p in (Path(studio)/'VC/Tools/MSVC').glob('[0-9]*') if (p/'bin/Hostx64/x64/link.exe').exists())
+sdk=programs/'Windows Kits/10'
+ver=newest(p for p in (sdk/'Include').glob('10.*') if (sdk/'Lib'/p.name/'um/x64/kernel32.lib').exists()).name
 env=dict(os.environ)
 env['INCLUDE']=';'.join(map(str,[vc/'include']+[sdk/'Include'/ver/n for n in ('ucrt','shared','um','winrt')]))
 env['LIB']=';'.join(map(str,[vc/'lib/x64']+[sdk/'Lib'/ver/n/'x64' for n in ('ucrt','um')]))

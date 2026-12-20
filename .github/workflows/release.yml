@@ -9,7 +9,7 @@ on:
         required: true
         type: string
       publish_assets:
-        description: "Replace release notes/assets after validation (leave off to validate only)"
+        description: "Replace assets on the existing release after validation (leave off to validate only)"
         required: false
         default: false
         type: boolean
@@ -23,7 +23,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: refs/tags/${{ inputs.tag || github.ref_name }}
 
       - uses: xmake-io/github-action-setup-xmake@v1
         with:
@@ -63,6 +63,9 @@ jobs:
 
       - run: |
           xmake -w -y
+
+      - name: Test high-speed placement and input routing
+        run: python tools/run_fast_placement_fixture.py
 
       - name: Build logic tests
         run: |
@@ -110,61 +113,40 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & .\build\windows\x64\release\LHoloTranslucencyTests.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build and run material tests
+        run: |
+          xmake -v -y LHoloMaterialsTests
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & .\build\windows\x64\release\LHoloMaterialsTests.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      - name: Package matching client and sources
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: ./tools/Package-Client.ps1 -Tag $env:RELEASE_TAG
+
       - uses: actions/upload-artifact@v7
         with:
-          name: ${{ github.event.repository.name }}-${{ github.sha }}-client-windows-x64
-          path: |
-            bin/LHolo/
-            !bin/LHolo/**/*.pdb
+          name: release-candidate
+          path: dist/
+          if-no-files-found: error
 
-  update-release-notes:
-    # Published releases validate the tagged source without replacing accepted assets.
-    # Asset/notes updates remain available through an explicit manual dispatch.
+  upload-to-release:
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_assets == true }}
     needs: build
     permissions:
       contents: write
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
-        with:
-          ref: ${{ inputs.tag || github.ref }}
-
-      - id: extract-release-notes
-        uses: ffurrer2/extract-release-notes@v3
-
-      - uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ inputs.tag || github.ref }}
-          body: |
-            ${{ steps.extract-release-notes.outputs.release_notes }}
-
-  upload-to-release:
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_assets == true }}
-    needs:
-      - build
-      - update-release-notes
-    permissions:
-      contents: write
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v6
-
       - uses: actions/download-artifact@v8
         with:
-          name: ${{ github.event.repository.name }}-${{ github.sha }}-client-windows-x64
+          name: release-candidate
           path: artifact
-
-      - run: |
-          cp README.md artifact/
-          cp LICENSE artifact/ 2>/dev/null || true
-
-      - run: |
-          zip -r ../${{ github.event.repository.name }}-client-windows-x64.zip *
-        working-directory: artifact
-
-      - uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ inputs.tag || github.ref }}
-          files: |
-            ${{ github.event.repository.name }}-client-windows-x64.zip
+      - name: Attach only to an existing release for the verified tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          gh release upload "$RELEASE_TAG" "artifact/$RELEASE_TAG/"*.zip "artifact/$RELEASE_TAG/LHolo-BUILD_INFO.json" --clobber

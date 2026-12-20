@@ -218,6 +218,7 @@ MenuModel buildStructureMenuModel(float effectiveUiScale) {
     model.placementRadius = place::getPlacementRadius();
     model.easyPlaceColumnDepth = place::getEasyPlaceColumnDepth();
     model.fastRestriction = place::fast::restriction.load();
+    model.legacyFastPlacement = place::fast::legacy();
     model.fastRetain = place::fast::retain.load();
     model.easyPlaceMaxPerTick = place::getEasyPlaceMaxPerTick();
     // Non-destructive telemetry read. peek() never resets the counters, so

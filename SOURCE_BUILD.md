@@ -1,4 +1,4 @@
-# Unreleased 26.60 source candidate
+# LHolo v26.60.0-sync-v1-rc.7 client source candidate
 
 See [RELEASE_CANDIDATE.md](RELEASE_CANDIDATE.md) for the current build target and publication gates. The following instructions describe previous releases only.
 

@@ -134,6 +134,7 @@ struct MenuModel {
     int fastRestriction{};
     bool fastRetain{};
     int easyPlaceMaxPerTick{4};
+    bool legacyFastPlacement{};
     int autoPlacementBreakCooldownSeconds{10};
     // Easy Place counters (EP-02). A non-destructive copy of the in-process
     // telemetry, so the user can see the real dispatch/acceptance numbers

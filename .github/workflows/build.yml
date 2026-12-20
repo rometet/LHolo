@@ -95,6 +95,9 @@ jobs:
       - run: |
           xmake -v -y LHolo
 
+      - name: Test high-speed placement and input routing
+        run: python tools/run_fast_placement_fixture.py
+
       - name: Build logic tests
         run: |
           xmake -v -y LHoloLogicTests

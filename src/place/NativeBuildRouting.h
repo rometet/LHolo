@@ -46,9 +46,16 @@ struct NativeBuildRequest {
 
 // Fast-only observation spans selection through the native return.
 struct FastSendTrace {
+    std::uint64_t runtime{};
+    int slot{-1}, item{}, count{};
     void const* equipment{};
     unsigned equips{}, normals{}, places{};
     bool conflict{};
+    bool matchesEquipment(std::uint64_t actor,int inventorySlot,int selectedSlot,
+                          bool inventory,int idAux,int size) const noexcept {
+        return inventory && slot>=0 && actor==runtime && inventorySlot==slot
+            && selectedSlot==slot && idAux==item && size==count && size>0;
+    }
 };
 inline thread_local FastSendTrace* fastSend{};
 template<class Id>

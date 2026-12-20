@@ -1,6 +1,6 @@
 # LHolo
 
-> **v26.60.0-sync-v1-rc.6 release candidate (2026-12-10).** The source on this branch is an unreleased Windows x64 client candidate for Minecraft 1.26.60.05, using LeviLamina 26.60.8. See [candidate changes](RELEASE_CANDIDATE.md). Historical release instructions below refer to previously published packages, not a new download.
+> **v26.60.0-sync-v1-rc.7** は Minecraft Bedrock 1.26.60.05 / LeviLamina Client 26.60.8 / Windows x64 向けのクライアント版リリース候補です。[変更点・実機確認項目](RELEASE_CANDIDATE.md)
 
 **Minecraft Bedrock Edition 向けの設計図投影・建築支援 Mod**
 
@@ -16,7 +16,7 @@
 [**ダウンロード**](https://github.com/rometet/LHolo/releases) · [**導入方法**](#導入方法) · [**基本操作**](#基本操作) · [English](docs/README_EN.md) · [简体中文](docs/README_ZH_CN.md)
 
 > [!IMPORTANT]
-> 公開中の最新プレリリースは **`v26.60.0-port.6`** です。対応環境は **Minecraft Bedrock 1.26.60.05 / LeviLamina Client 26.60系 / Windows x64**。Minecraft 1.26.51 向けの旧ビルド（`v26.51.2-ja.x` 系）は [Releases](https://github.com/rometet/LHolo/releases) の過去タグから入手できます。
+> [Releases](https://github.com/rometet/LHolo/releases) で対象のタグと Minecraft バージョンを確認し、`LHolo-client-windows-x64.zip` を選択してください。以前の版ではファイル名にバージョンが含まれる場合があります。
 
 ## 主な機能
 

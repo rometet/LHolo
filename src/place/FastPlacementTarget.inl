@@ -6,6 +6,10 @@ struct FastTarget {
     std::int64_t key;
     bool merge{};
     bool rebuildHit{};
+    BlockPos companion{};
+    Block const* second{};
+    bool door{};
+    int pairedItem{};
 };
 
 bool fastMatches(Block const& ghost,Block const& actual) {
@@ -75,20 +79,50 @@ std::optional<FastTarget> fastPick(LocalPlayer& p, Vec3 eye,float reach,
     if (!ghost.block || ghost.block->isAir() || ghost.block->getMaterial().mLiquid
         || (!live.isAir() && (fastMatches(*ghost.block,live)
             || (!merge && !canReplace(cell,live,*ghost.block))))
-        || placementState().autoPlacementSuppressed(packBlockPos(cell),GetTickCount64())) return {};
+        || placementState().autoPlacementSuppressed(packBlockPos(cell),GetTickCount64())
+        || placementState().recentPlacementActive(packBlockPos(cell),GetTickCount64())) return {};
     reason=Stop::Support;
     if (at!=cell && !detail::isValidPlacementSupport(region,at,*ghost.block)) return {};
     reason=Stop::Family;
     std::string_view n=ghost.block->getTypeName();
-    if (!n.starts_with("minecraft:") || n.ends_with("_door") || n.ends_with("_bed")
-        || n=="minecraft:bed" || (isDoubleSlab(*ghost.block) && !merge)
-        || !serializedState(*ghost.block,"upper_block_bit").empty()
+    bool const door=isTwoBlockDoor(*ghost.block);
+    bool const bed=n=="minecraft:bed" || n.ends_with("_bed");
+    if (!n.starts_with("minecraft:") || (isDoubleSlab(*ghost.block) && !merge)
+        || (!door && (!serializedState(*ghost.block,"upper_block_bit").empty() || n.ends_with("_door")))
         || (half && n==support.getTypeName())) return {};
     if (first && !first->allows(fast::restriction.load(),f,cell.x,cell.y,cell.z)) return {};
     ProjectionTarget plan{cell,at,f,ghost.block,v};
     plan.orientationClass=detail::NativeOrientationClass::Stable;
     plan.itemSpecificPrediction=true;
-    return FastTarget{plan,hit,packBlockPos(cell),merge,rebuildHit};
+    FastTarget target{plan,hit,packBlockPos(cell),merge,rebuildHit};
+    if (door || bed) {
+        // Only the lower/foot item use owns both projected cells.
+        auto const halfKey=door?"upper_block_bit":"head_piece_bit";
+        if (f!=1 || cell==at || !live.isAir() || serializedState(*ghost.block,halfKey)!="0") return {};
+        uchar side=1;
+        auto const direction=serializedState(*ghost.block,"direction");
+        if (bed) {
+            if (direction.size()!=1 || direction[0]<'0' || direction[0]>'3') return {};
+            constexpr uchar bedFaces[]{3,4,2,5};
+            side=bedFaces[direction[0]-'0'];
+        }
+        auto const other=neighborOf(cell,side);
+        auto const key=packBlockPos(other);
+        if (!region.hasChunksAt(other,1,false) || !region.getBlock(other).isAir()
+            || !region.getExtraBlock(other).isAir() || placementState().recentPlacementActive(key,GetTickCount64())
+            || placementState().autoPlacementSuppressed(key,GetTickCount64())) return {};
+        auto second=projection::queryProjection(p,other);
+        if (!second.block || second.block->getTypeName()!=n || serializedState(*second.block,halfKey)!="1"
+            || (bed && (serializedState(*second.block,"direction")!=direction
+                || !detail::isValidPlacementSupport(region,neighborOf(other,0),*ghost.block)))) return {};
+        auto item=block::makePlacementItem(*ghost.block);
+        if (item.isNull()) return {};
+        target.pairedItem=item.getIdAux();
+        target.second=second.block;
+        target.companion=other;
+        target.door=door;
+    }
+    return target;
 }
 
 bool fastPredict(LocalPlayer& p,FastTarget const& target,int slot,
@@ -96,6 +130,7 @@ bool fastPredict(LocalPlayer& p,FastTarget const& target,int slot,
     auto const& t=target.plan;
     auto const& held=p.getInventory().getItem(slot);
     auto const* block=stackBlock(held);
+    if (target.second && !held.isNull() && held.getIdAux()==target.pairedItem) block=t.block;
     if (!block || held.isNull() || swapCount(held)<=0 || isNonBuildingHotbarItem(held)
         || held.mUserData) return false;
     Vec3 relative{t.clickPos.x-t.at.x,t.clickPos.y-t.at.y,t.clickPos.z-t.at.z};
@@ -111,6 +146,10 @@ bool fastPredict(LocalPlayer& p,FastTarget const& target,int slot,
         return block->getBlockType().getPlacementBlock(p,t.cell,face,hit,held.getAuxValue());
     };
     auto const& result=predict(t.face,relative);
+    if (target.door && (!placementPredictionMatches(result,*t.block,target.second)
+        || !block->getBlockType().mayPlace(p.getDimensionBlockSource(),t.cell))) return false;
+    if (target.second && !target.door && (serializedState(result,"head_piece_bit")!="0"
+        || serializedState(result,"direction")!=serializedState(*t.block,"direction"))) return false;
     if (!fastMatches(*t.block,result)) return false;
     if (first && fast::retain && first->material==t.block->getTypeName()) {
         // Counterfactual prediction only. The native call always gets the live hit.

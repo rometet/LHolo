@@ -1,6 +1,13 @@
 # Third-party notices
 
-## Current 26.60 source candidate (2026-12-10)
+## 26.60 client rc.7
+
+The rc.7 client retains the rc.6 dependency declarations. The accompanying
+`third-party-sources-26.60-reviewed.zip` has SHA-256
+`263fdee1ac799ec3e3f1454998942b0863bdae696dbdf52688cacc0daf3eb1c8`.
+See the licenses directory for the individual notices.
+
+## 26.60 dependency review (2026-12-10)
 
 The client build declarations now select LeviLamina **26.60.8** with client
 bedrockdata **v26.60.5-client.16**. The public LeviLamina tag `v26.60.8`
