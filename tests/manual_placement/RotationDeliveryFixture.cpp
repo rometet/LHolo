@@ -14,6 +14,11 @@ int main(){
     hook.run(input);check(forwarded.size()==2&&!forwarded.back().attached,"queued use cannot replay on next native input");
     // Directional stair priming, off-axis input and interruption are covered
     // against the shared SDK boundary in BdsRotationDeliveryFixture.
+    reset();queue();
+    lholo::place::fast::protectedSlots=1;
+    PlayerAuthInputPacket lockedInput;hook.run(lockedInput);
+    check(!forwarded.back().attached,"locking a slot cancels queued placement");
+    lholo::place::fast::protectedSlots=0;
     reset();
     check(!queueRotationPlacement(player,{},0,20,0,player.inventory.items[0],
         100.F,90.F,std::make_unique<ItemUseInventoryTransaction>()),"invalid pitch queue rejected");

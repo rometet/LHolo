@@ -300,7 +300,7 @@ ItemFind findItemSlot(Player& player, Block const& block) {
     ItemStack const neutralWant = block::makePlacementItem(block);
     auto& inventory = player.getInventory();
     auto const selected = player.getSelectedItemSlot();
-    if (selected >= 0 && selected < kHotbarSlots) {
+    if (selected >= 0 && selected < kHotbarSlots && !fast::locked(selected)) {
         auto const& held = inventory.getItem(selected);
         if (matchesPlacementItem(held, block, exactWant, neutralWant))
             return {selected, &held};
@@ -312,7 +312,7 @@ ItemFind findItemSlot(Player& player, Block const& block) {
     if (block.getTypeName() == "minecraft:sticky_piston" || block.getTypeName()=="minecraft:glow_lichen") {
         for (int slot = 0; slot < kInventorySlots; ++slot) {
             auto const& item = inventory.getItem(slot);
-            if (matchesPlacementItem(item, block, exactWant, neutralWant)) return {slot, &item};
+            if (!fast::locked(slot) && matchesPlacementItem(item, block, exactWant, neutralWant)) return {slot, &item};
         }
         return {-1, nullptr};
     }
@@ -322,7 +322,7 @@ ItemFind findItemSlot(Player& player, Block const& block) {
         if (want.isNull()) return {-1, nullptr};
         for (int slot = begin; slot < end; ++slot) {
             auto const& item = inventory.getItem(slot);
-            if (!item.isNull() && item.getIdAux() == want.getIdAux()) {
+            if (!fast::locked(slot) && !item.isNull() && item.getIdAux() == want.getIdAux()) {
                 return {slot, &item};
             }
         }
@@ -370,7 +370,7 @@ InventorySnapshot snapshotInventory(Player& player) {
     auto& inventory = player.getInventory();
     for (int slot = 0; slot < kInventorySlots; ++slot) {
         auto const& item = inventory.getItem(slot);
-        if (!item.isNull()) snapshot.emplace(item.getIdAux(), ItemFind{slot, &item});
+        if (!fast::locked(slot) && !item.isNull()) snapshot.emplace(item.getIdAux(), ItemFind{slot, &item});
     }
     return snapshot;
 }
@@ -381,7 +381,7 @@ ItemFind findItemSlot(InventorySnapshot const& snapshot, Block const& block,
         ? block::makeManualPlacementItem(block) : block::makePlacementItem(block);
     ItemStack const neutralWant = block::makePlacementItem(block);
     if (selectedItem.slot >= 0 && selectedItem.slot < kHotbarSlots
-        && selectedItem.item
+        && !fast::locked(selectedItem.slot) && selectedItem.item
         && matchesPlacementItem(*selectedItem.item, block, exactWant, neutralWant)) {
         return selectedItem;
     }
@@ -440,6 +440,7 @@ ItemFind findItemSlot(InventorySnapshot const& snapshot, Block const& block,
 // (unlike a direct container mutation, which the net manager reverts).
 // True means a packet reached the sender call, not server acceptance/apply.
 bool sendInventorySwap(int fromSlot, int toSlot, ItemStack const& fromItem, ItemStack const& toItem) {
+    if (fast::locked(toSlot) || fast::locked(fromSlot)) return false;
     // A continuation runs after an applied inventory packet. It may place the
     // material that just arrived, but it must never start another exchange from
     // inside the packet handler. The next normal game tick is the fallback.
@@ -521,16 +522,16 @@ int chooseHotbarSwapTarget(Player& player, bool preferRecentFreeSlot) {
     auto& inventory = player.getInventory();
     // An empty selected slot avoids a second selected-slot round trip.
     auto const selected = player.getSelectedItemSlot();
-    if (selected >= 0 && selected < kHotbarSlots && inventory.getItem(selected).isNull())
+    if (selected >= 0 && selected < kHotbarSlots && !fast::locked(selected) && inventory.getItem(selected).isNull())
         return selected;
     for (int slot = 0; slot < kHotbarSlots; ++slot) {
-        if (inventory.getItem(slot).isNull()) return slot;
+        if (!fast::locked(slot) && inventory.getItem(slot).isNull()) return slot;
     }
     if (!preferRecentFreeSlot) {
         // Preserve the established selected-slot route when it is safe.
-        if(selected>=0 && selected<kHotbarSlots && !isNonBuildingHotbarItem(inventory.getItem(selected)))return selected;
+        if(selected>=0 && selected<kHotbarSlots && !fast::locked(selected) && !isNonBuildingHotbarItem(inventory.getItem(selected)))return selected;
         for(int slot=0;slot<kHotbarSlots;++slot)
-            if(!isNonBuildingHotbarItem(inventory.getItem(slot)))return slot;
+            if(!fast::locked(slot) && !isNonBuildingHotbarItem(inventory.getItem(slot)))return slot;
         return -1;
     }
     int losslessSlot = -1;
@@ -538,7 +539,7 @@ int chooseHotbarSwapTarget(Player& player, bool preferRecentFreeSlot) {
     std::uint64_t losslessUsed = 0;
     std::uint64_t otherUsed = 0;
     for (int slot = 0; slot < kHotbarSlots; ++slot) {
-        if (slot == selected) continue;
+        if (slot == selected || fast::locked(slot)) continue;
         auto const& item = inventory.getItem(slot);
         if (item.isNull()) continue;
         auto const used = placementState().hotbarSlotUsedAt(slot);
@@ -557,7 +558,7 @@ int chooseHotbarSwapTarget(Player& player, bool preferRecentFreeSlot) {
     }
     if (losslessSlot >= 0) return losslessSlot;
     if (otherSlot >= 0) return otherSlot;
-    return selected>=0 && selected<kHotbarSlots && !isNonBuildingHotbarItem(inventory.getItem(selected)) ? selected : -1;
+    return selected>=0 && selected<kHotbarSlots && !fast::locked(selected) && !isNonBuildingHotbarItem(inventory.getItem(selected)) ? selected : -1;
 }
 
 // As soon as a server-synchronized transfer is sent to a spare empty hotbar
@@ -668,6 +669,7 @@ LegacySwapAccess legacySwapAccess(LocalPlayer& player) {
 }
 
 bool tryNativePredictedSwap(LocalPlayer& player, int sourceSlot, int targetSlot) {
+    if (fast::locked(targetSlot)) return false;
     namespace qa = detail::native_inventory_swap;
     if (!qa::nativeSwapEnabled(player) || legacySwapAccess(player) != LegacySwapAccess::Available
         || sourceSlot < kHotbarSlots || sourceSlot >= kInventorySlots
@@ -1636,7 +1638,7 @@ detail::PlacementDispatchResult placeBlock(LocalPlayer& player, ProjectionTarget
     // Never serialize an out-of-range face. Facing's lookup tables are fixed
     // six-entry arrays and an invalid face would be both an OOB read locally
     // and malformed placement data on the wire.
-    if (!validFace(target.face)) {
+    if (fast::locked(slot) || !validFace(target.face)) {
         telemetry::count(telemetry::Event::DispatchRejected);
         return detail::PlacementDispatchResult::Rejected;
     }
@@ -2689,7 +2691,7 @@ void tickRangePlaceImpl(LocalPlayer& player, PlacementContext const& placementCo
     auto const inventorySnapshot = snapshotInventory(player);
     auto const selectedSlot = player.getSelectedItemSlot();
     ItemFind selectedItem{-1, nullptr};
-    if (selectedSlot >= 0 && selectedSlot < kHotbarSlots) {
+    if (selectedSlot >= 0 && selectedSlot < kHotbarSlots && !fast::locked(selectedSlot)) {
         auto const& item = player.getInventory().getItem(selectedSlot);
         if (!item.isNull()) selectedItem = {selectedSlot, &item};
     }
@@ -3219,6 +3221,10 @@ void tickEasyPlaceImpl(
     // LHolo-owned queues; the later dispatch guards keep their stack stable.
     bool const physicalRightButtonDown = (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
     placementState().observeEasyMultiPhysicalInput(physicalRightButtonDown);
+#ifndef LHOLO_FIXTURE_NATIVE_SWAP
+    if (!physicalRightButtonDown && placementState().easyMultiPlacementActive() && !fast::legacy())
+        restoreFastHand(*player);
+#endif
     if (placementState().easyMultiPlacementActive()
         && (!placementState().easyMultiInputActive(physicalRightButtonDown)
             || detail::externalRotationPlacementBusy(*player))) {
@@ -3677,10 +3683,10 @@ void tickEasyPlaceImpl(
         else {
             auto& inv = player->getInventory();
             for (int slot = 0; slot < kHotbarSlots; ++slot)
-                if (!sentPerSlot[slot] && inv.getItem(slot).isNull()) { destination = slot; break; }
+                if (!sentPerSlot[slot] && !fast::locked(slot) && inv.getItem(slot).isNull()) { destination = slot; break; }
             if (destination < 0)
                 for (int slot = 0; slot < kHotbarSlots; ++slot)
-                    if (!sentPerSlot[slot] && slot != player->getSelectedItemSlot()
+                    if (!sentPerSlot[slot] && !fast::locked(slot) && slot != player->getSelectedItemSlot()
                         && !isNonBuildingHotbarItem(inv.getItem(slot))) {
                         destination = slot; break;
                     }
@@ -4364,7 +4370,7 @@ void tickEasyPlaceImpl(
         if (!state.easyMultiInputActive(physicalRightButtonDown))
             return reject("easy-multi-input-released");
     }
-    if (request.face >= 6 || request.slot < 0 || request.slot >= kHotbarSlots)
+    if (request.face >= 6 || request.slot < 0 || request.slot >= kHotbarSlots || fast::locked(request.slot))
         return reject("face-slot");
     if (player.getSelectedItemSlot() != request.slot) return reject("selected-slot");
     auto const& live = player.getInventory().getItem(request.slot);

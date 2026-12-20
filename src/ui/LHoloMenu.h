@@ -133,6 +133,8 @@ struct MenuModel {
     int easyPlaceColumnDepth{4};
     int fastRestriction{};
     bool fastRetain{};
+    int protectedSlots{};
+    bool restoreHand{}, failureHud{true}, autoLayer{};
     int easyPlaceMaxPerTick{4};
     bool legacyFastPlacement{};
     int autoPlacementBreakCooldownSeconds{10};

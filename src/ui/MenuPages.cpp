@@ -1122,6 +1122,15 @@ void renderExperimentalPage(MenuModel& model, MenuActions const& actions, UiMetr
             }
         };
         if(includeMode)renderPlacementModeSelector(model,metrics);
+        ImGui::TextWrapped("%s",i18n::tr(i18n::TextKey::ProtectedSlots));
+        for (int i=0;i<9;++i) {
+            if (i%5) ImGui::SameLine();
+            bool locked=(model.protectedSlots&(1<<i))!=0;
+            char const label[]{static_cast<char>('1'+i),0};
+            ImGui::PushID(i);
+            if (ImGui::Checkbox(label,&locked)) model.protectedSlots^=1<<i;
+            ImGui::PopID();
+        }
         if (!model.legacyFastPlacement) {
             ImGui::TextWrapped("%s", i18n::tr(i18n::TextKey::HintEasyPlaceMulti));
             if (model.easyPlaceMultiEnabled) {
@@ -1129,6 +1138,8 @@ void renderExperimentalPage(MenuModel& model, MenuActions const& actions, UiMetr
                     model.fastRestriction, 0, 3, metrics);
                 renderCheckboxRow("##FastRetain", i18n::tr(i18n::TextKey::CheckboxFastRetain),
                     model.fastRetain, metrics);
+                renderCheckboxRow("##RestoreHand",i18n::tr(i18n::TextKey::RestoreHand),model.restoreHand,metrics);
+                renderCheckboxRow("##FailureHud",i18n::tr(i18n::TextKey::FailureHud),model.failureHud,metrics);
             }
             if (model.easyPlaceMultiEnabled)
                 ImGui::TextWrapped("%s  [%s]",i18n::tr(i18n::TextKey::HintFastStop),
@@ -1320,6 +1331,8 @@ void renderRenderPage(MenuModel& model, MenuActions const& actions, UiMetrics co
         ImGui::PopTextWrapPos();
         ImGui::Separator();
         renderHotkeySummary(model, HotkeyId::LayerIncrease);
+        renderCheckboxRow("##AutoLayer",i18n::tr(i18n::TextKey::AutoLayer),model.autoLayer,metrics);
+        ImGui::TextWrapped("%s",i18n::tr(i18n::TextKey::AutoLayerHint));
         renderHotkeySummary(model, HotkeyId::LayerDecrease);
     });
 

@@ -4,6 +4,7 @@
 // Actual PlacementExecutor bodies with explicit offline boundary doubles.
 // These doubles supply query/planner/packet results, never native/server success.
 #include "place/PlacementState.h"
+#include "place/HotbarPolicy.h"
 #include "place/NativeBuildPolicy.h"
 #include "place/PlacementSupportPolicy.h"
 #include "place/NativeBuildRouting.h"
@@ -1166,6 +1167,10 @@ int main() {
             "all utility bar refuses exchange rather than evicting tools");
         player.inventory.items[5]={};
         check(chooseHotbarSwapTarget(player,false)==5,"empty slot remains eligible");
+        fast::protectedSlots=1<<5;
+        check(chooseHotbarSwapTarget(player,false)==-1 && chooseHotbarSwapTarget(player,true)==-1,
+            "locked empty slot is not a destination");
+        fast::protectedSlots=0;
     }
     for(uchar sf=0;sf<6;++sf) {
         reset(player);

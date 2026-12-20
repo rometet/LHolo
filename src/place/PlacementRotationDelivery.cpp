@@ -1,6 +1,7 @@
 #include "place/PlacementRotationDelivery.h"
 #include "place/PlacementExecutor.h"
 #include "place/NativeBuildRouting.h"
+#include "place/HotbarPolicy.h"
 #include "place/PlacementSupportPolicy.h"
 #include "place/ExternalRotationDeliveryPolicy.h"
 #include "place/ForwardedOrientationProof.h"
@@ -371,7 +372,7 @@ bool stillValid(PendingRotation const& p,ClientInstance& client) {
     if (state.recentPlacementActive(p.cellKey,now)) return false;
     if (!p.external && !state.manualMode() && state.autoPlacementSuppressionsActive(now)
         && state.autoPlacementSuppressed(p.cellKey,now)) return false;
-    if (p.player->getSelectedItemSlot()!=p.slot) return false;
+    if ((!p.external && fast::locked(p.slot)) || p.player->getSelectedItemSlot()!=p.slot) return false;
     auto const& item=p.player->getInventory().getItem(p.slot);
     if (state.manualMode() && state.manualPlacementItemAllowed(item.getTypeName())) return false;
     if (item.isNull() || item.getIdAux()!=p.item.getIdAux() || item.mCount!=p.item.mCount

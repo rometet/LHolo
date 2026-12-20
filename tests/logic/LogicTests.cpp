@@ -76,6 +76,7 @@
 #include "projection/runtime/MeshDiagnosticGate.h"
 #include "projection/runtime/EpochFailure.h"
 #include "settings/SettingsStore.h"
+#include "structure/AutoLayer.h"
 #include "structure/SharedPlacementOrigin.h"
 #include "structure/StructureSession.h"
 #include "structure/ClientViewState.h"
@@ -1503,7 +1504,9 @@ void testBundledDefaultConfig() {
     std::string const original{
         std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>{}};
     auto const expected = nlohmann::json::parse(original);
-    LHOLO_CHECK(expected.is_object() && expected.size() == 92);
+    LHOLO_CHECK(expected.is_object() && expected.size() == 96);
+    LHOLO_CHECK(expected.at("protectedSlots")==0 && expected.at("failureHud")==true);
+    LHOLO_CHECK(expected.at("autoLayer")==false && expected.at("restoreHand")==false);
     LHOLO_CHECK(expected.at("fastRestriction")==0 && expected.at("fastRetain")==false);
     LHOLO_CHECK(expected.value("version", 0) == 14);
     // The multi-placement values are safe only because the persisted route
@@ -1584,6 +1587,9 @@ void testSettingsStore() {
     LHOLO_CHECK(settings.fastRestriction==0 && !settings.fastRetain);
     settings.fastRestriction=3;
     settings.fastRetain=true;
+    settings.protectedSlots=0x105;
+    settings.failureHud=false;
+    settings.restoreHand=settings.autoLayer=true;
     LHOLO_CHECK(settings.easyPlaceColumnDepth == 4);
     LHOLO_CHECK(settings.projectionOffsetWheelEnabled);
     LHOLO_CHECK(settings.projectionOffsetModifiers == 2);
@@ -1652,6 +1658,7 @@ void testSettingsStore() {
     LHOLO_CHECK(lholo::settings::loadSettingsFile(path, loaded));
     LHOLO_CHECK(loaded.language == "en_US");
     LHOLO_CHECK(loaded.fastRestriction==3 && loaded.fastRetain);
+    LHOLO_CHECK(loaded.protectedSlots==0x105 && !loaded.failureHud && loaded.restoreHand && loaded.autoLayer);
     LHOLO_CHECK(loaded.uiScale == 1.25f);
     LHOLO_CHECK(loaded.comparisonStrength == 1.6f && loaded.correctionOutlineWidth == 4.5f);
     LHOLO_CHECK(loaded.guiHotkey == 'L');
@@ -3556,12 +3563,42 @@ int runStairShapeComparisonTests();
 int runMcstructureInputTests();
 int runStructureBlocksCompactTests();
 int runCorrectionBulkEventTests();
+static void testLayerAdvance() {
+    using namespace lholo::structure;
+    lholo::structure::detail::AutoLayer tracker;
+    lholo::projection::MaterialProgressKey key{};
+    key.layerDisplayMode=LayerDisplayMode::Single;
+    key.displayLayer=2;
+    lholo::projection::BuildProgress progress{};
+    auto update=[&](int count,int time) {
+        ++key.progressRevision;
+        progress.visibleTotal=4;
+        progress.visiblePlaced=count;
+        return tracker.observe(key,progress,4,time);
+    };
+    LHOLO_CHECK(update(4,0)==0 && update(4,1000)==0);
+    LHOLO_CHECK(update(3,1100)==0 && update(4,1200)==0 && update(4,1800)==0);
+    LHOLO_CHECK(update(3,1810)==0 && update(4,1900)==0 && update(4,2550)==1);
+    LHOLO_CHECK(update(4,3500)==0);
+    key.layerDisplayMode=LayerDisplayMode::FromCurrent;
+    LHOLO_CHECK(update(3,3600)==0 && update(4,3700)==0 && update(4,4400)==-1);
+    LHOLO_CHECK(update(3,4500)==0 && update(4,4600)==0);
+    ++key.activationGeneration;
+    LHOLO_CHECK(update(4,5400)==0);
+    key.layerDisplayMode=LayerDisplayMode::UpToCurrent;
+    key.displayLayer=4;
+    LHOLO_CHECK(update(3,5500)==0 && update(4,5600)==0 && update(4,6400)==0);
+    key.displayLayer=1;
+    key.layerAxis=LayerAxis::Material;
+    LHOLO_CHECK(update(3,6500)==0 && update(4,6600)==0 && update(4,7400)==0);
+}
 int main() {
     try {
     // Display helpers such as hotkeyName resolve localized fallbacks, so the
     // production startup step must run before any check exercises them.
     lholo::i18n::initLanguageStore();
     testRedstoneNativeRenderPass();
+    testLayerAdvance();
     testDiodeCurrentShapeIsolation();
     testDiodeVirtualAirNeighborhood();
     testLoadOriginSnapshot();

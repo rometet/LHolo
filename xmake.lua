@@ -160,7 +160,7 @@ target("LHolo")
     add_rules("lholo.i18n.resources")
     add_rules("@levibuildscript/linkrule")
     add_shflags("/PDBALTPATH:LHolo.pdb", {force = true})
-    add_rules("@levibuildscript/modpacker", {modVersion = "26.60.0-sync-v1-rc.7"})
+    add_rules("@levibuildscript/modpacker", {modVersion = "26.60.0-sync-v1-rc.8"})
     add_shflags("/DELAYLOAD:bedrock_runtime.dll", {force = true})
     add_cxflags(
         "/utf-8",

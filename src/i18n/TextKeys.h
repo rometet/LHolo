@@ -207,6 +207,20 @@
     LHOLO_TEXT_KEY("hint.easyPlaceMaxPerTick", HintEasyPlaceMaxPerTick, "")                            \
     LHOLO_TEXT_KEY("hint.easyPlaceColumnDepth", HintEasyPlaceColumnDepth, "")                          \
     LHOLO_TEXT_KEY("hint.fastStop", HintFastStop, "") \
+    LHOLO_TEXT_KEY("build.ProtectedSlots", ProtectedSlots, "") \
+    LHOLO_TEXT_KEY("build.RestoreHand", RestoreHand, "") \
+    LHOLO_TEXT_KEY("build.FailureHud", FailureHud, "") \
+    LHOLO_TEXT_KEY("build.AutoLayer", AutoLayer, "") \
+    LHOLO_TEXT_KEY("build.AutoLayerHint", AutoLayerHint, "") \
+    LHOLO_TEXT_KEY("build.StopMaterial", StopMaterial, "") \
+    LHOLO_TEXT_KEY("build.StopLocked", StopLocked, "") \
+    LHOLO_TEXT_KEY("build.StopSupport", StopSupport, "") \
+    LHOLO_TEXT_KEY("build.StopFamily", StopFamily, "") \
+    LHOLO_TEXT_KEY("build.StopInventory", StopInventory, "") \
+    LHOLO_TEXT_KEY("build.StopPrediction", StopPrediction, "") \
+    LHOLO_TEXT_KEY("build.StopEquipment", StopEquipment, "") \
+    LHOLO_TEXT_KEY("build.StopUncertain", StopUncertain, "") \
+    LHOLO_TEXT_KEY("build.StopCorrection", StopCorrection, "") \
     LHOLO_TEXT_KEY("hint.easyPlaceMulti", HintEasyPlaceMulti, "")                                      \
     LHOLO_TEXT_KEY("hint.creativePickBlock", HintCreativePickBlock, "")                                \
     LHOLO_TEXT_KEY("hint.easyPlaceMultiSettings", HintEasyPlaceMultiSettings, "")                      \

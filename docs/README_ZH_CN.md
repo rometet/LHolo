@@ -8,7 +8,7 @@
 
 支持读取 Bedrock `.mcstructure` 与 Java Litematica `.litematic` 文件。本分支默认使用**日语**和居中的 Praxis 风格菜单。
 
-> rc.7 客户端候选版适用于 Minecraft Bedrock 1.26.60.05、LeviLamina Client 26.60.8 和 Windows x64。安装前请核对[发布标签](https://github.com/rometet/LHolo/releases)。
+> rc.8 客户端候选版适用于 Minecraft Bedrock 1.26.60.05、LeviLamina Client 26.60.8 和 Windows x64。安装前请核对[发布标签](https://github.com/rometet/LHolo/releases)。
 
 ## 下载与安装
 

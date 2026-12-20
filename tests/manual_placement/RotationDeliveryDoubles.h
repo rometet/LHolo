@@ -8,6 +8,7 @@
 void traceFlexibleDelivery(char const*, ...) noexcept {}
 #include "place/PlacementRotationDelivery.h"
 #include "place/NativeBuildRouting.h"
+#include "place/HotbarPolicy.h"
 #include <functional>
 #include "place/EasyPlaceTelemetry.h"
 #include "place/InventorySwapPhases.h"

@@ -183,6 +183,11 @@ bool loadSettingsFile(std::filesystem::path const& path, Settings& out) {
         parsed.fastRestriction=static_cast<int>(std::clamp(it->get<double>(),0.0,3.0));
     if (auto it=json.find("fastRetain"); it!=json.end() && it->is_boolean())
         parsed.fastRetain=it->get<bool>();
+    if (auto it=json.find("protectedSlots"); it!=json.end() && it->is_number_integer()
+        && it->get<double>()>=0 && it->get<double>()<=511) parsed.protectedSlots=it->get<int>();
+    if (auto it=json.find("restoreHand"); it!=json.end() && it->is_boolean()) parsed.restoreHand=it->get<bool>();
+    if (auto it=json.find("failureHud"); it!=json.end() && it->is_boolean()) parsed.failureHud=it->get<bool>();
+    if (auto it=json.find("autoLayer"); it!=json.end() && it->is_boolean()) parsed.autoLayer=it->get<bool>();
     if (auto const count = json.find("easyPlaceMaxPerTick");
         count != json.end() && count->is_number_integer()) {
         parsed.easyPlaceMaxPerTick = static_cast<int>(
@@ -387,6 +392,10 @@ void saveSettingsFile(std::filesystem::path const& path, Settings const& setting
         {"easyPlaceColumnDepth", std::clamp(settings.easyPlaceColumnDepth, 1, 4)},
         {"fastRestriction",std::clamp(settings.fastRestriction,0,3)},
         {"fastRetain",settings.fastRetain},
+        {"protectedSlots",settings.protectedSlots},
+        {"restoreHand",settings.restoreHand},
+        {"failureHud",settings.failureHud},
+        {"autoLayer",settings.autoLayer},
         {"easyPlaceMaxPerTick", std::clamp(settings.easyPlaceMaxPerTick, 1, 4)},
         {"autoPlacementBreakCooldownSeconds", settings.autoPlacementBreakCooldownSeconds},
         {"hudEnabled", settings.hudEnabled},

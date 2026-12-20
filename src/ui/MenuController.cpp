@@ -220,6 +220,10 @@ MenuModel buildStructureMenuModel(float effectiveUiScale) {
     model.fastRestriction = place::fast::restriction.load();
     model.legacyFastPlacement = place::fast::legacy();
     model.fastRetain = place::fast::retain.load();
+    model.protectedSlots=place::fast::protectedSlots.load();
+    model.restoreHand=place::fast::restoreHand.load();
+    model.failureHud=place::fast::failureHud.load();
+    model.autoLayer=place::fast::autoLayer.load();
     model.easyPlaceMaxPerTick = place::getEasyPlaceMaxPerTick();
     // Non-destructive telemetry read. peek() never resets the counters, so
     // opening the page cannot hide the next periodic log line.
@@ -403,6 +407,10 @@ void applyStructureMenuModel(MenuModel const& model, float effectiveUiScale) {
         changed=true;
     }
     auto const maxPerTick = std::clamp(model.easyPlaceMaxPerTick, 1, 4);
+    if (place::fast::protectedSlots!=model.protectedSlots) { place::fast::protectedSlots=model.protectedSlots; changed=true; }
+    if (place::fast::restoreHand!=model.restoreHand) { place::fast::restoreHand=model.restoreHand; changed=true; }
+    if (place::fast::failureHud!=model.failureHud) { place::fast::failureHud=model.failureHud; changed=true; }
+    if (place::fast::autoLayer!=model.autoLayer) { place::fast::autoLayer=model.autoLayer; changed=true; }
     if (place::getEasyPlaceMaxPerTick() != maxPerTick) {
         place::setEasyPlaceMaxPerTick(maxPerTick);
         changed = true;

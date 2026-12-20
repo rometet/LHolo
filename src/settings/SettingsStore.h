@@ -49,6 +49,8 @@ struct Settings {
     int easyPlaceColumnDepth{4}; // 1 disables hidden-column expansion in multi
     int fastRestriction{};
     bool fastRetain{};
+    int protectedSlots{};
+    bool restoreHand{}, failureHud{true}, autoLayer{};
     int easyPlaceMaxPerTick{4};  // 2-4 native burst cap; 1 = single send
     int autoPlacementBreakCooldownSeconds{10};
     bool hudEnabled{true};

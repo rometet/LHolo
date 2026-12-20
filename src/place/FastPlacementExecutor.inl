@@ -69,14 +69,26 @@ struct FastAdapter {
     }
 
     int destination() {
-        if (p.getInventory().getItem(selected).isNull()) return selected;
+        if (!fast::locked(selected) && p.getInventory().getItem(selected).isNull()) return selected;
         int spare=-1;
+        bool spareDuplicate=false;
         for (int i=0;i<9;++i) {
+            if (fast::locked(i)) continue;
             auto const& item=p.getInventory().getItem(i);
             if (item.isNull()) return i;
             if (!stackBlock(item) || isNonBuildingHotbarItem(item) || item.mUserData) continue;
-            if (spare<0 || (i!=selected && (spare==selected
-                || session.lastUsed[i]<session.lastUsed[spare]))) spare=i;
+            bool duplicate=false;
+            for (int j=0;j<9;++j) {
+                if (j==i || fast::locked(j)) continue;
+                auto const& other=p.getInventory().getItem(j);
+                if (!other.isNull() && !other.mUserData && other.getIdAux()==item.getIdAux()
+                    && swapBlockId(other)==swapBlockId(item)) {duplicate=true;break;}
+            }
+            if (spare<0 || (i!=selected && (spare==selected || (duplicate && !spareDuplicate)
+                || (duplicate==spareDuplicate && session.lastUsed[i]<session.lastUsed[spare])))) {
+                spare=i;
+                spareDuplicate=duplicate;
+            }
         }
         return spare;
     }
@@ -98,11 +110,13 @@ struct FastAdapter {
             return false;
         }
         auto const& want=t.merge ? p.getDimensionBlockSource().getBlock(t.plan.cell) : *t.plan.block;
+        bool protectedMatch=false;
         auto usable=[&](int i) {
             auto const& item=p.getInventory().getItem(i);
             auto* b=item.isNull()?nullptr:stackBlock(item);
             bool const matches=t.second ? !item.isNull() && item.getIdAux()==t.pairedItem
                                         : b && b->getTypeName()==want.getTypeName();
+            if (matches && fast::locked(i)) {protectedMatch=true;return false;}
             return matches && swapCount(item)>0
                 && !isNonBuildingHotbarItem(item) && !item.mUserData
                 && (!t.merge || slabPair(want,*t.plan.block,item));
@@ -117,12 +131,27 @@ struct FastAdapter {
         if (!usable(slot) || !compatible(slot)) {
             auto const& hand=p.getInventory().getItem(selected);
             bool const tested=reason==Stop::Prediction;
-            for (slot=0;slot<36;++slot) {
-                if (slot==selected || !usable(slot)) continue;
-                if (tested && p.getInventory().getItem(slot).getIdAux()==hand.getIdAux()) continue;
-                if (compatible(slot)) break;
+            // Prefer the largest stack within each tier. Reuse the prediction
+            // only when a larger stack is the same block and variant.
+            slot=-1;
+            for (int i=0;i<36;++i) {
+                if (i==9 && slot>=0) break;
+                if (i==selected || !usable(i)) continue;
+                auto const& candidate=p.getInventory().getItem(i);
+                if (tested && candidate.getIdAux()==hand.getIdAux()) continue;
+                if (slot>=0) {
+                    auto const& best=p.getInventory().getItem(slot);
+                    if (swapCount(candidate)<=swapCount(best)) continue;
+                    if (candidate.getIdAux()==best.getIdAux() && swapBlockId(candidate)==swapBlockId(best)) {
+                        slot=i;continue;
+                    }
+                }
+                if (compatible(i)) slot=i;
             }
-            if (slot==36) return false;
+            if (slot<0) {
+                if (protectedMatch && reason==Stop::Material) reason=Stop::Locked;
+                return false;
+            }
         }
         reason=Stop::Uncertain;
         if (auto it=session.uncertain.find(t.key); it!=session.uncertain.end()) {
@@ -142,7 +171,8 @@ struct FastAdapter {
             int dst=destination();
             // The existing 0tick primitive verifies both live slots and the
             // single native Normal transaction before returning success.
-            if (dst<0 || !owned()) return false;
+            if (dst<0) { if (fast::protectedSlots.load()) reason=Stop::Locked; return false; }
+            if (!owned() || fast::locked(dst)) return false;
             trace.slot=dst;
             auto const& outgoing=p.getInventory().getItem(dst);
             auto const previous=swapNetIdentity(outgoing);
@@ -169,7 +199,7 @@ struct FastAdapter {
             slot=dst;
             session.pendingEquipment=slot;
         }
-        if (!owned() || !selectActualHotbarSlot(p,slot)) return false;
+        if (!owned() || fast::locked(slot) || !selectActualHotbarSlot(p,slot)) return false;
         if (selected!=slot) session.pendingEquipment=slot;
         selected=session.hand=slot;
         auto unchanged=[&] {
@@ -211,6 +241,7 @@ struct FastAdapter {
 
     fast::Result place(FastTarget const& t) {
         using fast::Result;
+        if (fast::locked(selected)) return Result::Corrected;
         auto const& item=p.getInventory().getItem(selected);
         auto request=makeNativeBuildRequest(p,t.plan,selected,item);
         request.fastIdAux=item.getIdAux();
@@ -264,6 +295,19 @@ struct FastAdapter {
     }
 };
 
+void restoreFastHand(LocalPlayer& p) {
+    if (fastSession.active || fastSession.originalHand<0) return;
+    int const slot=std::exchange(fastSession.originalHand,-1);
+    if (!fast::restoreHand || fastSession.press!=fast::presses || fastSession.owner!=fastOwner(p)
+        || fastSession.hand!=p.getSelectedItemSlot() || fastSession.hand==slot
+        || fastSession.pendingEquipment>=0 || detail::native_inventory_swap::failed
+        || placementState().pendingInventorySwap() || detail::nativeBuildBusy(p)
+        || detail::rotationPlacementBusy(p) || detail::externalRotationPlacementBusy(p)
+        || p.getItemUseDuration()!=0 || !gPendingBdsStops.empty()) return;
+    // Selection only. Never roll back an inventory transaction on release.
+    selectActualHotbarSlot(p,slot);
+}
+
 void runFastPlacement(LocalPlayer& p,fast::NaturalUse* use=nullptr) {
     auto& state=placementState();
     bool const down=(GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
@@ -290,10 +334,12 @@ void runFastPlacement(LocalPlayer& p,fast::NaturalUse* use=nullptr) {
     int hand=p.getSelectedItemSlot();
     if (hand<0 || hand>=9 || (gesture==fastSession.press &&
         (owner!=fastSession.owner || (fastSession.hand>=0 && hand!=fastSession.hand)))) {
+        fastSession.originalHand=-1;
         fast::release();
         return;
     }
     fastSession.enter(owner,tick,gesture);
+    if (fastSession.hand<0 && fast::restoreHand) fastSession.originalHand=hand;
     fastSession.hand=hand;
     HitResult const* initial=nullptr;
     if (use) {
@@ -309,6 +355,9 @@ void runFastPlacement(LocalPlayer& p,fast::NaturalUse* use=nullptr) {
     detail::fastSend=&api.trace;
     auto stop=fast::run(fastSession,api);
     fast::lastStop=stop;
+    auto const hudStop=stop==fast::Stop::Owner && detail::native_inventory_swap::failed
+        ? fast::Stop::Inventory : stop;
+    fast::report(hudStop,GetTickCount64(),api.completed!=0);
     if (api.completed && use) LHolo::getInstance().getSelf().getLogger().debug(
         "FAST tick={} thread={} natural={} local={} stop={} firstFace={}",tick,GetCurrentThreadId(),
         use!=nullptr,api.completed,fast::reasons[static_cast<unsigned>(stop)],

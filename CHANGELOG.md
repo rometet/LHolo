@@ -1,5 +1,11 @@
 # Changelog
 
+## v26.60.0-sync-v1-rc.8 (Windows x64 client candidate)
+
+- Protect individual hotbar slots from placement assistance. Fast Easy Place can restore the starting slot on release and prefers larger matching stacks and duplicate eviction.
+- Show temporary fast placement failure hints on the projection HUD.
+- Optionally advance a single or cumulative layer after an incomplete view remains complete for 650 ms. Manual changes, hidden projections, all-layer and material views do not trigger advancement.
+
 ## v26.60.0-sync-v1-rc.7 (Windows x64 client candidate)
 
 - Keep recently used materials on a full hotbar, refill the selected empty slot and recheck the live hit when the cursor moves on the same face.

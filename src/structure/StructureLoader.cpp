@@ -27,6 +27,7 @@
 #include "structure/formats/StructureFormatLoaders.h"
 #include "structure/formats/RegionMergePlan.h"
 #include "structure/StructureSession.h"
+#include "structure/AutoLayer.h"
 #include "structure/ProjectionEditRuntime.h"
 #include "worldedit/WorldEditRuntime.h"
 #include "structure/SchematicRuntime.h"
@@ -794,6 +795,37 @@ void resetHotkeyState() {
     uiState().resetHotkeyState();
 }
 
+namespace {
+bool advanceCompletedLayer(detail::StructureSession& session,bool manualChange) {
+    static detail::AutoLayer tracker;
+    static std::uint64_t nextCheck{};
+    if (!place::fast::autoLayer || manualChange || isGuiVisible() || overlay::companion::isVisible()) {
+        tracker={};
+        return false;
+    }
+    auto const now=GetTickCount64();
+    if (now<nextCheck) return false;
+    nextCheck=now+100;
+    auto const t=session.transform();
+    if (!t.visible || t.layerDisplayMode==LayerDisplayMode::All || t.layerAxis==LayerAxis::Material
+        || projection::isDimensionSuspended()) {tracker={};return false;}
+    auto const loaded=session.loaded();
+    auto const key=projection::getMaterialProgressKey();
+    if (!loaded || !key || loaded->generation!=key->structureGeneration
+        || key->layerDisplayMode!=t.layerDisplayMode || key->displayLayer!=t.displayLayer
+        || key->layerAxis!=t.layerAxis || key->rotation!=t.rotation || key->mirror!=t.mirror
+        || key->offsetX!=t.offsetX || key->offsetY!=t.offsetY || key->offsetZ!=t.offsetZ) {
+        tracker={};
+        return false;
+    }
+    auto const step=tracker.observe(*key,projection::getBuildProgress(),
+        detail::maxLayerFor(*loaded,t.layerAxis,t.rotation),now);
+    if (!step || projection::getMaterialProgressKey()!=key || session.loaded()!=loaded
+        || session.transform()!=t) return false;
+    return session.adjustDisplayLayer(step);
+}
+}
+
 void processPendingActions() {
     if (projection::consumeWorldExitRequest()) {
         place::resetWorldSession();
@@ -822,6 +854,7 @@ void processPendingActions() {
     bool changed = pending.offsetX != 0 || pending.offsetY != 0 || pending.offsetZ != 0 || layerActionEnabled;
     session.adjustOffsets(pending.offsetX, pending.offsetY, pending.offsetZ);
     if (layerActionEnabled) session.adjustDisplayLayer(pending.layerDelta);
+    if (advanceCompletedLayer(session,changed || pending.loadProjection || pending.closeProjection)) changed=true;
 
     if (pending.loadProjection) {
         restoreSavedProjection();
@@ -1206,7 +1239,27 @@ void renderHud() {
             );
         }
         // Record our rect + corner so the material HUD (drawn right after) can
-        // stack clear of us when it shares this corner, instead of overlapping.
+        // account for an optional placement hint.
+        if (place::isEasyMultiMode() && !place::fast::legacy()) {
+            if (auto reason=place::fast::failureAt(GetTickCount64())) {
+                using S=place::fast::Stop;
+                using K=i18n::TextKey;
+                auto const key=[&] {
+                    switch (*reason) {
+                    case S::Locked: return K::StopLocked;
+                    case S::Material: return K::StopMaterial;
+                    case S::Support: return K::StopSupport;
+                    case S::Family: return K::StopFamily;
+                    case S::Prediction: return K::StopPrediction;
+                    case S::Equipment: return K::StopEquipment;
+                    case S::Inventory: return K::StopInventory;
+                    case S::Correction: return K::StopCorrection;
+                    default: return K::StopUncertain;
+                    }
+                }();
+                ImGui::TextColored(ImVec4(1.f,.72f,.26f,1.f),"%s",i18n::tr(key));
+            }
+        }
         gProjectionHudLayout.frame = ImGui::GetFrameCount();
         gProjectionHudLayout.position = customLayout.custom?-1:hudPosition;
         gProjectionHudLayout.topY = ImGui::GetWindowPos().y;
@@ -1422,6 +1475,10 @@ void loadSettings() {
         place::setEasyPlaceColumnDepth(std::clamp(settings.easyPlaceColumnDepth, 1, 4));
         place::fast::restriction=std::clamp(settings.fastRestriction,0,3);
         place::fast::retain=settings.fastRetain;
+        place::fast::protectedSlots=settings.protectedSlots;
+        place::fast::restoreHand=settings.restoreHand;
+        place::fast::failureHud=settings.failureHud;
+        place::fast::autoLayer=settings.autoLayer;
         place::setEasyPlaceMaxPerTick(std::clamp(settings.easyPlaceMaxPerTick, 1, 4));
         place::setAutoPlacementBreakCooldownSeconds(
             std::clamp(settings.autoPlacementBreakCooldownSeconds, 0, 60)
@@ -1546,6 +1603,10 @@ void saveSettings() {
         settings.easyPlaceColumnDepth = place::getEasyPlaceColumnDepth();
         settings.fastRestriction = place::fast::restriction.load();
         settings.fastRetain = place::fast::retain.load();
+        settings.protectedSlots=place::fast::protectedSlots.load();
+        settings.restoreHand=place::fast::restoreHand.load();
+        settings.failureHud=place::fast::failureHud.load();
+        settings.autoLayer=place::fast::autoLayer.load();
         settings.easyPlaceMaxPerTick = place::getEasyPlaceMaxPerTick();
         settings.autoPlacementBreakCooldownSeconds
             = place::getAutoPlacementBreakCooldownSeconds();

@@ -355,6 +355,29 @@ struct Scene {
 };
 #include "FastPreparationChecks.h"
 void checkParity(){
+    { Scene a;for(int i=0;i<9;++i) a.p.slots[i]={glass,12};
+      a.p.slots[1]={pane,3};a.p.slots[9]={stone,9};
+      a.start();CHECK(a.p.uses==6 && a.p.slots[1].b.name==pane.name && a.p.selected==2); }
+    { Scene a;a.p.slots[0]={glass,2};a.p.slots[4]={stone,6};fast::protectedSlots=1<<4;
+      a.start();CHECK(!a.p.uses && !a.p.swaps && a.p.selected==0);
+      CHECK(fast::failureAt(1)==fast::Stop::Locked);fast::protectedSlots=0; }
+    { Scene a;fast::protectedSlots=511;a.p.slots[9]={stone,10};a.start();
+      CHECK(!a.p.uses && !a.p.swaps && fast::failureAt(100)==fast::Stop::Locked);
+      CHECK(!fast::failureAt(1600));
+      fast::protectedSlots=511^(1<<5);runFastPlacement(a.p);
+      CHECK(a.p.uses==6 && a.p.selected==5 && a.p.slots[0].count==12 && !fast::failureAt(100));
+      fast::protectedSlots=0; }
+    { Scene a;a.p.slots[0]={glass,2};a.p.slots[2]={stone,1};a.p.slots[7]={stone,10};
+      fast::restoreHand=true;a.start();
+      CHECK(a.p.selected==7 && a.p.equips==1 && a.p.slots[2].count==1);
+      restoreFastHand(a.p);CHECK(a.p.selected==0);fast::restoreHand=false; }
+    { Scene a;a.p.slots[0]={glass,2};a.p.slots[1]={stone,6};
+      fast::restoreHand=true;a.start();a.p.selected=4;
+      restoreFastHand(a.p);CHECK(a.p.selected==4);fast::restoreHand=false; }
+    { Scene a;a.p.slots[0]={glass,2};a.p.slots[10]={stone,1};a.p.slots[25]={stone,6};
+      a.start();CHECK(a.p.uses==6 && a.p.swaps==1 && a.p.slots[10].count==1); }
+    { Scene a;a.p.slots[0]={glass,2};fast::failureHud=false;a.start();
+      CHECK(!fast::failureAt(100));fast::failureHud=true; }
     { Scene a;a.p.slots[0]={glass,2};a.p.slots[2]={stone,7};a.p.missingEquipment=true;
       a.start();CHECK(!a.p.uses && fastSession.pendingEquipment==2);
       a.p.missingEquipment=false;runFastPlacement(a.p);
