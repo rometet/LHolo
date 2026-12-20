@@ -230,6 +230,7 @@ void PlacementState::releaseManualPress() {
 }
 
 void PlacementState::invalidateManualInputLocked(bool resetTiming) {
+    mEasyMultiExternalRequest.store(false, std::memory_order_release);
     mManualHeld.store(false, std::memory_order_relaxed);
     mManualPlaceRequested.store(false, std::memory_order_release);
     if (resetTiming) {

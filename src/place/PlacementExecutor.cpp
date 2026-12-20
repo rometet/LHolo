@@ -1622,6 +1622,17 @@ bool claimOrdinaryPlacementAction(LocalPlayer& player) {
 
 detail::PlacementDispatchResult placeBlock(LocalPlayer& player, ProjectionTarget const& target, int slot, ItemStack const& item,
     std::optional<bool> plannedNative = {}, bool* verifiedPlace = nullptr) {
+    // Recheck at the final dispatch boundary too. A multi-placement tick must
+    // not emit its remaining EasyMulti actions after physical RMB release.
+    auto& state = placementState();
+    if (state.easyMultiPlacementActive()) {
+        bool const down = (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
+        state.observeEasyMultiPhysicalInput(down);
+        if (!state.easyMultiInputActive(down)) {
+            telemetry::count(telemetry::Event::DispatchRejected);
+            return detail::PlacementDispatchResult::Rejected;
+        }
+    }
     // Never serialize an out-of-range face. Facing's lookup tables are fixed
     // six-entry arrays and an invalid face would be both an OOB read locally
     // and malformed placement data on the wire.
@@ -3202,6 +3213,18 @@ void tickEasyPlaceImpl(
         || placementState().manualMode()
         || placementState().rangeEnabled();
     bool const showProjectedBlockName = structure::shouldShowProjectedBlockName();
+    // EasyMulti acts only while physical RMB is held. Once Praxis Flexible
+    // admits a request, it owns the rest of that press; release rearms the
+    // next press. Do not block inventory resume or material selection here for
+    // LHolo-owned queues; the later dispatch guards keep their stack stable.
+    bool const physicalRightButtonDown = (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
+    placementState().observeEasyMultiPhysicalInput(physicalRightButtonDown);
+    if (placementState().easyMultiPlacementActive()
+        && (!placementState().easyMultiInputActive(physicalRightButtonDown)
+            || detail::externalRotationPlacementBusy(*player))) {
+        updateAimedProjectedBlockName(nullptr);
+        return;
+    }
     if (!placementActive && !showProjectedBlockName) {
         updateAimedProjectedBlockName(nullptr);
         return;
@@ -4334,6 +4357,12 @@ void tickEasyPlaceImpl(
         || request.dimension != static_cast<int>(player.getDimensionId())
         || (request.expiresAt && now > request.expiresAt)) {
         return reject("owner-epoch-cooldown");
+    }
+    if (request.mode == static_cast<std::uint8_t>(PlacementMode::EasyMulti)) {
+        bool const physicalRightButtonDown = (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
+        state.observeEasyMultiPhysicalInput(physicalRightButtonDown);
+        if (!state.easyMultiInputActive(physicalRightButtonDown))
+            return reject("easy-multi-input-released");
     }
     if (request.face >= 6 || request.slot < 0 || request.slot >= kHotbarSlots)
         return reject("face-slot");

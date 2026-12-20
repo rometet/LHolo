@@ -28,9 +28,15 @@ struct FastAdapter {
 
     bool owned() const {
         auto client=ll::service::getClientInstance();
+        auto& state=placementState();
+        bool const down=(GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
+        state.observeEasyMultiPhysicalInput(down);
+        // A released quick tap may finish its first target, like manual mode.
+        // Once that click is recorded, physical release stops further multi-place.
+        bool const initialFreshPick=natural && natural->freshPress && !session.first;
         return client && client->getLocalPlayer()==&p && client->isInGameInputEnabled()
             && client->allowPicking() && !structure::isGuiVisible()
-            && placementState().easyMultiMode() && placementState().enabled()
+            && state.easyMultiInputActive(down || initialFreshPick) && !detail::externalRotationPlacementBusy(p)
             && fast::held() && fast::presses==session.press && fastOwner(p)==session.owner
             && !detail::native_inventory_swap::failed && !placementState().pendingInventorySwap()
             && !detail::nativeBuildBusy(p) && !detail::rotationPlacementBusy(p)
@@ -48,21 +54,29 @@ struct FastAdapter {
             natural->passThrough=true;
             return std::optional<FastTarget>{};
         }
-        auto target=fastPick(p,eye,reach,reason,initial,session.first);
-        if (!target && natural && (reason==fast::Stop::Interaction
-            || (reason==fast::Stop::Projection && isNonBuildingHotbarItem(p.getInventory().getItem(selected)))))
-            natural->passThrough=true;
+        auto target=fastPick(p,eye,reach,reason,initial,session.first,true);
+        if (target && natural) natural->claimed=true;
+        if (!target && natural) {
+            // Off-projection admission is decided by routeFast's shared target
+            // check. Only genuine item interactions bypass the placement owner.
+            if (reason==fast::Stop::Interaction
+                || isNonBuildingHotbarItem(p.getInventory().getItem(selected))) {
+                natural->passThrough=true;
+            }
+        }
         if (target && !completed) updateAimedProjectedBlockName(target->plan.block);
         return target;
     }
 
     int destination() {
+        if (p.getInventory().getItem(selected).isNull()) return selected;
         int spare=-1;
         for (int i=0;i<9;++i) {
             auto const& item=p.getInventory().getItem(i);
             if (item.isNull()) return i;
             if (!stackBlock(item) || isNonBuildingHotbarItem(item) || item.mUserData) continue;
-            if (spare<0 || spare==selected) spare=i;
+            if (spare<0 || (i!=selected && (spare==selected
+                || session.lastUsed[i]<session.lastUsed[spare]))) spare=i;
         }
         return spare;
     }
@@ -190,7 +204,7 @@ struct FastAdapter {
         auto const blockId=swapBlockId(item);
         auto before=evidence(t,selected);
         bool submitted;
-        if (natural && natural->borrowedSlot>=0 && (swapped || selected!=natural->borrowedSlot)) {
+        if (natural && (t.rebuildHit || (natural->borrowedSlot>=0 && (swapped || selected!=natural->borrowedSlot)))) {
             auto* use=std::exchange(natural,nullptr);
             initial=nullptr;
             use->rebuilt=true;
@@ -223,6 +237,7 @@ struct FastAdapter {
         }
         placementState().recordLocalPlacement(t.key,GetTickCount64(),session.tick);
         ++completed;
+        session.lastUsed[selected]=++session.useSequence;
         telemetry::count(telemetry::Event::NativeLocalConfirm);
         auto const& after=p.getInventory().getItem(selected);
         int expected=request.itemCount-(p.getPlayerGameType()==GameType::Survival);
@@ -233,13 +248,17 @@ struct FastAdapter {
 };
 
 void runFastPlacement(LocalPlayer& p,fast::NaturalUse* use=nullptr) {
+    auto& state=placementState();
+    bool const down=(GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
+    bool const freshPress=use && use->freshPress;
+    state.observeEasyMultiPhysicalInput(down);
     if (!fast::hooksReady || !fast::held() || fastSession.active || detail::fastSend || detail::nativeDispatchInProgress()
         || !detail::native_inventory_swap::nativeSwapEnabled(p)) return;
     auto client=ll::service::getClientInstance();
     if (!client || client->getLocalPlayer()!=&p) return;
     reconcileFastSwap();
     if (!client->isInGameInputEnabled() || !client->allowPicking() || structure::isGuiVisible()
-        || !placementState().enabled() || !placementState().easyMultiMode()) {
+        || !state.easyMultiInputActive(down || freshPress) || detail::externalRotationPlacementBusy(p)) {
         fast::release();
         return;
     }

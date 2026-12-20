@@ -5,6 +5,7 @@ struct FastTarget {
     HitResult hit;
     std::int64_t key;
     bool merge{};
+    bool rebuildHit{};
 };
 
 bool fastMatches(Block const& ghost,Block const& actual) {
@@ -25,19 +26,25 @@ bool exposedHalf(Block const& slab, unsigned face, float y) {
 }
 
 std::optional<FastTarget> fastPick(LocalPlayer& p, Vec3 eye,float reach,
-    fast::Stop& reason, HitResult const* initial,std::optional<fast::FirstClick> const& first) {
+    fast::Stop& reason, HitResult const* initial,std::optional<fast::FirstClick> const& first,
+    bool allowLiveHit=false) {
     using fast::Stop;
     reason=Stop::Hit;
     auto& region=p.getDimensionBlockSource();
     auto hit=p.traceRay(reach,true,true);
+    bool rebuildHit=false;
     if (initial) {
         // Cached hits can survive a correction, movement or an earlier callback.
         if (hit.mType!=HitResultType::Tile || hit.mIsHitLiquid || hit.mIndirectHit
-            || hit.mBlock!=initial->mBlock || hit.mFacing!=initial->mFacing
-            || !(std::abs(hit.mPos.x-initial->mPos.x)<.002f
+            || initial->mIsHitLiquid || initial->mIndirectHit
+            || hit.mBlock!=initial->mBlock || hit.mFacing!=initial->mFacing) return {};
+        rebuildHit=!(std::abs(hit.mPos.x-initial->mPos.x)<.002f
               && std::abs(hit.mPos.y-initial->mPos.y)<.002f
-              && std::abs(hit.mPos.z-initial->mPos.z)<.002f)) return {};
-        hit=*initial;
+              && std::abs(hit.mPos.z-initial->mPos.z)<.002f);
+        // A moving cursor can change slab half. Predict and dispatch from
+        // the same live hit. After equipment changes require a strict recheck.
+        if (rebuildHit && !allowLiveHit) return {};
+        if (!rebuildHit) hit=*initial;
     }
     auto const at=hit.mBlock;
     auto const v=hit.mPos;
@@ -81,7 +88,7 @@ std::optional<FastTarget> fastPick(LocalPlayer& p, Vec3 eye,float reach,
     ProjectionTarget plan{cell,at,f,ghost.block,v};
     plan.orientationClass=detail::NativeOrientationClass::Stable;
     plan.itemSpecificPrediction=true;
-    return FastTarget{plan,hit,packBlockPos(cell),merge};
+    return FastTarget{plan,hit,packBlockPos(cell),merge,rebuildHit};
 }
 
 bool fastPredict(LocalPlayer& p,FastTarget const& target,int slot,

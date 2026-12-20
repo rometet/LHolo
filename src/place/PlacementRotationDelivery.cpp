@@ -348,10 +348,20 @@ bool stillValid(PendingRotation const& p,ClientInstance& client) {
         // still live. Mode transitions, focus loss, GUI entry, world reset,
         // and feature disable cancel it through the v2 contract; recheck the
         // LHolo side here as the final pre-serialization owner gate too.
-        if (!p.ownerToken || !p.ownerEpoch || state.enabled() || state.manualMode()
-            || state.rangeEnabled() || p.dimension != static_cast<int>(p.player->getDimensionId())) return false;
+        bool const easyMultiExternal = state.easyMultiPlacementActive();
+        if (!p.ownerToken || !p.ownerEpoch || (state.enabled() && !easyMultiExternal)
+            || state.manualMode() || state.rangeEnabled()
+            || p.dimension != static_cast<int>(p.player->getDimensionId())) return false;
         if (!praxisOwnerStillLive(p)) return false;
-    } else if (!state.enabled() && !state.manualMode() && !state.rangeEnabled()) return false;
+    } else {
+        // EasyMulti-owned rotation work must not survive RMB release or a
+        // Flexible request admitted during the same physical press.
+        if (state.easyMultiPlacementActive()) {
+            bool const down = (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
+            state.observeEasyMultiPhysicalInput(down);
+            if (!state.easyMultiInputActive(down)) return false;
+        } else if (!state.enabled() && !state.manualMode() && !state.rangeEnabled()) return false;
+    }
     auto const now=GetTickCount64();
     // A released first-click request must not be replayed; a held press can
     // continue without typematic timing, subject to the same-cell lock below.
@@ -591,7 +601,13 @@ LL_TYPE_INSTANCE_HOOK(RotationAuthInputHook,ll::memory::HookPriority::Normal,
     }
     if (nativeRequest) {
         auto& state=PlacementState::getInstance();
-        if (!state.enabled() && !state.manualMode() && !state.rangeEnabled()) {
+        bool const down=(GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
+        state.observeEasyMultiPhysicalInput(down);
+        bool const easyMultiReleased = nativeRequest->request.mode
+                == static_cast<std::uint8_t>(PlacementMode::EasyMulti)
+            && !state.easyMultiInputActive(down);
+        if (easyMultiReleased
+            || (!state.enabled() && !state.manualMode() && !state.rangeEnabled())) {
             { std::lock_guard lock(pendingMutex); pendingNative.reset(); }
             forwardPacket();return;
         }
@@ -915,9 +931,14 @@ LL_TYPE_INSTANCE_HOOK(RotationAuthInputHook,ll::memory::HookPriority::Normal,
 
 extern "C" __declspec(dllexport)
 std::uint32_t lholo_flexible_placement_v1_get_status() noexcept {
-    auto const& state = lholo::place::detail::PlacementState::getInstance();
+    auto& state = lholo::place::detail::PlacementState::getInstance();
     std::uint32_t result{};
-    if (state.enabled()) result |= lholo::flexible_placement_abi::EasyPlaceOwnsPlacement;
+    bool const down = (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
+    state.observeEasyMultiPhysicalInput(down);
+    // EasyMulti never claims the external ABI owner bit: RMB-up is inactive,
+    // and RMB-down must remain available to vanilla or Praxis Flexible.
+    if (state.enabled() && !state.easyMultiPlacementActive())
+        result |= lholo::flexible_placement_abi::EasyPlaceOwnsPlacement;
     if (state.manualMode()) result |= lholo::flexible_placement_abi::ManualOwnsPlacement;
     if (state.rangeEnabled()) result |= lholo::flexible_placement_abi::RangeOwnsPlacement;
     return result;
@@ -940,8 +961,9 @@ lholo_flexible_placement_v2_get_status() noexcept {
     FlexiblePlacementStatusV2 result{};
     try {
         if (!available.load(std::memory_order_acquire)) return result;
-        auto const& state = PlacementState::getInstance();
-        if (state.enabled()) result.statusBits |= EasyPlaceOwnsPlacement;
+        auto& state = PlacementState::getInstance();
+        bool const down = (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
+        state.observeEasyMultiPhysicalInput(down);
         if (state.manualMode()) result.statusBits |= ManualOwnsPlacement;
         if (state.rangeEnabled()) result.statusBits |= RangeOwnsPlacement;
         std::lock_guard lock(pendingMutex);
@@ -950,6 +972,10 @@ lholo_flexible_placement_v2_get_status() noexcept {
             traceFlexibleDelivery("retire-expired pending request (was falsely reported busy)");
             pending.reset();
         }
+        // EasyMulti reports no competing EasyPlace owner in either input
+        // state. The external token below still preserves a quick-tap request.
+        if (state.enabled() && !state.easyMultiPlacementActive())
+            result.statusBits |= EasyPlaceOwnsPlacement;
         if (pending && pending->external) {
             result.ownerToken = pending->ownerToken;
             result.ownerEpoch = pending->ownerEpoch;
@@ -1087,6 +1113,9 @@ bool queueRotationPlacement(LocalPlayer& player,BlockPos const& cell,std::int64_
     auto* sender=&client->getPacketSender();
     std::lock_guard lock(pendingMutex);
     auto& state=PlacementState::getInstance();auto const now=GetTickCount64();
+    bool const down=(GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
+    state.observeEasyMultiPhysicalInput(down);
+    if (state.easyMultiPlacementActive() && !state.easyMultiInputActive(down)) return false;
     if (pendingNative && pendingNative->expires<=now) pendingNative.reset();
     if (InputDelivery::busy() || pendingNative || nativeBuildOwner.busy(now)
         || !available.load(std::memory_order_acquire)) return false;
@@ -1151,6 +1180,18 @@ bool rotationPlacementBusy(LocalPlayer const& player) noexcept {
     return pending->player==&player;
 }
 
+bool externalRotationPlacementBusy(LocalPlayer const& player) noexcept {
+    std::lock_guard lock(pendingMutex);
+    if (!pending || !pending->external) return false;
+    auto const now=GetTickCount64();
+    auto const epoch=PlacementState::getInstance().manualInputEpoch();
+    if (pending->expires<=now || pending->epoch!=epoch) {
+        pending.reset();
+        return false;
+    }
+    return pending->player==&player;
+}
+
 bool queueNativeBuild(NativeBuildRequest request) noexcept {
     if (!available.load(std::memory_order_acquire)
         || request.face>=6 || request.slot<0 || request.slot>=9
@@ -1166,6 +1207,10 @@ bool queueNativeBuild(NativeBuildRequest request) noexcept {
         return false;
     auto& state=PlacementState::getInstance();
     if (!state.enabled() && !state.manualMode() && !state.rangeEnabled()) return false;
+    bool const down=(GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
+    state.observeEasyMultiPhysicalInput(down);
+    if (request.mode == static_cast<std::uint8_t>(PlacementMode::EasyMulti)
+        && !state.easyMultiInputActive(down)) return false;
     auto const now=GetTickCount64();
     auto const epoch=state.manualInputEpoch();
     std::lock_guard lock(pendingMutex);
@@ -1239,7 +1284,12 @@ bool queueExternalRotationPlacement(LocalPlayer& player, BlockPos const& cell,
 
     std::lock_guard lock(pendingMutex);
     auto& state=PlacementState::getInstance();
-    if (state.enabled() || state.manualMode() || state.rangeEnabled()) return false;
+    bool const down = (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
+    state.observeEasyMultiPhysicalInput(down);
+    // EasyMulti yields its external ABI queue in both input states. While RMB
+    // is down this admits Flexible; while up EasyMulti is inactive anyway.
+    bool const yield = state.easyMultiPlacementActive();
+    if ((state.enabled() && !yield) || state.manualMode() || state.rangeEnabled()) return false;
     auto const now=GetTickCount64();
     if (pendingNative && pendingNative->expires<=now) pendingNative.reset();
     if (InputDelivery::busy() || pendingNative || nativeBuildOwner.busy(now)
@@ -1254,6 +1304,7 @@ bool queueExternalRotationPlacement(LocalPlayer& player, BlockPos const& cell,
         (flags & lholo::flexible_placement_abi::RequestRotationSync) != 0,std::move(payload),
         true,support,targetBlockId,face,ownerToken,ownerEpoch,worldGeneration,dimension,flags,
         maxPickRange,airTarget});
+    if (yield) state.noteEasyMultiExternalRequest(down);
     traceFlexibleDelivery("queue face=%u yaw=%.2f pitch=%.2f cell=%d,%d,%d rotSync=%d",
         unsigned(face),yaw,pitch,cell.x,cell.y,cell.z,
         (flags & lholo::flexible_placement_abi::RequestRotationSync)!=0);

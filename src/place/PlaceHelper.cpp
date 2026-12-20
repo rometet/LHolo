@@ -94,7 +94,8 @@ PlaceHookStatus gHookStatus;
 std::atomic_bool gPlacementHooksReady{};
 
 bool fastMode() {
-    return gPlacementHooksReady.load() && fast::hooksReady && placementState().easyMultiMode()
+    return gPlacementHooksReady.load() && fast::hooksReady
+        && placementState().easyMultiPlacementActive()
         && !fast::legacy() && !detail::nativeDispatchInProgress();
 }
 
@@ -130,11 +131,32 @@ thread_local bool forwardedBuild{},forwardedUse{};
 // The first native start may synchronously call buildBlock and useItemOn.
 // Forward that one chain with the prepared hand. Never call origin twice.
 template<class Invoke>
-bool routeFast(GameMode& gm,BlockPos const& at,uchar face,HandSlot hand,FastCall call,Invoke invoke,InteractionResult* direct=nullptr) {
+bool routeFast(GameMode& gm,BlockPos const& at,uchar face,HandSlot hand,FastCall call,Invoke invoke,InteractionResult* direct=nullptr,bool* built=nullptr) {
     if (hand!=HandSlot::Mainhand || (!currentUse && !fastMode())) return false;
     auto client=ll::service::getClientInstance();
     auto* p=client ? client->getLocalPlayer() : nullptr;
     if (!p || &gm.mPlayer!=p) return false;
+    auto& state=placementState();
+    bool const down=(GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
+    fast::observePhysicalInput(down);
+    state.observeEasyMultiPhysicalInput(down);
+    if (state.easyMultiPlacementActive()) {
+        // Praxis Flexible hooks run first. Once its request is admitted, keep
+        // LHolo off the rest of that press and any still-pending quick tap.
+        if (state.easyMultiExternalRequestActive()
+            || detail::externalRotationPlacementBusy(*p)) {
+            fast::resetPress();
+            return true;
+        }
+        if (!state.easyMultiInputActive(down)) {
+            // Release terminates an established hold. A genuinely fresh click
+            // continues to the same crosshair-target admission as manual mode;
+            // its physical release must not decide ownership by itself.
+            bool const owned=fast::pressOwned || fast::held();
+            fast::release();
+            if (owned) return true;
+        }
+    }
     if (currentUse) {
         if (!fastMode() || at!=currentUse->at || face!=currentUse->face || !fast::held()
             || call==FastCall::Start || (call==FastCall::Build && forwardedUse)) return true;
@@ -144,22 +166,32 @@ bool routeFast(GameMode& gm,BlockPos const& at,uchar face,HandSlot hand,FastCall
         return false;
     }
     if (!fast::canRoute(*p) || !client->isInGameInputEnabled() || structure::isGuiVisible()) {
+        fast::resetPress();
+        return false;
+    }
+    if (fast::pressOwned && !fast::held()) return true;
+    // Share manual mode's fresh-target classification. Off-projection input
+    // returns to vanilla before the EasyMulti picker or hold can claim it.
+    if (!fast::held()
+        && detail::manualTargetStatusUnderCrosshair(*p)==detail::ManualTargetStatus::None) {
         fast::release();
         return false;
     }
-    // Only a real start owns a hold. Standalone calls get this synchronous
-    // opportunity only, even when the platform never emits a matching stop.
+    // A standalone callback can be the first edge of a physical hold. Keep
+    // that hold executable while RMB is down; a released quick tap gets one
+    // synchronous opportunity and then stops.
     bool const fresh=!fast::building.exchange(true);
     struct ReleaseSingle {
         bool single;
         ~ReleaseSingle(){ if (single) fast::release(); }
-    } release{fresh && call!=FastCall::Start};
+    } release{fresh && !down};
     if (fresh) {
+        fast::pressOwned=true;
         ++fast::presses;
     }
     if (!fast::held()) { fast::building=false; return true; }
     auto lease=resourcepacks::state().enter(resourcepacks::Role::Projection);
-    if (!lease) { fast::release(); return false; }
+    if (!lease) { fast::resetPress(); return false; }
     bool handled=true;
     app::invokeNativeCallback([&] {
         fast::NaturalUse use{at,face,call==FastCall::Start,[&] {
@@ -169,12 +201,25 @@ bool routeFast(GameMode& gm,BlockPos const& at,uchar face,HandSlot hand,FastCall
             forwardedUse=call==FastCall::Use;
             return invoke(*p);
         }};
+        use.freshPress=fresh;
         if (direct) use.borrowedSlot=p->getSelectedItemSlot();
         fast::opportunity(*p,&use);
-        if (use.passThrough) { fast::release(); handled=false; }
+        // Target admission above owns fresh on-projection input even when the
+        // picker cannot place it. Never replay that input as a vanilla place.
+        if (fresh && call!=FastCall::Build && !use.claimed) fast::release();
+        if (use.passThrough) { fast::pressOwned=false; fast::release(); handled=false; }
         if (direct && use.rebuilt) *direct=InteractionResult{use.submitted,use.submitted};
+        if (built && use.rebuilt) *built=use.submitted;
     },[](char const* why) noexcept { app::reportNativeCallbackFailure("schematic use",why); });
     return handled;
+}
+
+void observeFastStopBuild(GameMode& gm) {
+    auto client=ll::service::getClientInstance();
+    if (!client || client->getLocalPlayer()!=&gm.mPlayer) return;
+    bool const down=(GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
+    fast::observePhysicalInput(down);
+    if (!down) fast::release();
 }
 
 LL_TYPE_INSTANCE_HOOK(FastContinueObserver,ll::memory::HookPriority::Normal,GameMode,
@@ -233,9 +278,17 @@ LL_TYPE_INSTANCE_HOOK(
             && (GetAsyncKeyState(VK_RBUTTON) & 0x8000) == 0) {
             placementState().releaseManualPress();
         }
+        bool const rightButtonDown=(GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
+        fast::observePhysicalInput(rightButtonDown);
+        placementState().observeEasyMultiPhysicalInput(rightButtonDown);
         if (fast::building) {
             auto client=ll::service::getClientInstance();
-            if (!fastMode() || !client || !client->isInGameInputEnabled()
+            auto* player=client ? client->getLocalPlayer() : nullptr;
+            bool const easyMultiReleased=placementState().easyMultiPlacementActive()
+                && !placementState().easyMultiInputActive(rightButtonDown);
+            bool const external=player && detail::externalRotationPlacementBusy(*player);
+            if (!fastMode() || easyMultiReleased || external
+                || !client || !client->isInGameInputEnabled()
                 || !client->allowPicking() || structure::isGuiVisible()) fast::release();
         }
         detail::tickEasyPlace(*this);
@@ -543,10 +596,7 @@ LL_TYPE_INSTANCE_HOOK(
         origin();
         return;
     }
-    if (fast::building && !detail::nativeDispatchInProgress()) {
-        auto client=ll::service::getClientInstance();
-        if (client && client->getLocalPlayer()==&mPlayer) fast::release();
-    }
+    observeFastStopBuild(*this);
     app::invokeNativeCallback([&] {
         if (isLocalManualBuild(*this)) placementState().releaseManualPress();
     }, [](char const* reason) noexcept {
@@ -577,7 +627,7 @@ LL_TYPE_INSTANCE_HOOK(
     if (routeFast(*this,pos,face,handSlot,FastCall::Build,[&](LocalPlayer&) {
         built=origin(pos,face,handSlot,isSimTick);
         return built;
-    })) return built;
+    },nullptr,&built)) return built;
     if (detail::nativeDispatchInProgress()) return origin(pos, face, handSlot, isSimTick);
     auto resourceLease=resourcepacks::state().enter(resourcepacks::Role::Projection);
     if(!resourceLease)return origin(pos,face,handSlot,isSimTick);
@@ -707,7 +757,7 @@ bool setPlacementMode(PlacementMode mode) {
     if (!placementState().setPlacementMode(mode)) return false;
     detail::cancelAllExternalRotationPlacements();
     if (previous == mode) return false;
-    fast::release();
+    fast::resetPress();
     switch (mode) {
     case PlacementMode::Easy:
         logger().info("Easy-place enabled (ordinary single placement)");
@@ -731,7 +781,7 @@ bool setPlacementMode(PlacementMode mode) {
 std::optional<PlacementMode> togglePlacementMode(PlacementMode target) {
     auto const next = placementState().toggleMode(target);
     if (!next) return std::nullopt;
-    fast::release();
+    fast::resetPress();
     detail::cancelAllExternalRotationPlacements();
     switch (*next) {
     case PlacementMode::Easy:
@@ -762,7 +812,7 @@ bool applyPlacementModes(PlacementModes const& modes) {
         && previous.manual == current.manual && previous.multi == current.multi) {
         return true;
     }
-    fast::release();
+    fast::resetPress();
     if (previous.multi != current.multi) {
         logger().info("High-speed multi-placement Easy Place {}",
             current.multi ? "enabled" : "disabled");
@@ -902,7 +952,7 @@ bool uninstallHook() {
         else ok = false;
     };
     fast::hooksReady=false;
-    fast::release();
+    fast::resetPress();
     remove(gHookStatus.continuation, [] { return FastContinueObserver::unhook(); });
     remove(gHookStatus.update, [] { return FastUpdateObserver::unhook(); });
     remove(gHookStatus.action, [] { return FastActionObserver::unhook(); });

@@ -114,6 +114,9 @@ class ClientInstance {public:LocalPlayer* player{};PacketSender* sender{};bool i
     LocalPlayer* getLocalPlayer(){return player;}bool isInGameInputEnabled(){return input;}PacketSender& getPacketSender(){return *sender;}};
 ClientInstance client;bool gui{},throwForward{};std::uint64_t clockMs=1000;
 std::uint64_t GetTickCount64(){return clockMs;}
+bool fixtureRightButtonDown{};
+constexpr int VK_RBUTTON=0x02;
+short GetAsyncKeyState(int){return fixtureRightButtonDown?-32768:0;}
 namespace ll::service {ClientInstance* getClientInstance(){return &client;}}
 namespace ll::thread {
 struct ClientThreadExecutor {
@@ -216,8 +219,9 @@ int main(int argc,char** argv){
  bool const interactiveOnly=argc>1 && std::string_view(argv[1])=="--interactive-only";
  using namespace lholo::flexible_placement_abi;
  LocalPlayer player;Block itemBlock{99,false};RotationAuthInputHook hook;auto& state=PlacementState::getInstance();
- auto reset=[&]{predictionValid=true;pathVisible=true;afterSerialization=false;uninstallRotationDeliveryHook();state.resetWorldSession();state.setManualPlacementAllowedItems({});player=LocalPlayer{};player.inventory.items[0]={1,64,101,&itemBlock};player.region.cells[{-1,0,0}]={12,false};client={&player,&hook,true};clockMs=1000;gui=false;throwForward=false;forwarded.clear();internalRotationReceipts=0;praxisFeature=praxisFocused=praxisModifiers=praxisWorld=true;installRotationDeliveryHook();};
- auto queue=[&]{FlexiblePlacementRequestV2 r{};r.ownerToken=44;r.ownerEpoch=5;r.worldGeneration=6;r.dimension=0;r.flags=RequestGameplay|RequestFocused|RequestGuiClear|RequestModifiers|RequestRotationSync|RequestRotationMode;r.supportX=-1;r.targetBlockId=12;r.face=5;r.selectedSlot=0;r.itemId=1;r.itemAux=1;r.itemCount=64;r.relativeHitX=1;r.relativeHitY=.5f;r.relativeHitZ=.5f;r.pitch=17;r.yaw=180;r.maxPickRange=6;check(lholo_flexible_placement_v2_queue(r)==QueueAccepted,"actual ABI queue accepts request");};
+ auto reset=[&]{predictionValid=true;pathVisible=true;afterSerialization=false;uninstallRotationDeliveryHook();state.resetWorldSession();state.setManualPlacementAllowedItems({});player=LocalPlayer{};player.inventory.items[0]={1,64,101,&itemBlock};player.region.cells[{-1,0,0}]={12,false};client={&player,&hook,true};clockMs=1000;gui=false;throwForward=false;fixtureRightButtonDown=true;forwarded.clear();internalRotationReceipts=0;fixtureNativeBuildCalls=0;praxisFeature=praxisFocused=praxisModifiers=praxisWorld=true;installRotationDeliveryHook();};
+ auto queueResult=[&]{FlexiblePlacementRequestV2 r{};r.ownerToken=44;r.ownerEpoch=5;r.worldGeneration=6;r.dimension=0;r.flags=RequestGameplay|RequestFocused|RequestGuiClear|RequestModifiers|RequestRotationSync|RequestRotationMode;r.supportX=-1;r.targetBlockId=12;r.face=5;r.selectedSlot=0;r.itemId=1;r.itemAux=1;r.itemCount=64;r.relativeHitX=1;r.relativeHitY=.5f;r.relativeHitZ=.5f;r.pitch=17;r.yaw=180;r.maxPickRange=6;return lholo_flexible_placement_v2_queue(r);};
+ auto queue=[&]{check(queueResult()==QueueAccepted,"actual ABI queue accepts request");};
  auto send=[&](std::uint64_t tick){player.level.tick.tickID=tick;PlayerAuthInputPacket p;p.mClientTick.get().mValue=tick;auto flags=p.mInputData.get();auto move=p.mMove.get();auto camera=p.mCameraOrientation.get();hook.run(p);check(p.mRot.get()==Vec2{17,90} && p.mInteractRotation.get()==Vec2{17,23} && p.mYHeadRot==91,"production hook restores all original rotations");check(p.mMove.get()==move&&p.mCameraOrientation.get()==camera&&p.mClientTick.get().mValue==tick,"production hook preserves movement camera tick");check(!p.mItemUseTransaction.get()&&p.mInputData.get()==flags,"production hook restores transaction and flags");};
  // Explicitly exercise the two-prime fallback by removing just the cached
  // orientation evidence. Preserve the real queue, counters and all packets.
@@ -284,6 +288,81 @@ int main(int argc,char** argv){
  reset();queue();fallbackPrime(1);send(2);throwForward=true;send(3);check(!pending&&forwarded.back().attached,"ambiguous placement forward not replayed");throwForward=false;send(4);check(!forwarded.back().attached,"no duplicate transaction after exception");
  reset();queue();send(1);{PlayerAuthInputPacket p;p.mClientTick.get().mValue=2;p.mInputData.get().insert(PlayerAuthInputPacketPayload::InputData::PerformBlockActions);hook.run(p);}check(pending&&pending->warmup.primes==0&&!forwarded.back().attached,"native action ownership resets priming");fallbackPrime(3);send(4);send(5);check(forwarded.back().attached,"clean input sequence resumes safely after conflict");
  reset();queue();send(1);check(lholo_flexible_placement_v2_cancel(44,5)==QueueAccepted,"cancel removes primed request");send(2);check(!forwarded.back().attached,"canceled priming never places");
+
+ // EasyMulti never claims the external ABI owner bit. Flexible keeps a
+ // quick-tap owner alive, and an admitted request owns the rest of that hold.
+ reset();state.setPlacementMode(lholo::place::PlacementMode::EasyMulti);fixtureRightButtonDown=true;
+ check((lholo_flexible_placement_v2_get_status().statusBits&EasyPlaceOwnsPlacement)==0,
+     "held EasyMulti leaves the external ABI available for Flexible");
+ check((lholo_flexible_placement_v1_get_status()&EasyPlaceOwnsPlacement)==0,
+     "v1 status observes the same EasyMulti arbitration");
+ check(queueResult()==QueueAccepted,"EasyMulti admits Flexible during physical RMB");
+ check(!state.easyMultiInputActive(true),
+     "admitted Flexible request yields the rest of the EasyMulti hold");
+ check(rotationPlacementBusy(player)&&externalRotationPlacementBusy(player),
+     "EasyMulti external request owns the selected item");
+ fixtureRightButtonDown=false;
+ auto const quickTapStatus=lholo_flexible_placement_v2_get_status();
+ check((quickTapStatus.statusBits&EasyPlaceOwnsPlacement)==0 && quickTapStatus.ownerToken==44,
+     "quick tap retains external ownership instead of reporting EasyPlace");
+ send(1);send(2);
+ check(forwarded.back().attached&&!pending,
+     "EasyMulti external request survives quick tap and forwards once");
+ check((lholo_flexible_placement_v2_get_status().statusBits&EasyPlaceOwnsPlacement)==0,
+     "released EasyMulti remains inactive after external forwarding");
+ fixtureRightButtonDown=true;
+ check(state.easyMultiInputActive(true),"the next RMB press rearms EasyMulti");
+
+ reset();state.setPlacementMode(lholo::place::PlacementMode::EasyMulti);fixtureRightButtonDown=true;
+ check(queueResult()==QueueAccepted,"held Flexible request is admitted");
+ send(4);send(5);
+ check(forwarded.back().attached&&!state.easyMultiInputActive(true),
+     "Flexible retains arbitration after forwarding during the same hold");
+
+ reset();state.setPlacementMode(lholo::place::PlacementMode::EasyMulti);fixtureRightButtonDown=false;
+ check((lholo_flexible_placement_v2_get_status().statusBits&EasyPlaceOwnsPlacement)==0
+     && queueResult()==QueueAccepted,
+     "RMB-up EasyMulti is inactive and accepts a delayed quick-tap request");
+ reset();state.setPlacementMode(lholo::place::PlacementMode::Easy);fixtureRightButtonDown=true;
+ check((lholo_flexible_placement_v2_get_status().statusBits&EasyPlaceOwnsPlacement)!=0
+     && queueResult()==QueueBusy,"ordinary Easy does not yield to Flexible");
+
+ // EasyMulti own queued work is canceled by RMB release, not replayed later.
+ reset();state.setPlacementMode(lholo::place::PlacementMode::EasyMulti);fixtureRightButtonDown=true;
+ check(queueRotationPlacement(player,BlockPos{0,0,0},42,20,0,player.inventory.items[0],17,180,
+     std::make_unique<ItemUseInventoryTransaction>(),true),"held EasyMulti rotation admission");
+ fixtureRightButtonDown=false;
+ send(40);
+ check(!forwarded.back().attached&&!pending&&internalRotationReceipts==0,
+     "RMB release cancels EasyMulti pending rotation before attachment");
+ check(!queueRotationPlacement(player,BlockPos{0,0,0},43,20,0,player.inventory.items[0],17,90,
+     std::make_unique<ItemUseInventoryTransaction>(),true),
+     "RMB-up EasyMulti rejects new rotation work");
+ fixtureRightButtonDown=true;
+ check(queueRotationPlacement(player,BlockPos{0,0,0},44,20,0,player.inventory.items[0],17,90,
+     std::make_unique<ItemUseInventoryTransaction>(),true),
+     "next RMB hold rearms EasyMulti rotation work");
+
+ auto makeNativeRequest=[&] {
+     lholo::place::detail::NativeBuildRequest request{};
+     request.face=0;request.slot=0;request.itemId=1;request.itemCount=1;
+     request.clickX=.5F;request.clickY=.5F;request.clickZ=1.F;
+     request.pitch=17.F;request.yaw=90.F;
+     request.route=lholo::place::detail::NativeRotationRoute::PostOrigin;
+     request.mode=static_cast<std::uint8_t>(lholo::place::PlacementMode::EasyMulti);
+     request.inputEpoch=state.manualInputEpoch();
+     return request;
+ };
+ reset();state.setPlacementMode(lholo::place::PlacementMode::EasyMulti);fixtureRightButtonDown=true;
+ check(queueNativeBuild(makeNativeRequest()),"held EasyMulti native queue admission");
+ check(nativeBuildBusy(player),"held EasyMulti native request is pending");
+ fixtureRightButtonDown=false;
+ send(41);
+ check(fixtureNativeBuildCalls==0&&!nativeBuildBusy(player),
+     "RMB release cancels pending EasyMulti native work before execution");
+ reset();state.setPlacementMode(lholo::place::PlacementMode::EasyMulti);fixtureRightButtonDown=false;
+ check(!queueNativeBuild(makeNativeRequest()),
+     "RMB-up EasyMulti rejects new native work");
  }
  auto const interactiveChecksBefore=checks, interactiveFailuresBefore=failures;
  // Interactive placement uses an earlier real sneak input, exactly one

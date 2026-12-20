@@ -149,6 +149,27 @@ public:
     // never inferred from the max-per-tick/column settings, so an old config
     // cannot silently escalate ordinary Easy Place.
     [[nodiscard]] bool easyMultiMode() const;
+    // EasyMulti is armed by its mode but acts only during a physical RMB hold.
+    // An admitted Flexible request owns the rest of that hold. Release rearms
+    // the next press; other placement routes keep their existing ownership.
+    [[nodiscard]] bool easyMultiPlacementActive() const noexcept {
+        return enabled() && easyMultiMode() && !manualMode() && !rangeEnabled();
+    }
+    [[nodiscard]] bool easyMultiInputActive(bool physicalRightButtonDown) const noexcept {
+        return physicalRightButtonDown && easyMultiPlacementActive()
+            && !mEasyMultiExternalRequest.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] bool easyMultiExternalRequestActive() const noexcept {
+        return mEasyMultiExternalRequest.load(std::memory_order_acquire);
+    }
+    void observeEasyMultiPhysicalInput(bool physicalRightButtonDown) noexcept {
+        if (!physicalRightButtonDown)
+            mEasyMultiExternalRequest.store(false, std::memory_order_release);
+    }
+    void noteEasyMultiExternalRequest(bool physicalRightButtonDown) noexcept {
+        mEasyMultiExternalRequest.store(
+            physicalRightButtonDown && easyMultiPlacementActive(), std::memory_order_release);
+    }
     [[nodiscard]] PlacementModes modes() const;
     // Single effective mode derived from the three exclusive flags.
     [[nodiscard]] PlacementMode placementMode() const;
@@ -285,6 +306,7 @@ private:
     std::atomic_bool     mEasyMultiMode{false};
     std::atomic_bool     mRangeEnabled{false};
     std::atomic_bool     mManualMode{false};
+    std::atomic_bool     mEasyMultiExternalRequest{false};
     std::atomic_int      mDesiredMode{static_cast<int>(PlacementMode::Off)};
     std::atomic_bool     mManualHeld{false};
     std::atomic_bool     mManualPlaceRequested{false};

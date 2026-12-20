@@ -91,7 +91,7 @@ class LocalPlayer { public:
     Vec3 getViewVector(float){return dir;}
     float getPickRange(){return reach;}
     std::array<Item,36> slots{};
-    int selected{},rays{},uses{},swaps{},equips{},releaseAt{},rejectAt{},rollbackAt{},badCount{};
+    int selected{},rays{},uses{},swaps{},equips{},releaseAt{},physicalReleaseAt{},rejectAt{},rollbackAt{},badCount{};
     Vec3 eye{.5f,.25f,.5f},dir{1,0,0};
     float reach{7};
     GameType game{GameType::Survival};
@@ -140,17 +140,25 @@ namespace lholo::place::fast {
 
 }
 struct State {
-    bool gui{},hidden{},mode{true},pending{};
+    bool gui{},hidden{},mode{true},pending{},external{},externalPending{};
     fast::U64 epoch{1};
     fast::U64 placementSessionEpoch(){return epoch;}
     bool easyMultiMode(){return mode;}
     bool enabled(){return true;}
+    bool easyMultiPlacementActive(){return enabled()&&mode;}
+    bool easyMultiInputActive(bool down){return down&&easyMultiPlacementActive()&&!external;}
+    bool easyMultiExternalRequestActive(){return external;}
+    void observeEasyMultiPhysicalInput(bool down){if(!down)external=false;}
+    void noteEasyMultiExternalRequest(bool down){external=down&&easyMultiPlacementActive();}
     bool pendingInventorySwap(){return pending;}
     bool autoPlacementSuppressed(int64_t,int){return false;}
     void recordLocalPlacement(int64_t,int,fast::U64){}
 } state;
 State& placementState(){return state;}
 int GetTickCount64(){return 0;}
+bool fixtureRightButtonDown{};
+constexpr int VK_RBUTTON=0x02;
+short GetAsyncKeyState(int){return fixtureRightButtonDown?-32768:0;}
 namespace projection {
 struct Ghost {Block* block;bool missing;};
 Ghost queryProjection(LocalPlayer& p,BlockPos a){
@@ -212,6 +220,46 @@ bool isInteractivePlacementSupport(Block const& b){return b.name=="minecraft:che
 bool isValidPlacementSupport(Region& r,BlockPos a,Block const&){return !r.getBlock(a).isAir();}
 bool nativeBuildBusy(LocalPlayer&){return false;}
 bool rotationPlacementBusy(LocalPlayer&){return false;}
+bool externalRotationPlacementBusy(LocalPlayer&){return state.externalPending;}
+enum class ManualTargetStatus {None,MissingMaterial,Ready};
+ManualTargetStatus manualTargetStatusUnderCrosshair(LocalPlayer& p) {
+    if (state.hidden) return ManualTargetStatus::None;
+    auto statusAt=[&](BlockPos cell) {
+        auto found=p.world.ghost.find(cell);
+        if (found==p.world.ghost.end() || found->second.isAir()
+            || !p.world.getBlock(cell).isAir()) return ManualTargetStatus::None;
+        for (auto const& item:p.slots) {
+            if (item.isNull()) continue;
+            auto const* block=stackBlock(item);
+            if (block && block->getTypeName()==found->second.getTypeName())
+                return ManualTargetStatus::Ready;
+        }
+        return ManualTargetStatus::MissingMaterial;
+    };
+    Vec3 eye=p.getEyePos(),dir=p.getViewVector(1.0f);
+    float length=std::sqrt(dir.x*dir.x+dir.y*dir.y+dir.z*dir.z);
+    if (!(length>0.0f)) return ManualTargetStatus::None;
+    dir={dir.x/length,dir.y/length,dir.z/length};
+    BlockPos eyeCell{int(std::floor(eye.x)),int(std::floor(eye.y)),int(std::floor(eye.z))};
+    BlockPos previous=eyeCell;
+    for (int step=1;step<=int(std::ceil(p.reach*4));++step) {
+        float distance=step*.25f;
+        if (distance>p.reach) break;
+        BlockPos cell{int(std::floor(eye.x+dir.x*distance)),
+            int(std::floor(eye.y+dir.y*distance)),int(std::floor(eye.z+dir.z*distance))};
+        if (cell==previous) continue;
+        previous=cell;
+        if (cell==eyeCell) continue;
+        auto status=statusAt(cell);
+        if (status!=ManualTargetStatus::None) return status;
+        if (!p.world.getBlock(cell).isAir()) {
+            BlockPos cameraSide{cell.x-(dir.x>0?1:dir.x<0?-1:0),
+                cell.y-(dir.y>0?1:dir.y<0?-1:0),cell.z-(dir.z>0?1:dir.z<0?-1:0)};
+            return statusAt(cameraSide);
+        }
+    }
+    return ManualTargetStatus::None;
+}
 NativeBuildResult nativeBuildFromHit(LocalPlayer& p,NativeBuildRequest const&,HitResult const& h){
     auto a=neighborOf(h.mBlock,h.mFacing);
     auto const& live=p.world.getBlock(h.mBlock);
@@ -229,6 +277,7 @@ NativeBuildResult nativeBuildFromHit(LocalPlayer& p,NativeBuildRequest const&,Hi
     Vec3 hit{h.mPos.x-h.mBlock.x,h.mPos.y-h.mBlock.y,h.mPos.z-h.mBlock.z};
     p.world.blocks[a]=merge ? full : item.b.getPlacementBlock(p,a,h.mFacing,hit,0);
     if (p.game==GameType::Survival && p.uses!=p.badCount) --item.count;
+    if (p.uses==p.physicalReleaseAt) fixtureRightButtonDown=false;
     if (p.uses==p.releaseAt) fast::building=false;
     if (p.uses==p.rollbackAt) p.world.blocks[a]=air;
     return {true,true,true,true};
@@ -258,9 +307,14 @@ struct Scene {
         fast::hooksReady=true;
         ll::service::client.latest={};
         state={};
+        fixtureRightButtonDown=true;
         fast::retain=false;
         fast::restriction=0;
-        fast::building=true; ++fast::presses;
+        fast::resetPress();
+        fast::building=true;
+        fast::pressOwned=true;
+        fast::physicalDown=true;
+        ++fast::presses;
         ll::service::client.p=&p;
         p.dir=dir;
         p.slots[0]={stone,12};
@@ -285,6 +339,40 @@ struct Scene {
 };
 #include "FastPreparationChecks.h"
 void checkParity(){
+    { Scene a;
+      for (int i=0;i<9;++i) a.p.slots[i]={stone,12};
+      a.p.slots[12]={glass,6};a.p.slots[13]={pane,6};
+      for (int x:{7,4}) a.p.world.ghost[{x,0,0}]=glass;
+      for (int x:{5,2}) a.p.world.ghost[{x,0,0}]=pane;
+      a.start();
+      CHECK(a.p.uses==6 && a.p.swaps==2);
+    }
+    { Scene a;a.p.selected=6;a.p.slots[0]={glass,4};a.p.slots[12]={stone,8};
+      a.start();CHECK(a.p.uses==6 && a.p.selected==6 && a.p.equips==1); }
+    for (bool upperWanted:{false,true}) {
+        Scene a;auto& p=a.p;GameMode gm{p};
+        auto& hit=ll::service::client.latest;
+        hit=p.traceRay(8,true,true);
+        hit.mPos.y=.75f; // cached upper half, live lower half
+        p.slots[12]={slab,4};
+        p.world.ghost[{7,0,0}]=upperWanted?upper:slab;
+        p.world.ghost.erase({6,0,0});
+        bool built=false;
+        CHECK(routeFast(gm,hit.mBlock,hit.mFacing,HandSlot::Mainhand,FastCall::Build,
+            [](LocalPlayer&){CHECK(false);return false;},nullptr,&built));
+        CHECK(built==!upperWanted && p.uses==int(!upperWanted) && p.swaps==int(!upperWanted));
+    }
+    for (bool wrongFace:{false,true}) {
+        Scene a;auto& p=a.p;GameMode gm{p};
+        auto& hit=ll::service::client.latest;
+        hit=p.traceRay(8,true,true);
+        hit.mPos.y+=.03f;
+        if (wrongFace) hit.mFacing^=1;
+        InteractionResult result{};
+        CHECK(routeFast(gm,hit.mBlock,hit.mFacing,HandSlot::Mainhand,FastCall::Use,
+            [](LocalPlayer&){CHECK(false);return false;},&result));
+        CHECK(result.mSuccess==!wrongFace && p.uses==(wrongFace?0:6));
+    }
     { Scene a;a.p.slots[0].count=1;a.p.slots[11]={stone,5};
       a.start();CHECK(a.p.uses==6 && a.p.swaps==1 && a.p.equips==1 && !a.p.slots[0].count); }
     { Scene a;for (int i=0;i<9;++i)a.p.slots[i]={stone,6,false,100+i};
@@ -364,7 +452,7 @@ void checkParity(){
         fast::retain=false;runFastPlacement(a.p);CHECK(a.p.uses==3);
     }
     { Scene a;auto& p=a.p;GameMode gm{p};auto& hit=ll::service::client.latest;
-      hit=p.traceRay(8,true,true);fast::release();
+      hit=p.traceRay(8,true,true);fast::resetPress();
       CHECK(routeFast(gm,hit.mBlock,hit.mFacing,HandSlot::Mainhand,FastCall::Start,
           [&](LocalPlayer&){++a.originals;return true;}));
       CHECK(!p.uses && a.originals==1 && fast::held());
@@ -391,6 +479,7 @@ int main(){
     { Scene a;a.p.slots[0]={glass,1};a.p.slots[15]={slab,4};a.p.world.ghost[{7,0,0}]=upper;
       a.start();CHECK(!a.p.uses && !a.p.swaps); }
     checkInput();
+    checkHoldRouting();
     for (auto dir:{Vec3{1,0,0},Vec3{0,0,-1},Vec3{0,-1,0},Vec3{0,1,0}}) {
         Scene a(dir);a.start();
         CHECK(a.originals==1 && a.p.uses==6 && a.p.rays==8);
@@ -415,6 +504,10 @@ int main(){
         CHECK(!a.p.slots[0].count && !a.p.slots[1].count && !a.p.slots[18].count);
     }
     { Scene a;a.p.releaseAt=2;a.start();runFastPlacement(a.p);CHECK(a.p.uses==2); }
+    { Scene a;a.p.physicalReleaseAt=2;a.start();CHECK(a.p.uses==2 && !fixtureRightButtonDown);
+      runFastPlacement(a.p);CHECK(a.p.uses==2 && !fast::held());
+      fixtureRightButtonDown=true;fast::building=true;++fast::presses;++a.p.tick;
+      runFastPlacement(a.p);CHECK(a.p.uses==6); }
     { Scene a;a.p.rejectAt=3;a.start();runFastPlacement(a.p);CHECK(a.p.uses==3); }
     { Scene a;a.p.rollbackAt=2;a.start();runFastPlacement(a.p);CHECK(a.p.uses==2); }
     { Scene a;a.p.badCount=2;a.start();CHECK(a.p.uses==2); }

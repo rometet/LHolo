@@ -2218,12 +2218,25 @@ void testPlacementState() {
         && !state.rangeEnabled() && !state.manualMode());
     LHOLO_CHECK(state.placementMode() == lholo::place::PlacementMode::EasyMulti);
     LHOLO_CHECK(state.desiredMode() == lholo::place::PlacementMode::EasyMulti);
+    LHOLO_CHECK(state.easyMultiPlacementActive());
+    LHOLO_CHECK(!state.easyMultiInputActive(false));
+    LHOLO_CHECK(state.easyMultiInputActive(true));
+    state.noteEasyMultiExternalRequest(true);
+    LHOLO_CHECK(state.easyMultiExternalRequestActive());
+    LHOLO_CHECK(!state.easyMultiInputActive(true));
+    state.observeEasyMultiPhysicalInput(false);
+    LHOLO_CHECK(!state.easyMultiExternalRequestActive());
+    LHOLO_CHECK(state.easyMultiInputActive(true));
+    state.noteEasyMultiExternalRequest(true);
     auto multiToggle = state.toggleMode(lholo::place::PlacementMode::EasyMulti);
     LHOLO_CHECK(multiToggle && *multiToggle == lholo::place::PlacementMode::Easy);
     LHOLO_CHECK(state.enabled() && !state.easyMultiMode());
+    LHOLO_CHECK(!state.easyMultiPlacementActive());
+    LHOLO_CHECK(!state.easyMultiInputActive(true));
     multiToggle = state.toggleMode(lholo::place::PlacementMode::EasyMulti);
     LHOLO_CHECK(multiToggle && *multiToggle == lholo::place::PlacementMode::EasyMulti);
     LHOLO_CHECK(state.easyMultiMode());
+    LHOLO_CHECK(state.easyMultiInputActive(true));
     LHOLO_CHECK(state.setPlacementMode(lholo::place::PlacementMode::Easy));
 
     // The keyboard path uses toggleMode(): one target key replaces any other

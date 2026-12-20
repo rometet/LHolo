@@ -365,6 +365,9 @@ struct Sent {
 struct SwapSent { std::vector<InventoryAction> actions;std::uint64_t time{}; };
 std::uint64_t fixtureTime{};
 std::uint64_t GetTickCount64() { return fixtureTime; }
+bool fixtureRightButtonDown{};
+constexpr int VK_RBUTTON=0x02;
+short GetAsyncKeyState(int) { return fixtureRightButtonDown ? -32768 : 0; }
 std::uint32_t fixtureThreadId=1;
 std::uint32_t GetCurrentThreadId() { return fixtureThreadId; }
 bool fixtureLifecycleRunning=true, fixtureRuntimeReady=true;
@@ -597,11 +600,13 @@ void showActionHint(i18n::Message const& m) { hints.push_back(m.key); }
 namespace detail {
 int rotatedQueueCalls{};float rotatedQueuePitch{},rotatedQueueYaw{};bool rotatedQueueStrict{};bool rotatedQueueStair{};bool rotatedQueueSneak{};
 bool fixtureRotationBusy{};
+bool fixtureExternalRotationBusy{};
 bool fixtureOwnsCell{};
 bool ownsQueuedPlacement(Player const&,BlockPos const& cell,unsigned) {return fixtureOwnsCell && cell==BlockPos{};}
 bool shouldSuppressInteractivePlacementUse(Player&,BlockPos const&,unsigned);
 std::optional<ItemUseInventoryTransaction> queuedUse;
 bool rotationPlacementBusy(Player const&) noexcept { return fixtureRotationBusy; }
+bool externalRotationPlacementBusy(Player const&) noexcept { return fixtureExternalRotationBusy; }
 bool queueRotationPlacement(Player&,BlockPos const&,std::int64_t,unsigned,int,
     ItemStack const&,float pitch,float yaw,std::unique_ptr<ComplexInventoryTransaction> tx,
     bool mustMatchNative,bool mustPrimeStair,std::uint64_t,bool requiresSneak,bool explicitRotation,DoorPlacementPlan const* = nullptr) {
@@ -807,7 +812,7 @@ void reset(Player& p) {
     fixtureClient.player=&p;fixtureClient.inputEnabled=true;
     fixtureHeldSlot=0;fixtureLegacySlotSetterNoop=false;
     fixtureSuppliesSelectCalls=0;fixtureWireOrder.clear();fixtureAfterEquipment=nullptr;
-    fixtureTime=1000;fixtureGameTick.reset();factoryAvailable=true;clientAvailable=true;fixtureGui=false;heldExempt=false;
+    fixtureTime=1000;fixtureRightButtonDown=true;fixtureGameTick.reset();factoryAvailable=true;clientAvailable=true;fixtureGui=false;heldExempt=false;
     fixtureThreadId=1;fixtureLifecycleRunning=true;fixtureRuntimeReady=true;fixtureClientReads=0;
     gGameTickThread.store(0);gTickActive.store(false);tEventResumeActive=false;
     sent.clear();sentActions.clear();nativeSent.clear();nativeBuildSucceeds=true;gPendingBdsStops.clear();swaps=0;planned=0;plannedCells.clear();planOutcomes.clear();projection::candidates.clear();projection::columnBlocks.clear();projection::rangeQueries=0;aimed.reset();aimedSequence.clear();aimedSequenceIndex=0;fixtureRayDirections.clear();fixtureAimedGhosts.clear();useActualRay=false;fixtureFarRay=false;lastRayDepth=-1;lastRayFloorBand=false;lastRayPick=false;
@@ -816,7 +821,7 @@ void reset(Player& p) {
     detail::setQaPlacementSettingsForTest({});
     detail::fixtureQueuedNativeBuild().reset();
     useActualPlanner=false;fixtureRealSupportForNative=false;fixtureDependentSupport=false;queueRotationOnPlan=false;
-    orientationProbe=false;throwOnOverride=false;fixtureObserverNeedsSelectedItem=false;fixtureSlabPredictionByHit=false;detail::fixtureRotationBusy=false;detail::rotatedQueueCalls=0;detail::rotatedQueuePitch=0;
+    orientationProbe=false;throwOnOverride=false;fixtureObserverNeedsSelectedItem=false;fixtureSlabPredictionByHit=false;detail::fixtureRotationBusy=false;detail::fixtureExternalRotationBusy=false;detail::rotatedQueueCalls=0;detail::rotatedQueuePitch=0;
     detail::rotatedQueueYaw=0;detail::rotatedQueueStrict=false;detail::rotatedQueueStair=false;detail::rotatedQueueSneak=false;
     normalFactoryAvailable=true;normalFactoryCalls=0;swapSent.clear();structure::hints.clear();detail::fixtureTargetStatus=detail::ManualTargetStatus::None;
 }
@@ -1708,6 +1713,73 @@ int main() {
         for(int z=1;z<=4;++z)
             check(player.region.getBlock({2,67,z}).mNetworkId==stone.mNetworkId,
                 "far ray locally applied target matches stone");
+        reset(player);
+    }
+
+    // EasyMulti runs only during a physical RMB hold. Release prevents new
+    // planning/placement, and the next distinct hold rearms the route.
+    {
+        reset(player);state.setPlacementMode(PlacementMode::EasyMulti);
+        state.setEasyPlaceMaxPerTick(4);state.setEasyPlaceColumnDepth(4);
+        useActualRay=true;fixtureFarRay=true;fixtureRealSupportForNative=true;
+        nativeBuildAppliesLocally=true;nativeBuildEmitsPacket=true;
+        nativeBuildPlacedBlock=&stone;
+        player.inventory.items[0]={1,0,4};
+        player.eye={2.5f,67.5f,0.5f};player.view={0,0,1};player.reach=6;
+        for(int z=1;z<=4;++z) projection::candidates.push_back({2,67,z,&stone});
+        player.region.cells[{2,67,5}]=stone;
+        planOutcomes[2]=true;
+        tickEasyPlaceImpl(player);
+        check(nativeSent.size()==4 && sent.empty() && planned>0,
+            "held physical RMB runs EasyMulti planning and placement");
+
+        reset(player);state.setPlacementMode(PlacementMode::EasyMulti);
+        state.setEasyPlaceMaxPerTick(4);state.setEasyPlaceColumnDepth(4);
+        useActualRay=true;fixtureFarRay=true;fixtureRealSupportForNative=true;
+        nativeBuildAppliesLocally=true;nativeBuildEmitsPacket=true;
+        nativeBuildPlacedBlock=&stone;
+        player.inventory.items[0]={1,0,4};
+        player.eye={2.5f,67.5f,0.5f};player.view={0,0,1};player.reach=6;
+        for(int z=1;z<=4;++z) projection::candidates.push_back({2,67,z,&stone});
+        player.region.cells[{2,67,5}]=stone;
+        planOutcomes[2]=true;
+        fixtureRightButtonDown=false;
+        tickEasyPlaceImpl(player);
+        check(nativeSent.empty() && sent.empty() && planned==0,
+            "released physical RMB prevents EasyMulti planning or placement");
+        fixtureRightButtonDown=true;fixtureTime=1050;
+        tickEasyPlaceImpl(player);
+        check(nativeSent.size()==4 && sent.empty(),
+            "the next physical RMB hold rearms EasyMulti");
+
+        reset(player);state.setPlacementMode(PlacementMode::EasyMulti);
+        fixtureRealSupportForNative=true;player.inventory.items[0]={1,0,64};
+        aimed=ProjectionTarget{{0,0,0},{0,0,0},1,&stone,{.5f,.5f,1.f}};
+        planOutcomes[0]=true;
+        fixtureRightButtonDown=false;
+        auto const releasedDispatch=placeBlock(player,*aimed,0,player.inventory.items[0]);
+        check(releasedDispatch==detail::PlacementDispatchResult::Rejected
+            && nativeSent.empty() && sent.empty(),
+            "final dispatch rechecks RMB instead of sending after release");
+
+        reset(player);state.setPlacementMode(PlacementMode::EasyMulti);
+        fixtureRealSupportForNative=true;player.inventory.items[0]={1,0,64};
+        aimed=ProjectionTarget{{0,0,0},{0,0,0},1,&stone,{.5f,.5f,1.f}};
+        planOutcomes[0]=true;
+        state.noteEasyMultiExternalRequest(true);
+        tickEasyPlaceImpl(player);
+        check(nativeSent.empty() && sent.empty() && planned==0,
+            "an admitted Flexible request owns the rest of the RMB hold");
+        fixtureRightButtonDown=false;
+        tickEasyPlaceImpl(player);
+        fixtureRightButtonDown=true;detail::fixtureExternalRotationBusy=true;fixtureTime=1075;
+        tickEasyPlaceImpl(player);
+        check(nativeSent.empty() && sent.empty() && planned==0,
+            "a pending Flexible quick tap blocks legacy resume and planning after latch release");
+        detail::fixtureExternalRotationBusy=false;fixtureTime=1100;
+        tickEasyPlaceImpl(player);
+        check(nativeSent.size()==1 && sent.empty(),
+            "RMB release clears the Flexible hold arbitration");
         reset(player);
     }
 

@@ -22,11 +22,28 @@ static_assert(reasons.size()==static_cast<unsigned>(Stop::Count));
 inline std::atomic<Stop> lastStop{Stop::Hit};
 inline std::atomic_bool hooksReady{};
 inline std::atomic_bool building{};
+// building is the executable hold. pressOwned survives its release so a stale
+// callback from the same logical press cannot become a new vanilla click.
+inline std::atomic_bool pressOwned{};
+inline std::atomic_bool physicalDown{};
 inline std::atomic<U64> presses{};
 inline std::atomic<U64> inventorySync{};
 inline std::atomic_int restriction{}; // free, face, plane, column
 inline std::atomic_bool retain{};
 inline void release() noexcept { building=false; }
+inline void resetPress() noexcept {
+    building=false;
+    pressOwned=false;
+    physicalDown=false;
+}
+inline void observePhysicalInput(bool down) noexcept {
+    bool const rising=down && !physicalDown.load(std::memory_order_acquire);
+    physicalDown.store(down,std::memory_order_release);
+    if (rising) {
+        pressOwned=false;
+        building=false;
+    }
+}
 bool legacy() noexcept;
 inline bool held() noexcept { return building.load(std::memory_order_acquire); }
 struct NaturalUse {
@@ -39,6 +56,10 @@ struct NaturalUse {
     // changes it, let buildBlock acquire the current hand instead.
     int borrowedSlot{-1};
     bool rebuilt{}, submitted{}, passThrough{};
+    // routeFast sets this only for the callback that admitted a new press.
+    bool freshPress{};
+    // Set only when the picker claims a target for this natural callback.
+    bool claimed{};
 };
 
 bool canRoute(LocalPlayer&);
@@ -72,6 +93,8 @@ struct Session {
     U64 tick{}, press{};
     bool active{};
     int pendingEquipment{-1};
+    std::array<U64,9> lastUsed{};
+    U64 useSequence{};
     std::optional<FirstClick> first;
     int hand{-1};
     // Preserve ambiguous sends across ticks until there is new evidence.
