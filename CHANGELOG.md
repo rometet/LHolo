@@ -1,5 +1,12 @@
 # Changelog
 
+## v26.60.0-sync-v1-rc.9 (Windows x64 client candidate)
+
+- Restore rc.6 material grouping by block name and owned counts by item ID for the list, HUD and material acquisition.
+- Easy Place checks eligible blocks before switching, announces refills of the selected slot, and drops stale targets. Both modes share hotbar replacement priorities and recent use history.
+- Adapt inventory retry timing to observed responses. Fast Easy Place can retry an unspent placement once after a matching slot update.
+- Require real support and a compatible face for logs and end rods. Unsupported orientations are skipped.
+
 ## v26.60.0-sync-v1-rc.8 (Windows x64 client candidate)
 
 - Protect individual hotbar slots from placement assistance. Fast Easy Place can restore the starting slot on release and prefers larger matching stacks and duplicate eviction.

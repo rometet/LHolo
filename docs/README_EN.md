@@ -6,7 +6,7 @@
 
 **LHolo** is a client-side schematic projection and building-assistance mod for Minecraft Bedrock Edition on Windows, built on [LeviLamina Client](https://github.com/LiteLDev/LeviLamina). It supports Bedrock `.mcstructure` and Java Litematica `.litematic` files.
 
-> The rc.8 client candidate targets Minecraft Bedrock 1.26.60.05, LeviLamina Client 26.60.8 and Windows x64. Check the [release tag](https://github.com/rometet/LHolo/releases) before installing.
+> The rc.9 client candidate targets Minecraft Bedrock 1.26.60.05, LeviLamina Client 26.60.8 and Windows x64. Check the [release tag](https://github.com/rometet/LHolo/releases) before installing.
 
 ## Installation
 

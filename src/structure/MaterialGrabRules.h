@@ -1,7 +1,7 @@
 #pragma once
 // Pure and bounded material-grabbing rules. No game/packet ownership here.
 #include "structure/MaterialList.h"
-#include "structure/InventoryCountRules.h"
+#include <optional>
 #include <algorithm>
 #include <cstdint>
 #include <limits>
@@ -12,6 +12,13 @@
 #include <utility>
 namespace lholo::structure::detail {
 using MaterialGrabBudget = std::map<std::string, std::uint64_t>;
+inline std::optional<int> availableMaterialCount(
+    MaterialRequirement const& row,std::map<std::string,int> const& inventory,bool complete
+) {
+    if(!complete || row.itemId.empty()) return std::nullopt;
+    auto const it=inventory.find(row.itemId);
+    return it==inventory.end()?0:it->second;
+}
 inline MaterialGrabBudget computeGrabBudget(
     std::vector<MaterialRequirement> const& rows,
     std::map<std::string,int> const& inventory,
@@ -23,7 +30,7 @@ inline MaterialGrabBudget computeGrabBudget(
         auto const need = row.progressKnown ? row.confirmedRemaining() : row.count;
         if (!row.autoGrab || row.itemId.empty() || need == 0
             || row.itemId == "minecraft:water" || row.itemId == "minecraft:lava") continue;
-        auto& total=budget[structure::materialInventoryKey(row.itemId,row.itemAux)];
+        auto& total=budget[row.itemId];
         auto const room=std::numeric_limits<std::uint64_t>::max()-total;
         total+=std::min(room,need);
     }

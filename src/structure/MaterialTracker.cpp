@@ -1,6 +1,7 @@
 // LHolo - shared material ledger. Native registry access stays on the game
 // thread; the worker consumes immutable palette metadata and correction deltas.
 #include "structure/MaterialTracker.h"
+#include "structure/MaterialGrabRules.h"
 #include "structure/InventoryContents.h"
 #include "structure/NativeMaterialQuantity.h"
 #include "structure/MaterialObservation.h"
@@ -41,7 +42,7 @@ struct Definition {
 };
 struct Palette {
     std::shared_ptr<LoadedStructure const> source;
-    std::unordered_map<Block const*,Definition> definitions;
+    std::unordered_map<Block const*,Definition> definitions,liquidDefinitions;
     std::vector<MaterialRequirement> rows;
 };
 struct ScopeCounts {
@@ -70,47 +71,40 @@ Worker& worker(){static Worker value;return value;}
 bool sameScope(Key const& a,Key const& b) {
     auto copy=a;copy.progressRevision=b.progressRevision;return copy==b;
 }
-Definition const* definition(Palette const& p,Block const* b) {
-    auto it=p.definitions.find(b);return it==p.definitions.end()?nullptr:&it->second;
+Definition const* definition(Palette const& p,Block const* b,bool liquid=false) {
+    auto const& definitions=liquid?p.liquidDefinitions:p.definitions;
+    auto it=definitions.find(b);return it==definitions.end()?nullptr:&it->second;
 }
 std::shared_ptr<Palette const> makePalette(std::shared_ptr<LoadedStructure const> const& loaded) {
     auto p=std::make_shared<Palette>();p->source=loaded;
     std::map<std::string,std::size_t> identities;
-    auto add=[&](Block const* b){
-        if(!b || p->definitions.contains(b))return;
+    auto add=[&](Block const* b,bool liquid){
+        auto& definitions=liquid?p->liquidDefinitions:p->definitions;
+        if(!b || definitions.contains(b))return;
         Definition def{};
         auto const name=b->getTypeName();
         auto const q=nativeMaterialQuantity(*b);
-        if(!q || block::materialKey(name).empty()) {p->definitions.emplace(b,def);return;}
+        // rc.6 groups block states by material name, and looks up inventory
+        // by the collectible ID from the neutral block-to-item resolver.
+        auto const key=block::materialKey(name);
+        if(!q || key.empty()){definitions.emplace(b,def);return;}
         MaterialRequirement row;
         row.typeName=name;
-        row.autoGrab=!materialFluid(name);
-        auto substitution=material_rules::substituteItem(name,{{"liquid_depth",block::serializedIntState(*b,"liquid_depth").value_or(0)}});
-        if(substitution && substitution->empty()){p->definitions.emplace(b,def);return;}
-        // The manual resolver retains material variants in native aux values,
-        // while runtime aliases still map to their collectible item.
-        auto stack=block::makeManualPlacementItem(*b);
-        if(substitution)stack.reinit(*substitution,1,0);
-        else if(materialDoubleSlab(name)){
-            auto const aux=block::hasUsableItem(stack)?stack.getAuxValue():0;
-            auto target=slabFamily(name);
-            if(!block::hasUsableItem(stack) || materialDoubleSlab(stack.getTypeName()))
-                stack.reinit(target,1,aux);
-        }
-        if(block::hasUsableItem(stack)){
-            row.itemId=stack.getTypeName();row.itemAux=stack.getAuxValue();
-            row.displayName=block::stripMinecraftFormatting(stack.getHoverName());
-            row.stackSize=std::max(1,static_cast<int>(stack.getMaxStackSize()));
-        }else {row.displayName=b->getDisplayName();row.autoGrab=false;}
-        if(row.displayName.empty())row.displayName=row.typeName;
         if(materialFluid(name)){
             row.nameKey=(name=="minecraft:water" || name=="minecraft:flowing_water")?i18n::TextKey::MaterialWater:i18n::TextKey::MaterialLava;
-            // A bucket can be reused. Count source cells, not a mandatory
-            // number of consumable buckets; automatic acquisition is disabled.
-            row.itemId.clear();row.itemAux=0;row.autoGrab=false;row.sourceCells=true;
+            row.autoGrab=false;row.sourceCells=true;
+        }else if(auto const item=block::resolvePlacementItem(*b);item.valid){
+            row.itemId=item.itemId;
+            row.displayName=item.displayName;
+            row.stackSize=item.stackSize;
+        }else{
+            row.displayName=b->getDisplayName();
+            row.autoGrab=false;
         }
-        row.key=row.itemId.empty()?block::materialKey(name):"item:"+materialInventoryKey(row.itemId,row.itemAux);
-        auto [it,inserted]=identities.try_emplace(row.key,p->rows.size());
+        if(row.displayName.empty())row.displayName=row.typeName;
+        auto const group=std::string{liquid?"liquid:":"body:"}+key;
+        row.key=group+"|item="+row.itemId;
+        auto [it,inserted]=identities.try_emplace(group,p->rows.size());
         if(inserted)p->rows.push_back(row);
         else p->rows[it->second].autoGrab &= row.autoGrab;
         def.bucket=it->second;def.quantity=q;
@@ -124,9 +118,9 @@ std::shared_ptr<Palette const> makePalette(std::shared_ptr<LoadedStructure const
             }
         }
         if(def.paired)def.family=name;
-        p->definitions.emplace(b,def);
+        definitions.emplace(b,def);
     };
-    loaded->renderBlocks.forEachStoredValue([&](auto const& cell){add(cell.block);add(cell.liquid);});
+    loaded->renderBlocks.forEachStoredValue([&](auto const& cell){add(cell.block,false);add(cell.liquid,true);});
     return p;
 }
 bool visibleCell(Ledger const& l,StructureBlock const& entry){
@@ -158,7 +152,7 @@ void accumulate(Ledger& l,std::size_t index,bool add,bool body=true,bool liquid=
                 visibleCell(l,entry)||visibleCell(l,cells[peer]));
         }
     }
-    if(liquid)if(auto d=definition(*l.palette,entry.liquid);d && d->quantity)
+    if(liquid)if(auto d=definition(*l.palette,entry.liquid,true);d && d->quantity)
         apply(d,observedUnits(d->quantity,l.observations[index],true),visibleCell(l,entry));
 }
 Ledger buildLedger(std::shared_ptr<Palette const> palette, std::optional<Input> input, std::optional<Ledger> old) {
@@ -216,8 +210,7 @@ MaterialListSnapshot makeView(Ledger const& l,ScopeCounts const& counts,Worker c
         return a.count!=b.count?a.count>b.count:a.key<b.key;
     });
     for(auto const& row:view.requirements){
-        if(!w.inventoryComplete || row.itemId.empty())view.available.push_back(std::nullopt);
-        else {auto it=w.inventory.find(materialInventoryKey(row.itemId,row.itemAux));view.available.push_back(it==w.inventory.end()?0:it->second);}
+        view.available.push_back(availableMaterialCount(row,w.inventory,w.inventoryComplete));
     }
     return view;
 }

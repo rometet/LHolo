@@ -3,16 +3,8 @@
 #include <cstddef>
 #include <limits>
 #include <string_view>
-#include <string>
 
 namespace lholo::structure {
-// Exact material identity: normal (aux=0) items preserve the historical key.
-inline std::string materialInventoryKey(std::string_view id,int aux) {
-    if(id.empty())return {};
-    auto key=std::string{id};
-    if(aux!=0)key+="|aux="+std::to_string(aux);
-    return key;
-}
 // Bound on nested container slots visited for one 36-slot inventory read.
 // 36 full shulker boxes alone are 36 * 27 = 972 slots. Ordinary bundles add up
 // to 64 slots each; 4096 leaves room for all 36 shulkers plus 36 full bundles

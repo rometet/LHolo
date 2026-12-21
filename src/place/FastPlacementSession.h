@@ -43,6 +43,7 @@ inline std::atomic_bool pressOwned{};
 inline std::atomic_bool physicalDown{};
 inline std::atomic<U64> presses{};
 inline std::atomic<U64> inventorySync{};
+inline std::array<std::atomic<U64>,9> slotUpdates{};
 inline std::atomic_int restriction{}; // free, face, plane, column
 inline std::atomic_bool retain{};
 inline void release() noexcept { building=false; }
@@ -129,15 +130,29 @@ struct Session {
         std::int64_t at;
         bool operator==(Pending const&) const = default;
     };
-    std::unordered_map<std::int64_t,Pending> uncertain;
+    struct Unconfirmed {
+        Pending observed;
+        int slot;
+        U64 revision,tick;
+        bool unspent;
+    };
+    std::unordered_map<std::int64_t,Unconfirmed> uncertain;
+    std::unordered_set<std::int64_t> retried;
+    U64 slowTick{};
+    unsigned attemptLimit=maxAttempts;
     std::unordered_set<std::int64_t> thisTick;
 
     void enter(Identity id,U64 now,U64 gesture) {
         if (owner!=id) { *this={}; owner=id; }
-        if (now!=tick) { tick=now; thisTick.clear(); attempts=0; }
+        if (now!=tick) {
+            tick=now; thisTick.clear(); attempts=0;
+            // Recover over four simulation ticks after a delayed correction.
+            attemptLimit=slowTick && now>=slowTick && now-slowTick<4
+                ? 1u<<static_cast<unsigned>(now-slowTick) : maxAttempts;
+        }
         auto const revision=inventorySync.load();
         if (inventoryRevision!=revision) { inventoryRevision=revision; uncertain.clear(); }
-        if (gesture!=press) { press=gesture; first.reset(); uncertain.clear(); hand=originalHand=-1; }
+        if (gesture!=press) { press=gesture; first.reset(); uncertain.clear(); retried.clear(); hand=originalHand=-1; }
     }
 };
 
@@ -152,7 +167,7 @@ Stop run(Session& session, Adapter& api) {
     session.active=true;
     for (;;) {
         if (!api.owned()) return Stop::Owner;
-        if (session.attempts>=Session::maxAttempts) return Stop::Budget;
+        if (session.attempts>=session.attemptLimit) return Stop::Budget;
         auto target=api.pick();
         if (!target) return api.reason;
         auto key=target->key;

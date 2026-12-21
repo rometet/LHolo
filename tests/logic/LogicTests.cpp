@@ -3528,9 +3528,36 @@ void testUnifiedMaterialLedger() {
     LHOLO_CHECK(csv.find(",100,50,0,0,10,20,40")!=std::string::npos);
     auto json=lholo::structure::material_rules::renderJeJson(whole);
     LHOLO_CHECK(json.find("\"to_gather\": 40")!=std::string::npos);
-    auto other=stone;other.itemAux=2;other.placed=0;other.count=10;other.unknown=0;
-    auto variants=computeGrabBudget({stone,other},{{"minecraft:stone",20},{"minecraft:stone|aux=2",4}},true);
-    LHOLO_CHECK(variants.at("minecraft:stone")==30 && variants.at("minecraft:stone|aux=2")==6);
+    {
+        // rc.6: an inventory item ID has one stock count even if its block
+        // appears with several different state/aux values in a projection.
+        auto other=stone;other.itemAux=2;other.placed=0;other.count=10;other.unknown=0;
+        auto merged=computeGrabBudget({stone,other},{{"minecraft:stone",20}},true);
+        LHOLO_CHECK(merged.size()==1 && merged.at("minecraft:stone")==40);
+        MaterialListSnapshot layer;
+        std::map<std::string,int> stock;
+        for(auto const& [id,count]:std::vector<std::pair<std::string,int>>{
+            {"minecraft:cake",2},{"minecraft:trapped_chest",1},{"minecraft:birch_log",24},
+            {"minecraft:diorite_wall",5},{"minecraft:white_wool_stairs",18},{"addon:block",4}}) {
+            MaterialRequirement row{};
+            row.typeName=row.itemId=id;
+            row.count=count;row.progressKnown=true;row.itemAux=5;
+            layer.requirements.push_back(row);
+            stock[id]=count-1;
+        }
+        stock["minecraft:chest"]=64;
+        auto missing=computeGrabBudget(layer.requirements,stock,true);
+        LHOLO_CHECK(missing.size()==layer.requirements.size());
+        for(auto const& row:layer.requirements) {
+            LHOLO_CHECK(missing.at(row.itemId)==1);
+            ++stock[row.itemId];
+            layer.available.push_back(availableMaterialCount(row,stock,true));
+            LHOLO_CHECK(layer.shortage(layer.available.size()-1)==0);
+        }
+        LHOLO_CHECK(layer.available[0]==2 && layer.available[1]==1);
+        LHOLO_CHECK(computeGrabBudget(layer.requirements,stock,true).empty());
+        LHOLO_CHECK(!availableMaterialCount(layer.requirements[0],stock,false));
+    }
     auto& ui=StructureUiState::getInstance();
     ui.clearMaterials();ui.setMaterialHudWhole(false);
     auto token=ui.materialListToken();

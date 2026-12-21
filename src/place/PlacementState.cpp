@@ -306,12 +306,25 @@ std::optional<InventorySwapReceipt> PlacementState::pendingInventorySwap() const
     std::lock_guard lock(mSessionCacheMutex);
     return mPendingInventorySwap;
 }
+void PlacementState::observeSwapDelay(InventorySwapReceipt const& receipt,std::uint64_t now) {
+    std::lock_guard lock(mSessionCacheMutex);
+    if(!mPendingInventorySwap || receipt.serial!=mPendingInventorySwap->serial
+        || now<=receipt.issuedAt) return;
+    // Measure inventory confirmation delay, not network RTT. Grow immediately
+    // for slow replies, recover gradually when replies arrive faster again.
+    auto const sample=std::min<std::uint64_t>(now-receipt.issuedAt,450)+50;
+    mSwapWindowMs=std::max<std::uint64_t>(200,std::max(sample,(3*mSwapWindowMs+sample)/4));
+}
+std::uint64_t PlacementState::swapRetryWindow() const {
+    std::lock_guard lock(mSessionCacheMutex);
+    return mSwapWindowMs;
+}
 void PlacementState::clearInventorySwap() {
     std::lock_guard lock(mSessionCacheMutex);
     mPendingInventorySwap.reset();
     mInventoryResume.reset();
     mInventoryResumeRequested.store(0, std::memory_order_release);
-    // The 200 ms retry floor belongs to an unconfirmed receipt. Never let it
+    // The retry floor belongs to an unconfirmed receipt. Never let it
     // outlive the receipt: a completed exchange must resume immediately.
     mNextSwapAt.store(0, std::memory_order_release);
 }
@@ -536,6 +549,7 @@ void PlacementState::resetDimensionSession() {
         mObservedPlacementTick=0;
         mOrdinaryPlacementTickClaimed = false;
         mOrdinaryPlacementTick = 0;
+        mSwapWindowMs = 200;
         mPendingInventorySwap.reset();
         mInventoryResume.reset();
         mInventoryResumeRequested.store(0, std::memory_order_release);

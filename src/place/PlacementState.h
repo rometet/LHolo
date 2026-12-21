@@ -239,6 +239,8 @@ public:
     InventorySwapReceipt recordInventorySwap(InventorySwapReceipt receipt);
     [[nodiscard]] std::optional<InventorySwapReceipt> pendingInventorySwap() const;
     void clearInventorySwap();
+    void observeSwapDelay(InventorySwapReceipt const& receipt,std::uint64_t now);
+    [[nodiscard]] std::uint64_t swapRetryWindow() const;
     void armInventoryResume(InventoryResumeTicket ticket);
     [[nodiscard]] std::optional<InventoryResumeTicket> inventoryResumeTicket() const;
     void clearInventoryResume();
@@ -328,6 +330,7 @@ private:
     bool mOrdinaryPlacementTickClaimed{};
     std::uint64_t mOrdinaryPlacementTick{};
     std::optional<InventorySwapReceipt> mPendingInventorySwap;
+    std::uint64_t mSwapWindowMs{200};
     std::optional<InventoryResumeTicket> mInventoryResume;
     std::uint64_t                        mInventorySwapSerial{};
     std::atomic_uint64_t                 mInventoryResumeRequested{0};

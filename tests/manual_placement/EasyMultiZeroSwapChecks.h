@@ -170,6 +170,12 @@ inline void runEasyMultiZeroSwapChecks(Player& player) {
     setup(2);player.inventory.items[0]={};
     state.setPlacementMode(PlacementMode::Easy);
     tickEasyPlaceImpl(player);
+    check(nativeSent.empty() && sent.empty() && fixtureNativeSwapAttempts==1,
+        "ordinary Easy cancels when a new cell comes under the crosshair during exchange");
+    setup(2);player.inventory.items[0]={};
+    state.setPlacementMode(PlacementMode::Easy);
+    repeatFirstRay();
+    tickEasyPlaceImpl(player);
     check(nativeSent.size()+sent.size()==1 && fixtureNativeSwapAttempts==1
         && swaps==0 && !state.pendingInventorySwap().has_value(),
         "ordinary Easy uses native exchange but retains exactly one placement");

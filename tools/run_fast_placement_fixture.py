@@ -30,7 +30,7 @@ opportunity=out/'FastOpportunity.inc'
 opportunity.write_text(executor[executor.index('bool fast::canRoute'):executor.index('#endif',executor.index('bool fast::canRoute'))])
 held=out/'FastHeld.inc'
 held.write_text(helper[helper.index('void heldOpportunity'):helper.index('// Only run after the real input handler')])
-files.extend([opportunity,held,route,fixture.with_name("FastPreparationChecks.h"),root/'src/place/HotbarPolicy.h'])
+files.extend([opportunity,held,route,fixture.with_name("FastPreparationChecks.h"),root/'src/place/HotbarPolicy.h',root/'src/place/PlacementDirectionRules.h'])
 (out/'sources.json').write_text(json.dumps({p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in files},indent=2))
 subprocess.run([env.get('LHOLO_CLANG_CL','clang-cl.exe'),'/nologo','/std:c++20','/EHsc','/W4','/WX','/MD','/utf-8','/I'+str(root/'src'),'/I'+str(out),'/Fe:fast.exe',str(fixture)],cwd=out,env=env,check=True)
 result=subprocess.run([str(out/'fast.exe')],cwd=out,capture_output=True)

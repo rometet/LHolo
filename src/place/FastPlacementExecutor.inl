@@ -70,27 +70,26 @@ struct FastAdapter {
 
     int destination() {
         if (!fast::locked(selected) && p.getInventory().getItem(selected).isNull()) return selected;
-        int spare=-1;
-        bool spareDuplicate=false;
-        for (int i=0;i<9;++i) {
-            if (fast::locked(i)) continue;
-            auto const& item=p.getInventory().getItem(i);
-            if (item.isNull()) return i;
-            if (!stackBlock(item) || isNonBuildingHotbarItem(item) || item.mUserData) continue;
-            bool duplicate=false;
-            for (int j=0;j<9;++j) {
-                if (j==i || fast::locked(j)) continue;
-                auto const& other=p.getInventory().getItem(j);
-                if (!other.isNull() && !other.mUserData && other.getIdAux()==item.getIdAux()
-                    && swapBlockId(other)==swapBlockId(item)) {duplicate=true;break;}
+        auto& inventory=p.getInventory();
+        for(int i=0;i<9;++i)
+            if(!fast::locked(i) && inventory.getItem(i).isNull()) return i;
+        return fast::replacementSlot(selected,[&](int i){
+            auto const& item=inventory.getItem(i);
+            return stackBlock(item) && !isNonBuildingHotbarItem(item) && !item.mUserData;
+        },[&](int i){
+            auto const& item=inventory.getItem(i);
+            for(int j=0;j<9;++j) {
+                if(j==i || fast::locked(j)) continue;
+                auto const& other=inventory.getItem(j);
+                if(!other.isNull() && !other.mUserData && other.getIdAux()==item.getIdAux()
+                    && swapBlockId(other)==swapBlockId(item)) return true;
             }
-            if (spare<0 || (i!=selected && (spare==selected || (duplicate && !spareDuplicate)
-                || (duplicate==spareDuplicate && session.lastUsed[i]<session.lastUsed[spare])))) {
-                spare=i;
-                spareDuplicate=duplicate;
-            }
-        }
-        return spare;
+            return false;
+        },[&](int i){
+            // Share use history with ordinary Easy. A sequence number breaks
+            // ties between rapid placements in the same clock interval.
+            return std::pair{placementState().hotbarSlotUsedAt(i),session.lastUsed[i]};
+        });
     }
 
     fast::Session::Pending evidence(FastTarget const& t,int slot) const {
@@ -141,7 +140,7 @@ struct FastAdapter {
                 if (tested && candidate.getIdAux()==hand.getIdAux()) continue;
                 if (slot>=0) {
                     auto const& best=p.getInventory().getItem(slot);
-                    if (swapCount(candidate)<=swapCount(best)) continue;
+                    if (!fast::preferStack(swapCount(candidate),swapCount(best))) continue;
                     if (candidate.getIdAux()==best.getIdAux() && swapBlockId(candidate)==swapBlockId(best)) {
                         slot=i;continue;
                     }
@@ -155,7 +154,20 @@ struct FastAdapter {
         }
         reason=Stop::Uncertain;
         if (auto it=session.uncertain.find(t.key); it!=session.uncertain.end()) {
-            if (it->second==evidence(t,slot)) return false;
+            auto const& pending=it->second;
+            if (pending.observed==evidence(t,slot)) {
+                // A timeout or an unrelated packet proves nothing. Allow one
+                // retry only after a fresh server update of the unspent hand,
+                // with the same empty cell, support, item and legal prediction.
+                if (!pending.unspent || slot!=pending.slot || selected!=slot
+                    || session.tick<=pending.tick || session.tick-pending.tick<2
+                    || fast::slotUpdates[slot].load()==pending.revision
+                    || !session.retried.insert(t.key).second) return false;
+                if (session.tick-pending.tick>=4) {
+                    session.slowTick=session.tick;
+                    session.attemptLimit=session.attempts;
+                }
+            }
             session.uncertain.erase(it);
         }
         bool const changing=slot!=selected;
@@ -224,10 +236,15 @@ struct FastAdapter {
             auto now=p.getEyePos();
             if (eye.x!=now.x || eye.y!=now.y || eye.z!=now.z || reach!=p.getPickRange()
                 || !unchanged()) return false;
-            auto check=fastPick(p,eye,reach,reason,&t.hit,session.first);
+            auto check=fastPick(p,eye,reach,reason,&t.hit,session.first,true);
             if (!check || check->key!=t.key || check->plan.block!=t.plan.block
+                || check->merge!=t.merge
                 || check->second!=t.second || (t.second && check->companion!=t.companion)
                 || !fastPredict(p,*check,slot,session.first)) return false;
+            // Preserve an earlier decision to rebuild the original click.
+            // Dispatch exactly the point that passed the final prediction.
+            check->rebuildHit |= t.rebuildHit;
+            t=std::move(*check);
         }
         return true;
     }
@@ -278,7 +295,11 @@ struct FastAdapter {
             if (trace.places || trace.conflict) {
                 auto observed=evidence(t,selected);
                 // A locally depleted stack does not prove a rejection.
-                session.uncertain[t.key]=observed.count ? observed : before;
+                bool const unspent=!t.merge && !t.second && !trace.conflict && trace.places==1
+                    && p.getPlayerGameType()==GameType::Survival && observed==before
+                    && region.getBlock(t.plan.cell).isAir();
+                session.uncertain[t.key]={observed.count ? observed : before,selected,
+                    fast::slotUpdates[selected].load(),session.tick,unspent};
             }
             return Result::NoProgress;
         }
@@ -286,6 +307,7 @@ struct FastAdapter {
         if (t.second) placementState().recordLocalPlacement(packBlockPos(t.companion),GetTickCount64(),session.tick);
         ++completed;
         session.lastUsed[selected]=++session.useSequence;
+        placementState().noteHotbarSlotUsed(selected,GetTickCount64());
         telemetry::count(telemetry::Event::NativeLocalConfirm);
         auto const& after=p.getInventory().getItem(selected);
         int expected=request.itemCount-(p.getPlayerGameType()==GameType::Survival);

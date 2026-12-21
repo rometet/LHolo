@@ -7,6 +7,42 @@
 
 namespace lholo::place::detail {
 
+// Face pairs down/up, north/south, west/east correspond to Y, Z, X.
+// A log needs an axis; a rod needs a direction including its sign.
+struct SupportOrientation {
+    enum Kind { Free, Axis, Rod } kind{Free};
+    int value{-1};
+    bool operator==(SupportOrientation const&) const = default;
+
+    bool accepts(int face, bool adjacent, SupportOrientation support) const {
+        if(kind==Free) return true;
+        if(!adjacent || face<0 || face>=6 || value<0) return false;
+        if(kind==Axis) return value==face/2;
+        // A rod placed on the tip of another rod reverses direction.
+        if(support.kind==Rod && support.value<0) return false;
+        return value==((support.kind==Rod && support.value==face) ? (face^1) : face);
+    }
+};
+
+template<class BlockT,class Read>
+SupportOrientation supportOrientation(BlockT const& b,Read read) {
+    auto const& name=b.getTypeName();
+    if(name=="minecraft:end_rod") {
+        auto facing=read(b,"facing_direction");
+        if(facing.empty()) facing=read(b,"minecraft:facing_direction");
+        constexpr std::string_view names[]{"down","up","north","south","west","east"};
+        for(int i=0;i<6;++i)
+            if(facing==names[i] || (facing.size()==1 && facing[0]=='0'+i))
+                return {SupportOrientation::Rod,i};
+        return {SupportOrientation::Rod,-1};
+    }
+    if(name.starts_with("minecraft:") && (name.ends_with("_log") || name=="minecraft:log" || name=="minecraft:log2")) {
+        auto const axis=read(b,"pillar_axis");
+        return {SupportOrientation::Axis,axis=="y"?0:axis=="z"?1:axis=="x"?2:-1};
+    }
+    return {};
+}
+
 // Plain/colored terracotta has no facing. Glazed terracotta does, and its
 // Bedrock facing_direction is established by the placing player's yaw.
 inline constexpr bool isGlazedTerracotta(std::string_view name) noexcept {

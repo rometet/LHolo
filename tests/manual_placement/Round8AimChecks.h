@@ -253,14 +253,76 @@ inline void runRound8AimChecks(Player& player) {
             "R8 backpack: p95 aim->selected is bounded by the modelled after-image");
     }
 
-    // D. A non-selected empty destination slot is preselected while the
-    // exchange is in flight, but no placement may precede the authoritative
-    // local after-image. The deferred MobEquipment must be announced before
-    // the ItemUse on the confirmed tick.
     {
         reset(player);
         state.setPlacementMode(PlacementMode::Easy);
-        player.selected = 4;
+        player.selected=0;
+        player.inventory.items[2]={1,0,1};
+        player.inventory.items[5]={1,0,48};
+        player.inventory.items[12]={1,0,64};
+        check(findItemSlot(player,stone).slot==5,"prefer fuller hotbar stack over refill and backpack");
+        player.selected=2;
+        check(findItemSlot(player,stone).slot==2,"do not switch away from a usable hand");
+    }
+    for(int source:{2,12}) {
+        reset(player);
+        state.setPlacementMode(PlacementMode::Easy);
+        player.inventory.items[source]={1,0,12};
+        player.inventory.items[source].mBlock=&stone;
+        aimed=ProjectionTarget{{22,0,0},{22,0,0},1,&stone,{22.5f,.25f,.5f}};
+        planOutcomes[22]=false;
+        tickEasyPlaceImpl(player);
+        check(player.selected==0 && swapSent.empty() && sent.empty() && planned==1,
+            "impossible placement does not switch slots or exchange inventory");
+        planOutcomes[22]=true;
+        fixtureTime+=50;
+        tickEasyPlaceImpl(player);
+        check(source==2 ? sent.size()==1 : swapSent.size()==1,
+            "new legal prediction automatically resumes without moving the aim");
+    }
+    {
+        reset(player);
+        state.setPlacementMode(PlacementMode::Easy);
+        player.inventory.items[1]={1,0,8};
+        aimed=ProjectionTarget{{23,0,0},{23,0,0},1,&stone,{23.5f,.25f,.5f}};
+        planOutcomes[23]=true;
+        fixtureAfterEquipment=[&]{player.view={1,0,0};};
+        player.view={0,0,1};
+        tickEasyPlaceImpl(player);
+        check(sent.empty() && player.selected==1,"changed view cancels stale placement after equipment");
+        aimed=ProjectionTarget{{24,0,0},{24,0,0},1,&stone,{24.5f,.25f,.5f}};
+        planOutcomes[24]=true;
+        fixtureTime+=50;
+        tickEasyPlaceImpl(player);
+        check(sent.size()==1 && plannedCells.back()==24,"next tick plans from fresh aim");
+    }
+    {
+        reset(player);
+        state.setPlacementMode(PlacementMode::Easy);
+        player.inventory.items[12]={1,0,12};
+        aimed=ProjectionTarget{{25,0,0},{25,0,0},1,&stone,{25.5f,.25f,.5f}};
+        planOutcomes[25]=true;
+        tickEasyPlaceImpl(player);
+        applySwapEcho(player,swapSent.at(0));
+        fixtureTime+=280;
+        tickEasyPlaceImpl(player);
+        check(state.swapRetryWindow()==330 && sent.size()==1 && state.nextSwapAt()==0,
+            "late echo extends retry window without delaying confirmed placement");
+        auto receipt=state.recordInventorySwap(makeSwapReceipt(12,0,player.inventory.items[0],{},fixtureTime));
+        check(receipt.retryAt==fixtureTime+330,"next exchange uses measured window");
+        state.observeSwapDelay(receipt,fixtureTime+50);
+        check(state.swapRetryWindow()<330 && state.swapRetryWindow()>=200,"faster replies shrink retry window");
+        state.resetDimensionSession();
+        check(state.swapRetryWindow()==200,"new world drops prior delay history");
+    }
+    // D. An empty destination slot is preselected while the
+    // exchange is in flight, but no placement may precede the authoritative
+    // local after-image. The deferred MobEquipment must be announced before
+    // the ItemUse on the confirmed tick.
+    for(int initialSlot:{0,4}) {
+        reset(player);
+        state.setPlacementMode(PlacementMode::Easy);
+        player.selected = initialSlot;
         player.inventory.items[4] = {9, 0, 64};
         player.inventory.items[2] = {9, 0, 64};
         player.inventory.items[12] = {1, 0, 64};  // stone only in backpack

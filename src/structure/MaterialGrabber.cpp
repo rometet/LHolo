@@ -127,7 +127,7 @@ void collectOne(ContainerScreenController& screen) {
         }
         auto const& remaining=model->getItemStack(receipt.sourceSlot);
         bool const sourceReduced=remaining.isNull()
-            || structure::materialInventoryKey(remaining.getTypeName(),remaining.getAuxValue())!=receipt.id
+            || remaining.getTypeName()!=receipt.id
             || static_cast<int>(remaining.mCount)<=receipt.sourceCount-receipt.attempted;
         bool const inventoryIncreased=static_cast<std::int64_t>(current)>=static_cast<std::int64_t>(receipt.inventoryCount)+receipt.attempted;
         if(sourceReduced && inventoryIncreased) {
@@ -154,7 +154,7 @@ void collectOne(ContainerScreenController& screen) {
         for(int slot=0;slot<model->getContainerSize();++slot) {
             auto const& stack=model->getItemStack(slot);
             if(stack.isNull() || stack.mCount<=0)continue;
-            auto id=structure::materialInventoryKey(stack.getTypeName(),stack.getAuxValue());
+            auto id=stack.getTypeName();
             int const amount=grabAmountForSlot(budget,id,static_cast<int>(stack.mCount));
             if(!amount)continue;
             int const previous=inventory.contains(id)?inventory.at(id):0;

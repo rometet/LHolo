@@ -46,7 +46,7 @@ std::optional<FastTarget> fastPick(LocalPlayer& p, Vec3 eye,float reach,
               && std::abs(hit.mPos.y-initial->mPos.y)<.002f
               && std::abs(hit.mPos.z-initial->mPos.z)<.002f);
         // A moving cursor can change slab half. Predict and dispatch from
-        // the same live hit. After equipment changes require a strict recheck.
+        // the same live hit. Equipment changes also require a fresh prediction.
         if (rebuildHit && !allowLiveHit) return {};
         if (!rebuildHit) hit=*initial;
     }
@@ -142,10 +142,18 @@ bool fastPredict(LocalPlayer& p,FastTarget const& target,int slot,
             && slabPair(live,*t.block,held);
     }
     if (block->getTypeName()!=t.block->getTypeName()) return false;
+    auto const required=detail::supportOrientation(*t.block,serializedState);
+    if(required.kind!=detail::SupportOrientation::Free) {
+        auto const& support=p.getDimensionBlockSource().getBlock(t.at);
+        if(support.isAir() || t.face>=6 || !required.accepts(t.face,
+            neighborOf(t.at,t.face)==t.cell,detail::supportOrientation(support,serializedState))) return false;
+    }
     auto predict=[&](uchar face,Vec3 hit)->Block const& {
         return block->getBlockType().getPlacementBlock(p,t.cell,face,hit,held.getAuxValue());
     };
     auto const& result=predict(t.face,relative);
+    if(required.kind!=detail::SupportOrientation::Free
+        && required!=detail::supportOrientation(result,serializedState)) return false;
     if (target.door && (!placementPredictionMatches(result,*t.block,target.second)
         || !block->getBlockType().mayPlace(p.getDimensionBlockSource(),t.cell))) return false;
     if (target.second && !target.door && (serializedState(result,"head_piece_bit")!="0"

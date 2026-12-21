@@ -1026,6 +1026,45 @@ int main() {
         }
         reset(player);
     }
+    // The planner must reject even a permissive predictor when the real
+    // clicked face cannot produce the requested axis or signed direction.
+    for(auto name:{"minecraft:birch_log","minecraft:stripped_spruce_log","minecraft:end_rod"}) {
+        bool const rod=std::string_view(name)=="minecraft:end_rod";
+        for(uchar wanted=0;wanted<6;++wanted) {
+            Block ghost=stone;ghost.name=name;ghost.mNetworkId=100+wanted;
+            ghost.mismatchAllowed=true;
+            if(rod) ghost.states["facing_direction"]=std::to_string(wanted);
+            else ghost.states["pillar_axis"]=wanted<2?"y":wanted<4?"z":"x";
+            Block wrong=ghost;
+            if(rod) wrong.states["facing_direction"]=std::to_string(wanted^1);
+            else wrong.states["pillar_axis"]=wanted<2?"z":"y";
+            check(!placementPredictionMatches(wrong,ghost),"orientation beats permissive runtime mismatch");
+            for(uchar face=0;face<=6;++face) {
+                reset(player);placementState().setPlacementMode(PlacementMode::Easy);
+                if(face<6)player.region.cells[neighborOf({},oppositeFace(face))]=stone;
+                ProjectionTarget plan{};
+                bool ok=resolveOrientedPlacementActual(player,player.region,
+                    makePlacementContext({}, {}, 5),{},ghost,0,&ghost,plan);
+                bool expect=rod ? face==wanted : face/2==wanted/2;
+                check(ok==expect && (!ok || (plan.face==face && plan.at!=plan.cell)),
+                    "axis and rod require an adjacent support with the right face");
+            }
+            if(rod) {
+                reset(player);
+                Block tip=ghost;tip.states["facing_direction"]=std::to_string(wanted^1);
+                player.region.cells[neighborOf({},wanted)]=tip;
+                ProjectionTarget plan{};
+                check(resolveOrientedPlacementActual(player,player.region,
+                    makePlacementContext({}, {}, 5),{},ghost,0,&ghost,plan) && plan.face==(wanted^1),
+                    "end rods on matching tips reverse only with matching prediction");
+                suppliedPrediction=&wrong;
+                check(!resolveOrientedPlacementActual(player,player.region,
+                    makePlacementContext({}, {}, 5),{},ghost,0,&ghost,plan),
+                    "rod cannot use mismatch tolerance or air fallback");
+            }
+        }
+    }
+    reset(player);
     // A liquid or replaceable neighbor is not a real click support, even
     // when the native predictor returns exactly the requested permutation.
     {

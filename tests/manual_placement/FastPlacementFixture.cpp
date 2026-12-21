@@ -1,6 +1,7 @@
 // Compile the shipping picker, inventory adapter and repeat loop together.
 // Only Bedrock and plugin services are doubles. No scripted hit sequence.
 #include "place/FastPlacementSession.h"
+#include "place/PlacementDirectionRules.h"
 #include "place/NativeBuildRouting.h"
 #include <map>
 #include <string>
@@ -96,6 +97,7 @@ class LocalPlayer { public:
     std::array<Item,36> slots{};
     int selected{},rays{},uses{},swaps{},equips{},releaseAt{},physicalReleaseAt{},rejectAt{},rollbackAt{},badCount{};
     bool missingEquipment{},missingPlace{};
+    float equipDrift{};
     Vec3 eye{.5f,.25f,.5f},dir{1,0,0};
     float reach{7};
     GameType game{GameType::Survival};
@@ -133,7 +135,7 @@ class LocalPlayer { public:
             float distance=d;
             if ((block.mNetworkId==5 && face==1) || (block.mNetworkId==9 && face==0)) distance+=.5f;
             if (distance>max) return {};
-            return {cell,{eye.x+distance*dir.x,eye.y+distance*dir.y,eye.z+distance*dir.z},
+            return {cell,{eye.x+distance*dir.x,eye.y+distance*dir.y+(equips?equipDrift:0.f),eye.z+distance*dir.z},
                 face,HitResultType::Tile,liquid};
         }
         return {};
@@ -157,6 +159,9 @@ struct State {
     bool pendingInventorySwap(){return pending;}
     bool autoPlacementSuppressed(int64_t,int){return false;}
     bool rollbackCooldown{};
+    std::array<fast::U64,9> recent{};
+    void noteHotbarSlotUsed(int i,fast::U64 now){recent.at(i)=now;}
+    fast::U64 hotbarSlotUsedAt(int i){return recent.at(i);}
     bool recentPlacementActive(int64_t,int){return rollbackCooldown;}
     void recordLocalPlacement(int64_t,int,fast::U64){}
 } state;
@@ -191,6 +196,9 @@ bool placementPredictionMatches(Block const& b,Block const&,Block const* upperBl
     return upperBlock && b.mNetworkId==13 && upperBlock->mNetworkId==14;
 }
 std::string serializedState(Block const& b,char const* key){
+    if(b.name==logBlock.name && std::string_view(key)=="pillar_axis")return b.mNetworkId==10?"y":"x";
+    if(b.name=="minecraft:end_rod" && std::string_view(key)=="facing_direction")
+        return std::to_string(b.mNetworkId-20);
     if(isTwoBlockDoor(b) && std::string_view(key)=="upper_block_bit")return b.mNetworkId==13?"0":"1";
     if(b.name==bedFoot.name && std::string_view(key)=="head_piece_bit")return b.mNetworkId==15?"0":"1";
     if(b.name==bedFoot.name && std::string_view(key)=="direction")return "0";
@@ -355,6 +363,22 @@ struct Scene {
 };
 #include "FastPreparationChecks.h"
 void checkParity(){
+    for(unsigned face=0;face<6;++face) {
+        Scene a;
+        Block rod{20+face,"minecraft:end_rod"};
+        a.p.slots[2]={rod,4};
+        a.p.world.ghost[{7,0,0}]=rod;
+        a.p.world.ghost.erase({6,0,0});
+        a.start();
+        CHECK(a.p.uses==int(face==4) && a.p.selected==(face==4?2:0));
+    }
+    { Scene a({0,0,1});a.p.slots[2]={logBlock,4};
+      a.p.world.ghost[{0,0,7}]=logBlock;
+      a.start();CHECK(!a.p.uses && !a.p.equips); }
+    { Scene a;for(int i=0;i<9;++i) a.p.slots[i]={glass,12};
+      state.noteHotbarSlotUsed(1,10);
+      a.p.slots[9]={stone,9};a.start();
+      CHECK(a.p.uses==6 && a.p.selected==2 && a.p.slots[1].b.name==glass.name); }
     { Scene a;for(int i=0;i<9;++i) a.p.slots[i]={glass,12};
       a.p.slots[1]={pane,3};a.p.slots[9]={stone,9};
       a.start();CHECK(a.p.uses==6 && a.p.slots[1].b.name==pane.name && a.p.selected==2); }
@@ -421,6 +445,15 @@ void checkParity(){
     }
     { Scene a;a.p.selected=6;a.p.slots[0]={glass,4};a.p.slots[12]={stone,8};
       a.start();CHECK(a.p.uses==6 && a.p.selected==6 && a.p.equips==1); }
+    for(float drift:{.03f,.5f}) {
+        Scene a;
+        a.p.slots[3]={slab,4};
+        a.p.world.ghost[{7,0,0}]=slab;
+        a.p.world.ghost.erase({6,0,0});
+        a.p.equipDrift=drift;
+        a.start();
+        CHECK(a.p.equips==1 && a.p.uses==(drift<.25f?1:0) && a.originals==0);
+    }
     for (bool upperWanted:{false,true}) {
         Scene a;auto& p=a.p;GameMode gm{p};
         auto& hit=ll::service::client.latest;
@@ -462,6 +495,19 @@ void checkParity(){
             CHECK(!detail::native_inventory_swap::failed && a.p.uses==6 && a.p.swaps==1);
         }
     }
+    { Scene a;a.p.rollbackAt=a.p.badCount=1;a.start();
+      a.p.tick+=5; ++fast::slotUpdates[1];runFastPlacement(a.p);
+      CHECK(a.p.uses==1);
+      ++fast::slotUpdates[0];++a.p.tick;runFastPlacement(a.p);
+      CHECK(a.p.uses==2 && fastSession.attemptLimit==1);
+      ++a.p.tick;runFastPlacement(a.p);CHECK(a.p.uses==4 && fastSession.attemptLimit==2);
+      ++a.p.tick;runFastPlacement(a.p);CHECK(a.p.uses==7); }
+    { Scene a;a.p.rollbackAt=a.p.badCount=1;a.start();
+      ++fast::slotUpdates[0];++a.p.tick;runFastPlacement(a.p);CHECK(a.p.uses==1);
+      a.p.rollbackAt=a.p.badCount=2;++a.p.tick;runFastPlacement(a.p);CHECK(a.p.uses==2);
+      ++fast::slotUpdates[0];a.p.tick+=6;runFastPlacement(a.p);CHECK(a.p.uses==2); }
+    { Scene a;a.p.rollbackAt=1;a.start();++fast::slotUpdates[0];
+      a.p.tick+=5;runFastPlacement(a.p);CHECK(a.p.uses==1); }
     { Scene a;a.p.rejectAt=1;a.start();runFastPlacement(a.p);CHECK(a.p.uses==1);
       ++a.p.tick;runFastPlacement(a.p);CHECK(a.p.uses==7); }
     { Scene a;a.p.rollbackAt=1;a.start();++a.p.tick;runFastPlacement(a.p);CHECK(a.p.uses==1);
