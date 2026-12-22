@@ -87,7 +87,7 @@ std::optional<FastTarget> fastPick(LocalPlayer& p, Vec3 eye,float reach,
     std::string_view n=ghost.block->getTypeName();
     bool const door=isTwoBlockDoor(*ghost.block);
     bool const bed=n=="minecraft:bed" || n.ends_with("_bed");
-    if (!n.starts_with("minecraft:") || (isDoubleSlab(*ghost.block) && !merge)
+    if (!n.starts_with("minecraft:") || (isDoubleSlab(*ghost.block) && !merge && (!live.isAir() || half))
         || (!door && (!serializedState(*ghost.block,"upper_block_bit").empty() || n.ends_with("_door")))
         || (half && n==support.getTypeName())) return {};
     if (first && !first->allows(fast::restriction.load(),f,cell.x,cell.y,cell.z)) return {};
@@ -141,7 +141,8 @@ bool fastPredict(LocalPlayer& p,FastTarget const& target,int slot,
         return exposedHalf(live,t.face,relative.y) && live.getTypeName()==block->getTypeName()
             && slabPair(live,*t.block,held);
     }
-    if (block->getTypeName()!=t.block->getTypeName()) return false;
+    bool const firstSlab = isDoubleSlab(*t.block);
+    if (firstSlab ? !slabPair(*block,*t.block,held) : block->getTypeName()!=t.block->getTypeName()) return false;
     auto const required=detail::supportOrientation(*t.block,serializedState);
     if(required.kind!=detail::SupportOrientation::Free) {
         auto const& support=p.getDimensionBlockSource().getBlock(t.at);
@@ -152,6 +153,11 @@ bool fastPredict(LocalPlayer& p,FastTarget const& target,int slot,
         return block->getBlockType().getPlacementBlock(p,t.cell,face,hit,held.getAuxValue());
     };
     auto const& result=predict(t.face,relative);
+    if (firstSlab) {
+        auto& region = p.getDimensionBlockSource();
+        return region.getBlock(t.cell).isAir() && slabPair(result,*t.block,held)
+            && region.mayPlace(result,t.cell,t.face,&p,false,relative);
+    }
     if(required.kind!=detail::SupportOrientation::Free
         && required!=detail::supportOrientation(result,serializedState)) return false;
     if (target.door && (!placementPredictionMatches(result,*t.block,target.second)

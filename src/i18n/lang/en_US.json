@@ -162,7 +162,7 @@
   "hint.fastStop": "Last stop reason. Check aim, support, material and orientation.",
   "build.ProtectedSlots": "Protected placement slots (check to exclude)",
   "build.RestoreHand": "Restore original slot on fast placement release",
-  "build.FailureHud": "Show fast placement issues on HUD",
+  "build.FailureHud": "Show Easy Place and fast placement issues on HUD",
   "build.AutoLayer": "Advance completed layers",
   "build.AutoLayerHint": "Single or cumulative layers only. Advances when an unfinished layer becomes complete.",
   "build.StopMaterial": "Required material missing",

@@ -11,6 +11,82 @@ inline void runLatencyChecks(Player& player) {
     piston.material=2;
     int const before=checks;
 
+    // Hover failures should not flash during a sweep. A newly available
+    // support or slot can be used on the first valid tick.
+    for (int slot : {2, 12}) {
+        reset(player);
+        state.setPlacementMode(PlacementMode::Easy);
+        Block stairs=stone;
+        stairs.name="minecraft:oak_stairs";
+        player.inventory.items[slot]={1,0,32};
+        aimed=ProjectionTarget{{},{},1,&stairs};
+        planOutcomes[0]=true;
+        tickEasyPlaceImpl(player);
+        check(!fast::easyFailureAt(fixtureTime),"transient aim has no failure HUD");
+        fixtureTime+=150;
+        tickEasyPlaceImpl(player);
+        check(player.selected==0 && swaps==0 && sent.empty()
+            && fast::easyFailureAt(fixtureTime)==fast::Stop::Support,
+            "unsupported stairs cannot change hand or swap a backpack stack");
+        player.region.cells[{0,-1,0}]=stone;
+        fixtureTime+=50;
+        tickEasyPlaceImpl(player);
+        check(slot==2 ? player.selected==2 && sent.size()==1 && !fast::easyFailureAt(fixtureTime)
+                      : swaps==1, "first support tick resumes without a negative cache");
+    }
+    reset(player);
+    state.setPlacementMode(PlacementMode::Easy);
+    aimed=ProjectionTarget{{},{},1,&stone};
+    player.inventory.items[2]={1,0,12};
+    fast::protectedSlots=1<<2;
+    tickEasyPlaceImpl(player);
+    fixtureTime+=150;
+    tickEasyPlaceImpl(player);
+    check(fast::easyFailureAt(fixtureTime)==fast::Stop::Locked && sent.empty(),
+        "protected stack is not reported as missing");
+    fast::protectedSlots=0;
+    player.inventory.items[2]={};
+    fixtureTime+=50;
+    tickEasyPlaceImpl(player);
+    check(fast::easyFailureAt(fixtureTime)==fast::Stop::Material,"missing hand material is actionable");
+    aimed.reset();
+    tickEasyPlaceImpl(player);
+    check(!fast::easyFailureAt(fixtureTime),"looking away retires Easy HUD");
+
+    reset(player);
+    state.setPlacementMode(PlacementMode::Range);
+    player.inventory.items[1]={1,0,1};
+    player.inventory.items[4]={1,0,47};
+    player.inventory.items[6]={1,0,47};
+    player.inventory.items[12]={1,0,64};
+    check(findItemSlot(snapshotInventory(player),stone).slot==4,"range prefers stock then stable slot within hotbar");
+    for(int i=0;i<9;++i) {
+        player.inventory.items[i]={i+1,0,8};
+        player.inventory.items[i].userData="stored contents";
+    }
+    check(chooseHotbarSwapTarget(player,true)==-1,"full custom bar is preserved");
+    player.inventory.items[7].userData.clear();
+    check(chooseHotbarSwapTarget(player,true)==7,"plain slot wins over filled containers");
+
+    for(int change=0;change<6;++change) {
+        reset(player);
+        state.setPlacementMode(PlacementMode::Range);
+        player.inventory.items[4]={1,0,32};
+        projection::candidates={{0,0,0,&stone}};
+        planOutcomes[0]=true;
+        fixtureAfterEquipment=[&] {
+            if(change==0) player.inventory.items[4].key=2;
+            if(change==1) ++player.inventory.items[4].netId;
+            if(change==2) player.inventory.items[4].userData="new owner";
+            if(change==3) projection::candidates.clear();
+            if(change==4) state.resetWorldSession();
+            if(change==5) player.region.cells[{}]=stone;
+        };
+        tickRangePlaceImpl(player,makePlacementContext({}, {},4));
+        check(!fixtureAfterEquipment && sent.empty() && nativeSent.empty(),
+            "range abandons stale equipment or world after callbacks");
+    }
+
     reset(player);
     player.selected=7;
     player.inventory.items[2]={1,0,64};
@@ -23,6 +99,33 @@ inline void runLatencyChecks(Player& player) {
         "R14 held material wins over earlier duplicate hotbar slot");
     check(findItemSlot(player,piston).slot<0,
         "R14 held priority never invents a different item id");
+
+    // A proven current-view stair can enter the normal rotation queue on
+    // the selection tick. No callback may substitute another stack or face.
+    for (int change=0;change<4;++change) {
+        reset(player);
+        state.setPlacementMode(PlacementMode::Easy);
+        useActualPlanner=true;
+        Block stairs=stone;
+        stairs.name="minecraft:oak_stairs";
+        stairs.states={{"weirdo_direction","0"},{"upside_down_bit","1"}};
+        stairs.mNetworkId=301;
+        player.inventory.items[4]={1,0,32,42};
+        player.inventory.items[4].mBlock=&stairs;
+        player.region.cells[{-1,0,0}]=stone;
+        aimed=ProjectionTarget{{},{-1,0,0},5,&stairs};
+        fixtureAfterEquipment=[&] {
+            if (change==1) ++player.inventory.items[4].netId;
+            if (change==2) ++player.region.cells[{-1,0,0}].mNetworkId;
+            if (change==3) player.inventory.items[4].userData="changed";
+        };
+        tickEasyPlaceImpl(player);
+        check(!fixtureAfterEquipment && sent.empty() && nativeSent.empty()
+            && detail::queuedUse.has_value()==(change==0),
+            "stable stair queues on selection tick only with unchanged proof");
+        if (detail::queuedUse) check(detail::queuedUse->mClickPos.y==.75f,
+            "upper stair uses interior upper hit instead of midpoint");
+    }
 
     // Range mode's priority must send the directly aimed ghost before
     // exploring nearby impossible direction candidates; no extra slot change.

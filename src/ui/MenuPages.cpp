@@ -1131,6 +1131,7 @@ void renderExperimentalPage(MenuModel& model, MenuActions const& actions, UiMetr
             if (ImGui::Checkbox(label,&locked)) model.protectedSlots^=1<<i;
             ImGui::PopID();
         }
+        renderCheckboxRow("##FailureHud",i18n::tr(i18n::TextKey::FailureHud),model.failureHud,metrics);
         if (!model.legacyFastPlacement) {
             ImGui::TextWrapped("%s", i18n::tr(i18n::TextKey::HintEasyPlaceMulti));
             if (model.easyPlaceMultiEnabled) {
@@ -1139,7 +1140,6 @@ void renderExperimentalPage(MenuModel& model, MenuActions const& actions, UiMetr
                 renderCheckboxRow("##FastRetain", i18n::tr(i18n::TextKey::CheckboxFastRetain),
                     model.fastRetain, metrics);
                 renderCheckboxRow("##RestoreHand",i18n::tr(i18n::TextKey::RestoreHand),model.restoreHand,metrics);
-                renderCheckboxRow("##FailureHud",i18n::tr(i18n::TextKey::FailureHud),model.failureHud,metrics);
             }
             if (model.easyPlaceMultiEnabled)
                 ImGui::TextWrapped("%s  [%s]",i18n::tr(i18n::TextKey::HintFastStop),

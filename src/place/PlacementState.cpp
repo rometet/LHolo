@@ -401,21 +401,32 @@ bool PlacementState::recentPlacementActive(std::int64_t cell, std::uint64_t now)
             && proof->second.tick==mObservedPlacementTick)return true;
     }
     auto const found = mRecentPlacements.find(cell);
-    return found != mRecentPlacements.end() && now < found->second;
+    return found != mRecentPlacements.end() && now < found->second.expiresAt;
+}
+
+void PlacementState::observeMatchingSlabHalf(std::int64_t cell, std::uint32_t target) {
+    std::lock_guard lock(mSessionCacheMutex);
+    auto const it = mRecentPlacements.find(cell);
+    // Only the first click can release its lock on a matching half. A merge
+    // that is still awaiting a server update must never unlock itself.
+    if (it != mRecentPlacements.end() && it->second.firstSlabTarget == target
+        && it->second.tick < mObservedPlacementTick)
+        mRecentPlacements.erase(it);
 }
 
 void PlacementState::recordRecentPlacement(
     std::int64_t  cell,
     std::uint64_t now,
-    std::uint64_t expiresAt
+    std::uint64_t expiresAt,
+    std::optional<std::uint32_t> firstSlabTarget
 ) {
     std::lock_guard lock(mSessionCacheMutex);
     if (mRecentPlacements.size() > 256) {
         for (auto it = mRecentPlacements.begin(); it != mRecentPlacements.end();) {
-            it = now >= it->second ? mRecentPlacements.erase(it) : std::next(it);
+            it = now >= it->second.expiresAt ? mRecentPlacements.erase(it) : std::next(it);
         }
     }
-    mRecentPlacements[cell] = expiresAt;
+    mRecentPlacements[cell] = {expiresAt, mObservedPlacementTick, firstSlabTarget};
     if(auto it=mLocalPlacementProofs.find(cell);it!=mLocalPlacementProofs.end())it->second.applied=false;
 }
 
@@ -452,7 +463,7 @@ bool PlacementState::consumeLocalPlacementRollback(std::int64_t cell,std::uint64
     if(proof.failures<3)++proof.failures;
     proof.applied=false;
     auto const delay=proof.failures==1?0u:proof.failures==2?150u:500u;
-    mRecentPlacements[cell]=now+delay;
+    mRecentPlacements[cell]={now+delay};
     return true;
 }
 

@@ -162,7 +162,7 @@
   "hint.fastStop": "上次停止原因。請檢查瞄準、支撐面、材料和朝向。",
   "build.ProtectedSlots": "勾選要保護的快捷欄位",
   "build.RestoreHand": "鬆開快速放置後恢復原欄位",
-  "build.FailureHud": "在 HUD 顯示快速放置停止原因",
+  "build.FailureHud": "在 HUD 顯示輕鬆放置和高速 Easy Place 的停止原因",
   "build.AutoLayer": "完成後自動切換層",
   "build.AutoLayerHint": "僅單層或累計顯示。未完成的層完成後前進一層。",
   "build.StopMaterial": "缺少材料",

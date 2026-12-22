@@ -1,5 +1,12 @@
 # Changelog
 
+## v26.60.0-sync-v1-rc.10 (Windows x64 client candidate)
+
+- Count each double slab as two matching slabs. Include an existing half in progress and use the exposed face to complete the pair.
+- Match leaf items by species, ignore decay flags during placement and correct the projected spruce tint.
+- Check supports before switching to stairs, trapdoors or doors. Queue verified stable orientations earlier and cancel stale equipment plans.
+- Improve stack selection in Range mode, preserve custom stacks during automatic replacement and show placement hints in ordinary Easy Place.
+
 ## v26.60.0-sync-v1-rc.9 (Windows x64 client candidate)
 
 - Restore rc.6 material grouping by block name and owned counts by item ID for the list, HUD and material acquisition.

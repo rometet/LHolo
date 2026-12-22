@@ -71,6 +71,39 @@ RenderBucket renderBucketFor(BlockRenderLayer layer) {
     }
 }
 
+std::uint32_t applySpruceLeafTintAbgr(std::uint32_t color) {
+    // The spruce atlas is grayscale. Keep neutral face lighting or recover
+    // the shade from a green vertex. A blue/purple vertex is not lighting.
+    auto const r = color & 255U, g = (color >> 8) & 255U, b = (color >> 16) & 255U;
+    constexpr auto green = (SpruceLeafTintAbgr >> 8) & 255U;
+    unsigned shade = 255U;
+    if (g && std::max({r,g,b}) - std::min({r,g,b}) <= 4U)
+        shade = g;
+    else if (g > r && g > b)
+        shade = std::min(255U, (g * 255U + green / 2U) / green);
+    auto const light = (color & 0xFF000000U) | (shade * 0x010101U);
+    return applyFoliageTintAbgr(light, SpruceLeafTintAbgr, 0);
+}
+
+std::uint32_t applyFoliageTintAbgr(std::uint32_t color, std::uint32_t tint, std::uint32_t leafFallback) {
+    if (leafFallback != 0) {
+        // Native tessellation may already supply biome-tinted vertices.
+        // Only multiply neutral light/AO values by a foliage color.
+        auto const neutral = [](std::uint32_t rgb) {
+            auto const r = rgb & 255U, g = (rgb >> 8) & 255U, b = (rgb >> 16) & 255U;
+            return std::max({r,g,b}) - std::min({r,g,b}) <= 4U;
+        };
+        if (!neutral(color)) return color;
+        if (neutral(tint)) tint = leafFallback;
+        if ((color & 0x00FFFFFFU) == 0) color |= 0x00FFFFFFU;
+    }
+    auto const channel = [&](unsigned int shift) {
+        auto const value = ((color >> shift) & 0xFFU) * ((tint >> shift) & 0xFFU);
+        return ((value + 127U) / 255U) << shift;
+    };
+    return (color & 0xFF000000U) | channel(0) | channel(8) | channel(16);
+}
+
 std::uint32_t applyGhostAppearanceAbgr(
     std::uint32_t nativeColor,
     float         opacity,

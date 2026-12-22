@@ -57,6 +57,19 @@ struct PlacementItem {
     return {};
 }
 
+// A double slab is a distinct world block, but its collectible is the
+// corresponding single slab. Quantity is accounted for by the material ledger.
+[[nodiscard]] inline bool isVanillaDoubleSlab(std::string_view name) {
+    return name.starts_with("minecraft:") && name.find("double_") != name.npos
+        && name.find("slab") != name.npos;
+}
+
+[[nodiscard]] inline std::string slabItemName(std::string_view name) {
+    std::string result{name};
+    if (isVanillaDoubleSlab(name)) result.erase(name.find("double_"), 7);
+    return result;
+}
+
 // Returns the stable identity used to group a runtime block in material lists
 // and material-layer projection. An empty key means the runtime-only block
 // does not represent a collectible material. This function deliberately uses
@@ -78,7 +91,7 @@ struct PlacementItem {
     auto const baseName = placeableBaseName(blockName);
     auto const itemName = placementItemName(baseName);
     auto const identity = itemName.empty() ? baseName : itemName;
-    return "item:" + std::string{identity};
+    return "item:" + slabItemName(identity);
 }
 
 // Builds the neutral inventory item used to place a block. World orientation

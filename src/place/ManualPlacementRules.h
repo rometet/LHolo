@@ -92,11 +92,20 @@ inline constexpr bool isConnectivityDerivedStateKey(std::string_view state) {
         || state == "connection_west";
 }
 
-// Only known vanilla, environment-driven states are ignored. Never ignore a
-// direction/axis, slab half, material variant, unknown state or custom block's
-// state. Used by MANUAL placement and by the narrow vanilla connection-family
-// Auto/Range fallback. The correction renderer stays strict.
+// Legacy leaves and leaves2 still encode species in a separate variant.
+inline constexpr bool isNamedVanillaLeaves(std::string_view name) {
+    return name.starts_with("minecraft:")
+        && (name.ends_with("_leaves") || name == "minecraft:azalea_leaves_flowered");
+}
+
+inline constexpr bool isVanillaLeaves(std::string_view name) {
+    return isNamedVanillaLeaves(name) || name == "minecraft:leaves" || name == "minecraft:leaves2";
+}
+
+// Ignore only known environment-driven states. Keep species, orientation,
+// unknown states and custom block states strict in every placement mode.
 inline bool isManualPlacementDerivedState(std::string_view name, std::string_view state) {
+    if (isVanillaLeaves(name)) return state == "persistent_bit" || state == "update_bit";
     if (!name.starts_with("minecraft:")) return false;
     if (isVanillaConnectivityPlacementBlock(name) &&
         isConnectivityDerivedStateKey(state)) return true;

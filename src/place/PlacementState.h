@@ -265,7 +265,9 @@ public:
     void clearAimSelection();
 
     [[nodiscard]] bool recentPlacementActive(std::int64_t cell, std::uint64_t now) const;
-    void recordRecentPlacement(std::int64_t cell, std::uint64_t now, std::uint64_t expiresAt);
+    void recordRecentPlacement(std::int64_t cell, std::uint64_t now, std::uint64_t expiresAt,
+                               std::optional<std::uint32_t> firstSlabTarget = std::nullopt);
+    void observeMatchingSlabHalf(std::int64_t cell, std::uint32_t target);
     void observePlacementTick(std::uint64_t tick);
     void recordLocalPlacement(std::int64_t cell, std::uint64_t now, std::uint64_t tick);
     [[nodiscard]] bool consumeLocalPlacementRollback(std::int64_t cell, std::uint64_t destroyedAt, std::uint64_t now);
@@ -323,7 +325,12 @@ private:
     std::array<std::atomic_uint64_t, kTrackedHotbarSlots> mHotbarSlotUsedAt{};
 
     mutable std::mutex                               mSessionCacheMutex;
-    std::unordered_map<std::int64_t, std::uint64_t> mRecentPlacements;
+    struct RecentPlacement {
+        std::uint64_t expiresAt{};
+        std::uint64_t tick{};
+        std::optional<std::uint32_t> firstSlabTarget{};
+    };
+    std::unordered_map<std::int64_t, RecentPlacement> mRecentPlacements;
     struct LocalPlacementProof {std::uint64_t at{},tick{},lastRollback{}; unsigned failures{}; bool applied{};};
     std::unordered_map<std::int64_t, LocalPlacementProof> mLocalPlacementProofs;
     std::uint64_t mObservedPlacementTick{};

@@ -46,6 +46,12 @@ WorldEventInterest makeProjectionWorldEventInterest(
 
 RenderBucket renderBucketFor(BlockRenderLayer layer);
 
+inline constexpr std::uint32_t SpruceLeafTintAbgr = 0x00619961U;
+std::uint32_t applySpruceLeafTintAbgr(std::uint32_t color);
+
+// A zero fallback keeps regular modulation for non-leaf foliage.
+std::uint32_t applyFoliageTintAbgr(std::uint32_t color, std::uint32_t tint, std::uint32_t leafFallback);
+
 // Praxis visual contract for packed AABBGGRR terrain colors. Minecraft's
 // native RGB/AO and native alpha are multiplied once after tessellation;
 // opacity never replaces the source alpha.

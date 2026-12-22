@@ -89,7 +89,7 @@ std::shared_ptr<Palette const> makePalette(std::shared_ptr<LoadedStructure const
         auto const key=block::materialKey(name);
         if(!q || key.empty()){definitions.emplace(b,def);return;}
         MaterialRequirement row;
-        row.typeName=name;
+        row.typeName=block::slabItemName(name);
         if(materialFluid(name)){
             row.nameKey=(name=="minecraft:water" || name=="minecraft:flowing_water")?i18n::TextKey::MaterialWater:i18n::TextKey::MaterialLava;
             row.autoGrab=false;row.sourceCells=true;

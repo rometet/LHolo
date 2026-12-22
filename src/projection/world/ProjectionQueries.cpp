@@ -2,6 +2,7 @@
 // Copyright (C) 2026  MarmieQi
 
 #include "projection/world/ProjectionQueries.h"
+#include "block/BlockPlacementRules.h"
 
 #include "projection/core/ProjectionInternalTypes.h"
 #include "projection/core/ProjectionState.h"
@@ -59,12 +60,17 @@ std::vector<RangeCandidate> queryMissingProjectionCells(
                 if (!foundIndex || *foundIndex >= state.correctionStates.size()) {
                     continue;
                 }
-                if (state.correctionStates.get(*foundIndex) != CorrectionState::Missing) continue;
+                auto const correction = state.correctionStates.get(*foundIndex);
+                if (correction != CorrectionState::Missing && correction != CorrectionState::WrongType) continue;
                 double const dx = static_cast<double>(x) + 0.5 - center.x;
                 double const dy = static_cast<double>(y) + 0.5 - center.y;
                 double const dz = static_cast<double>(z) + 0.5 - center.z;
                 if (dx * dx + dy * dy + dz * dz > r2) continue;
                 Block const* block = state.worldLookup->blockAt(key);
+                // The first half is a different block type. The placement planner
+                // verifies the live slab pair and exposed face before merging.
+                if (correction == CorrectionState::WrongType
+                    && (!block || !lholo::block::isVanillaDoubleSlab(block->getTypeName()))) continue;
                 // Liquids have no normal block item, so they are never a valid place target.
                 if (block && block->getBlockType().mMaterial.get().mLiquid) block = nullptr;
                 if (!block) continue;

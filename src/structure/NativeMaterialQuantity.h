@@ -36,6 +36,7 @@ inline unsigned nativeMaterialQuantity(Block const& b) {
     return 1;
 }
 inline std::string slabFamily(std::string_view n) {
+    if (n.starts_with("minecraft:")) return block::slabItemName(n);
     std::string result{n}; auto at=result.find("double_");
     if(at!=result.npos)result.erase(at,7);
     return result;

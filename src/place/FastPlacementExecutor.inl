@@ -113,7 +113,8 @@ struct FastAdapter {
         auto usable=[&](int i) {
             auto const& item=p.getInventory().getItem(i);
             auto* b=item.isNull()?nullptr:stackBlock(item);
-            bool const matches=t.second ? !item.isNull() && item.getIdAux()==t.pairedItem
+            bool const matches=isDoubleSlab(want) ? b && slabPair(*b,want,item)
+                               : t.second ? !item.isNull() && item.getIdAux()==t.pairedItem
                                         : b && b->getTypeName()==want.getTypeName();
             if (matches && fast::locked(i)) {protectedMatch=true;return false;}
             return matches && swapCount(item)>0
@@ -137,7 +138,8 @@ struct FastAdapter {
                 if (i==9 && slot>=0) break;
                 if (i==selected || !usable(i)) continue;
                 auto const& candidate=p.getInventory().getItem(i);
-                if (tested && candidate.getIdAux()==hand.getIdAux()) continue;
+                if (tested && candidate.getIdAux()==hand.getIdAux()
+                    && swapBlockId(candidate)==swapBlockId(hand)) continue;
                 if (slot>=0) {
                     auto const& best=p.getInventory().getItem(slot);
                     if (!fast::preferStack(swapCount(candidate),swapCount(best))) continue;
@@ -291,7 +293,9 @@ struct FastAdapter {
         if (t.second && (submitted || trace.places)) session.thisTick.insert(packBlockPos(t.companion));
         if (!submitted || trace.conflict || trace.places!=1
             || (t.second && !fastMatches(*t.second,region.getBlock(t.companion)))
-            || !fastMatches(*t.plan.block,region.getBlock(t.plan.cell))) {
+            || ((!t.merge && isDoubleSlab(*t.plan.block))
+                ? !singleForDouble(region.getBlock(t.plan.cell),*t.plan.block)
+                : !fastMatches(*t.plan.block,region.getBlock(t.plan.cell)))) {
             if (trace.places || trace.conflict) {
                 auto observed=evidence(t,selected);
                 // A locally depleted stack does not prove a rejection.

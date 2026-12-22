@@ -224,14 +224,6 @@ std::uint32_t withAlpha(std::uint32_t colorAbgrRgb, float opacity) {
     return colorAbgrRgb | (alpha << 24U);
 }
 
-std::uint32_t modulateAbgr(std::uint32_t color, std::uint32_t tint) {
-    auto const channel = [&](unsigned int shift) {
-        auto const value = ((color >> shift) & 0xFFU) * ((tint >> shift) & 0xFFU);
-        return ((value + 127U) / 255U) << shift;
-    };
-    return (color & 0xFF000000U) | channel(0) | channel(8) | channel(16);
-}
-
 template <class Value>
 void compactPerVertexField(
     std::vector<Value>&               field,
@@ -823,11 +815,12 @@ void buildProjectionSection(
         for (auto const& layered : bucketBlocks) {
             blockTessellator.mRenderingLayer = static_cast<int>(layered.layer);
             auto const tintMethod = layered.block->getBlockType().mTintMethod;
+            bool const spruce = layered.block->getTypeName() == "minecraft:spruce_leaves";
             std::optional<std::uint32_t> foliageTint;
-            if (tintMethod == TintMethod::DefaultFoliage
+            if (!spruce && (tintMethod == TintMethod::DefaultFoliage
                 || tintMethod == TintMethod::BirchFoliage
                 || tintMethod == TintMethod::EvergreenFoliage
-                || tintMethod == TintMethod::DryFoliage) {
+                || tintMethod == TintMethod::DryFoliage)) {
                 // BlockTessellator::buildBiomeWeights() is not exported by
                 // 1.26.40 and the tessellator's biome weight cache is never
                 // populated, so pass null and let the policy sample the biome
@@ -1009,15 +1002,16 @@ void buildProjectionSection(
                 continue;
             }
             auto& colors = tessellator.mMeshData->mColors.get();
-            if (foliageTint) {
-                for (std::size_t colorIndex = firstColor; colorIndex < colors.size(); ++colorIndex) {
-                    colors[colorIndex] = modulateAbgr(colors[colorIndex], *foliageTint);
-                }
-            }
+            std::uint32_t leafFallback = 0;
+            if (layered.block->getTypeName() == "minecraft:birch_leaves") leafFallback = 0x0055A780U;
+            else if (foliageTint && layered.block->hasProperty(BlockProperty::Leaves))
+                leafFallback = 0x0048AF77U;
             for (std::size_t colorIndex = firstColor; colorIndex < colors.size(); ++colorIndex) {
-                colors[colorIndex] = applyGhostAppearanceAbgr(
-                    colors[colorIndex], structureOpacity
-                );
+                auto& color = colors[colorIndex];
+                if (spruce) color = applySpruceLeafTintAbgr(color);
+                else if (foliageTint || leafFallback)
+                    color = applyFoliageTintAbgr(color, foliageTint.value_or(0), leafFallback);
+                color = applyGhostAppearanceAbgr(color, structureOpacity);
             }
             if (bucket == RenderBucket::Blend && geometryAdded
                 && renderBlock.getBlockType().mMaterial.get().mType

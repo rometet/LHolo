@@ -110,6 +110,7 @@
 #include <mutex>
 #include <optional>
 #include <string_view>
+#include <tuple>
 #include <vector>
 #include <variant>
 
@@ -245,6 +246,8 @@ bool matchesPlacementItem(ItemStack const& held, Block const& ghost,
     ItemStack const& exactWant, ItemStack const& neutralWant) {
     if (ghost.getTypeName() == "minecraft:sticky_piston")
         return matchesStickyPistonInventoryName(held, ghost);
+    if (detail::isNamedVanillaLeaves(ghost.getTypeName()))
+        return !held.isNull() && held.getTypeName() == ghost.getTypeName();
     if (ghost.getTypeName()=="minecraft:glow_lichen")
         return !held.isNull() && held.getTypeName()=="minecraft:glow_lichen";
     return !held.isNull() &&
@@ -295,10 +298,12 @@ PlacementContext makePlacementContext(Vec3 const& eye, Vec3 const& view, float r
 // inventory exchange (and its 200 ms safety wait) for every placement. Reusing
 // a compatible hotbar stack is both faster and safer.
 template <class Stack> int swapCount(Stack const& stack);
-ItemFind findItemSlot(Player& player, Block const& block) {
-    ItemStack const exactWant = placementState().manualMode()
-        ? block::makeManualPlacementItem(block) : block::makePlacementItem(block);
+ItemFind findItemSlot(Player& player, Block const& block, bool* protectedMatch = nullptr) {
+    if (protectedMatch) *protectedMatch = false;
     ItemStack const neutralWant = block::makePlacementItem(block);
+    std::optional<ItemStack> manual;
+    if (placementState().manualMode()) manual.emplace(block::makeManualPlacementItem(block));
+    auto const& exactWant = manual ? *manual : neutralWant;
     auto& inventory = player.getInventory();
     auto const selected = player.getSelectedItemSlot();
     if (selected >= 0 && selected < kHotbarSlots && !fast::locked(selected)) {
@@ -313,9 +318,12 @@ ItemFind findItemSlot(Player& player, Block const& block) {
     auto bestMatch=[&](int begin,int end,auto matches) -> ItemFind {
         ItemFind best{-1,nullptr};
         for(int slot=begin;slot<end;++slot) {
-            if(fast::locked(slot)) continue;
             auto const& item=inventory.getItem(slot);
             if(item.isNull() || !matches(item)) continue;
+            if (fast::locked(slot)) {
+                if (protectedMatch) *protectedMatch = true;
+                continue;
+            }
             if(!ordinary) return {slot,&item};
             if(!best.item || fast::preferStack(swapCount(item),swapCount(*best.item))) best={slot,&item};
         }
@@ -324,7 +332,8 @@ ItemFind findItemSlot(Player& player, Block const& block) {
     // Sticky pistons must not accidentally match an ordinary piston through a
     // runtime combined-ID collision or a bad block->item conversion. Resolve
     // the one exact canonical vanilla name, preferring the hotbar.
-    if (block.getTypeName() == "minecraft:sticky_piston" || block.getTypeName()=="minecraft:glow_lichen") {
+    if (block.getTypeName() == "minecraft:sticky_piston" || block.getTypeName()=="minecraft:glow_lichen"
+        || detail::isNamedVanillaLeaves(block.getTypeName())) {
         auto matches=[&](ItemStack const& item){return matchesPlacementItem(item,block,exactWant,neutralWant);};
         auto hotbar=bestMatch(0,kHotbarSlots,matches);
         return hotbar.item ? hotbar : bestMatch(kHotbarSlots,kInventorySlots,matches);
@@ -384,9 +393,19 @@ InventorySnapshot snapshotInventory(Player& player) {
 
 ItemFind findItemSlot(InventorySnapshot const& snapshot, Block const& block,
                       ItemFind selectedItem = {-1, nullptr}) {
-    ItemStack const exactWant = placementState().manualMode()
-        ? block::makeManualPlacementItem(block) : block::makePlacementItem(block);
     ItemStack const neutralWant = block::makePlacementItem(block);
+    std::optional<ItemStack> manual;
+    if (placementState().manualMode()) manual.emplace(block::makeManualPlacementItem(block));
+    auto const& exactWant = manual ? *manual : neutralWant;
+    // Snapshot iteration is unordered. Always respect hotbar priority, then
+    // use the fullest stack with a stable slot tie-breaker.
+    auto better = [](ItemFind candidate, ItemFind best) {
+        if (!best.item) return true;
+        bool const hotbar = candidate.slot < kHotbarSlots;
+        if (hotbar != (best.slot < kHotbarSlots)) return hotbar;
+        int const count = swapCount(*candidate.item), previous = swapCount(*best.item);
+        return count == previous ? candidate.slot < best.slot : fast::preferStack(count,previous);
+    };
     if (selectedItem.slot >= 0 && selectedItem.slot < kHotbarSlots
         && !fast::locked(selectedItem.slot) && selectedItem.item
         && matchesPlacementItem(*selectedItem.item, block, exactWant, neutralWant)) {
@@ -395,12 +414,13 @@ ItemFind findItemSlot(InventorySnapshot const& snapshot, Block const& block,
 
     // Range placement uses the same canonical sticky-piston identity as
     // single-cell Easy Place. Do not accept an ordinary piston by ID accident.
-    if (block.getTypeName() == "minecraft:sticky_piston" || block.getTypeName()=="minecraft:glow_lichen") {
+    if (block.getTypeName() == "minecraft:sticky_piston" || block.getTypeName()=="minecraft:glow_lichen"
+        || detail::isNamedVanillaLeaves(block.getTypeName())) {
         ItemFind best{-1, nullptr};
         for (auto const& [key, candidate] : snapshot) {
             (void)key;
             if (candidate.item && matchesPlacementItem(*candidate.item, block, exactWant, neutralWant)
-                && (best.slot < 0 || candidate.slot < best.slot)) best = candidate;
+                && better(candidate,best)) best = candidate;
         }
         return best;
     }
@@ -413,7 +433,7 @@ ItemFind findItemSlot(InventorySnapshot const& snapshot, Block const& block,
             auto const& candidate = it->second;
             if (!candidate.item || candidate.slot < begin || candidate.slot >= end) continue;
             if (candidate.item->getIdAux() != want.getIdAux()) continue;
-            if (best.slot < 0 || candidate.slot < best.slot) best = candidate;
+            if (better(candidate,best)) best = candidate;
         }
         return best;
     };
@@ -473,6 +493,12 @@ bool sendInventorySwap(int fromSlot, int toSlot, ItemStack const& fromItem, Item
     return true;
 }
 
+template<class Stack>
+bool hasPlacementData(Stack const& item) {
+    if constexpr (requires { item.mUserData; }) return static_cast<bool>(item.mUserData);
+    else return !item.userData.empty();
+}
+
 // Round 7: how many hotbar slots carry the same combined item identity. Used
 // only to prefer a lossless eviction when the hotbar is full: evicting one copy
 // leaves another copy still in the bar, so the set of distinct held materials
@@ -485,7 +511,8 @@ int hotbarCopyCount(Player& player, ItemStack const& item) {
     int copies = 0;
     for (int slot = 0; slot < kHotbarSlots; ++slot) {
         auto const& other = inventory.getItem(slot);
-        if (!fast::locked(slot) && !other.isNull() && other.getIdAux() == item.getIdAux()) ++copies;
+        if (!fast::locked(slot) && !other.isNull() && !hasPlacementData(other)
+            && other.getIdAux() == item.getIdAux()) ++copies;
     }
     return copies;
 }
@@ -514,17 +541,8 @@ bool isNonBuildingHotbarItem(ItemStack const& item) {
 // thrash through a single slot: each lands in its own empty slot and stays
 // there (next tick it is already in the bar, no further swap).
 //
-// Round 7: when ordinary Easy Place has to use a completely full hotbar, the
-// old fallback always used the selected slot. That slot normally holds the
-// material just placed, so alternating materials swapped each other in and out
-// of it on every block. Ordinary Easy prefers, in order: a duplicate building
-// stack (evicting it removes no distinct kind), then the least recently used
-// non-selected building stack, then a duplicated non-building item, then the
-// selected slot. A unique tool/food/bucket is never evicted while the held
-// building stack can be reused. Range/manual/high-speed modes keep the previous
-// selected-slot fallback because round 7 must not change them. The chosen slot
-// is recorded so consecutive newly introduced materials fan out over the bar
-// instead of reusing one slot.
+// Easy and Range keep the hand and recent materials hot. Never automatically
+// displace a custom stack (e.g. a filled shulker) to make room.
 int chooseHotbarSwapTarget(Player& player, bool preferRecentFreeSlot) {
     auto& inventory = player.getInventory();
     // An empty selected slot avoids a second selected-slot round trip.
@@ -542,7 +560,10 @@ int chooseHotbarSwapTarget(Player& player, bool preferRecentFreeSlot) {
         return -1;
     }
     return fast::replacementSlot(selected,
-        [&](int i){return !isNonBuildingHotbarItem(inventory.getItem(i));},
+        [&](int i){
+            auto const& item = inventory.getItem(i);
+            return !hasPlacementData(item) && !isNonBuildingHotbarItem(item);
+        },
         [&](int i){return hotbarCopyCount(player,inventory.getItem(i))>=2;},
         [&](int i){return placementState().hotbarSlotUsedAt(i);});
 }
@@ -990,8 +1011,34 @@ ProjectionTarget selectPlacementTarget(BlockSource& region, BlockPos const& cell
 bool manualSerializedPlacementMatches(Block const& predicted, Block const& ghost);
 std::string serializedState(Block const& block, char const* key);
 
-// Only glow lichen can be extended in an occupied destination. A foreign
-// block or a lichen with extra unwanted faces is never replaced.
+bool isDoubleSlab(Block const&);
+bool singleForDouble(Block const&, Block const&);
+bool slabPair(Block const&, Block const&, ItemStack const&);
+
+// Only the exposed central face of the matching half can take a second slab.
+int slabMergeFace(Block const& live, Block const& ghost) {
+    if (!singleForDouble(live, ghost)) return -1;
+    auto const half = serializedState(live, "minecraft:vertical_half");
+    auto const old = serializedState(live, "top_slot_bit");
+    if (half.empty() && old.empty()) return -1;
+    if ((half.empty() || half == "bottom") && (old.empty() || old == "0")) return 1;
+    if ((half.empty() || half == "top") && (old.empty() || old == "1")) return 0;
+    return -1;
+}
+
+void markSubmittedPlacement(ProjectionTarget const& plan, std::uint64_t now) {
+    std::optional<std::uint32_t> firstSlabTarget;
+    if (plan.block && plan.at != plan.cell && isDoubleSlab(*plan.block))
+        firstSlabTarget = static_cast<std::uint32_t>(plan.block->mNetworkId);
+    placementState().recordRecentPlacement(packBlockPos(plan.cell),now,now+kCellLockMs,firstSlabTarget);
+}
+
+bool observeSlabMerge(BlockPos const& cell, Block const& live, Block const& ghost) {
+    if (slabMergeFace(live,ghost) < 0) return false;
+    placementState().observeMatchingSlabHalf(packBlockPos(cell),static_cast<std::uint32_t>(ghost.mNetworkId));
+    return true;
+}
+
 int currentGlowLichenMask(Block const& live) {
     if(live.isAir())return 0;
     if(live.getTypeName()!="minecraft:glow_lichen")return -1;
@@ -1167,9 +1214,11 @@ std::optional<ProjectionTarget> findProjectionTarget(
 
         BlockPos const cell{x, y, z};
         if (!region.getBlock(cell).isAir()) {
-            if(!pickMode && !excluded(cell) && region.getBlock(cell).getTypeName()=="minecraft:glow_lichen") {
+            if(!pickMode && !excluded(cell) && (region.getBlock(cell).getTypeName()=="minecraft:glow_lichen"
+                || region.getBlock(cell).getBlockType().isSlabBlock())) {
                 auto const ghost=projection::queryProjection(player,cell);
-                if(ghost.block && canAddGlowLichenFace(region.getBlock(cell),*ghost.block)
+                if(ghost.block && (canAddGlowLichenFace(region.getBlock(cell),*ghost.block)
+                    || observeSlabMerge(cell,region.getBlock(cell),*ghost.block))
                     && !recentlyPlaced(cell,GetTickCount64())) {
                     auto selected = selectPlacementTarget(region,cell,dir,ghost.block);
                     if (farRay) selected.rayAnchor = cell;
@@ -1349,6 +1398,8 @@ bool coverageMatches(Block const& ghost, Block const& actual) {
     auto const* expected = coverageStates(ghost);
     auto const* observed = coverageStates(actual);
     if (!expected || !observed) return false;
+    if (detail::isVanillaLeaves(ghost.getTypeName()))
+        return detail::manualPlacementStateMapsMatch(ghost.getTypeName(), *expected, *observed);
     if (ghost.mNetworkId == actual.mNetworkId) return *expected == *observed;
     // Different IDs need an identifiable derived difference. Never ignore
     // missing keys, unknown states or an unexplained permutation change.
@@ -1633,13 +1684,25 @@ detail::PlacementDispatchResult placeBlock(LocalPlayer& player, ProjectionTarget
         return detail::PlacementDispatchResult::Rejected;
     }
     auto& region = player.getDimensionBlockSource();
-    if (!region.getBlock(target.cell).isAir()
+    auto const& destination = region.getBlock(target.cell);
+    bool const doubleSlab = target.block && isDoubleSlab(*target.block);
+    bool const merging = doubleSlab && target.at == target.cell;
+    if (doubleSlab) {
+        auto const* single = stackBlock(item);
+        if (!single || !slabPair(*single,*target.block,item) || !region.getExtraBlock(target.cell).isAir())
+            return detail::PlacementDispatchResult::Rejected;
+        if (merging && (slabMergeFace(destination,*target.block) != target.face
+            || !slabPair(destination,*target.block,item)
+            || target.clickPos.y != target.cell.y + .5f))
+            return detail::PlacementDispatchResult::Rejected;
+    }
+    if (!destination.isAir() && !merging
         && (!target.block || !canAddGlowLichenFace(region.getBlock(target.cell),*target.block)))
         return detail::PlacementDispatchResult::Rejected;
     auto const* placing = stackBlock(item);
     if (!placing) placing = target.block;
-    if (!placing || !detail::placementSupportStillValid(
-            region, target.at, target.face, target.cell, *placing))
+    if (!placing || (!merging && !detail::placementSupportStillValid(
+            region, target.at, target.face, target.cell, *placing)))
         return detail::PlacementDispatchResult::Rejected;
     if (target.block) {
         auto const required=detail::supportOrientation(*target.block,serializedState);
@@ -2150,16 +2213,28 @@ bool slabTrialEnabled() {
 }
 
 // Only the actual reciprocal SDK slab pair with matching inventory variant.
-bool slabPair(Block const& single, Block const& full, ItemStack const& held) {
+bool singleForDouble(Block const& single, Block const& full) {
     if (!single.getBlockType().isSlabBlock() || isDoubleSlab(single) || !isDoubleSlab(full)) return false;
     auto const& a = static_cast<SlabBlock const&>(single.getBlockType());
     auto const& b = static_cast<SlabBlock const&>(full.getBlockType());
-    auto const one = a.asItemInstance(single,nullptr);
-    auto const two = b.asItemInstance(full,nullptr);
     return a.mOtherSlab.get().getString() == full.getTypeName()
-        && b.mOtherSlab.get().getString() == single.getTypeName()
-        && block::hasUsableItem(one) && block::hasUsableItem(two)
-        && one.getIdAux() == two.getIdAux() && one.getIdAux() == held.getIdAux();
+        && b.mOtherSlab.get().getString() == single.getTypeName();
+}
+
+bool slabPair(Block const& single, Block const& full, ItemStack const& held) {
+    if (!singleForDouble(single,full)) return false;
+    if (held.isNull()) return false;
+    // Modern named variants have no collectible double item. Legacy shared
+    // IDs still need the native variant check.
+    auto const& name = full.getTypeName();
+    if (block::isVanillaDoubleSlab(name) && name != "minecraft:double_wooden_slab"
+        && !name.starts_with("minecraft:double_stone_block_slab")
+        && !name.starts_with("minecraft:double_stone_slab"))
+        return held.getTypeName() == single.getTypeName();
+    auto const one = single.getBlockType().asItemInstance(single,nullptr);
+    if (!block::hasUsableItem(one) || one.getIdAux() != held.getIdAux()) return false;
+    auto const two = full.getBlockType().asItemInstance(full,nullptr);
+    return block::hasUsableItem(two) && one.getIdAux() == two.getIdAux();
 }
 
 bool wouldMergeClickedSlab(Block const& ghost, Block const& support) {
@@ -2187,6 +2262,7 @@ bool placementPredictionMatches(
         != block::placeableBaseName(ghost.getTypeName())) return false;
 
     auto const& name = ghost.getTypeName();
+    if (detail::isVanillaLeaves(name)) return manualSerializedPlacementMatches(predicted, ghost);
     auto const required=detail::supportOrientation(ghost,serializedState);
     if(required.kind!=detail::SupportOrientation::Free)
         return required.value>=0 && required==detail::supportOrientation(predicted,serializedState);
@@ -2294,6 +2370,21 @@ bool resolveOrientedPlacement(
     // Reject stale projection targets before any orientation search.
     auto const& placing = itemBlock ? *itemBlock : ghost;
     bool const lichen=ghost.getTypeName()=="minecraft:glow_lichen";
+    bool const doubleSlab = isDoubleSlab(ghost);
+    if (doubleSlab) {
+        if (!itemBlock || !singleForDouble(*itemBlock,ghost) || !region.getExtraBlock(cell).isAir()) return false;
+        auto const& live = region.getBlock(cell);
+        if (!live.isAir()) {
+            int const face = slabMergeFace(live,ghost);
+            Vec3 const hit{cell.x+.5f,cell.y+.5f,cell.z+.5f};
+            if (face < 0 || !isWithinPlacementReach(context,hit)
+                || !placementPathVisible(region,context.eye,hit,cell,cell)) return false;
+            out = ProjectionTarget{cell,cell,static_cast<uchar>(face),&ghost,hit};
+            out.orientationClass = detail::NativeOrientationClass::Stable;
+            out.itemSpecificPrediction = true;
+            return true;
+        }
+    }
     if (!region.getBlock(cell).isAir() && !canAddGlowLichenFace(region.getBlock(cell),ghost)) return false;
     if(lichen) {
         int const current=currentGlowLichenMask(region.getBlock(cell));
@@ -2390,6 +2481,7 @@ bool resolveOrientedPlacement(
     // directly, while mayPlace belongs to the full vanilla interaction path;
     // treating its result as a hard gate blocked valid torch/stair placements.
     auto const required=detail::supportOrientation(ghost,serializedState);
+    bool reachedPrediction = false;
     auto const tryPlacement = [&](BlockPos const& at, uchar face, Vec3 const& clickPos, ProjectionTarget& result) {
         if(required.kind!=detail::SupportOrientation::Free &&
             (at==cell || face>=6 || neighborOf(at,face)!=cell || region.getBlock(at).isAir()
@@ -2399,7 +2491,7 @@ bool resolveOrientedPlacement(
         if ((strictStairs || ladder || trapdoor) && at == cell) return false;
         // Interactive supports use the sneak-protected explicit-use route.
         // Keep the native-only QA restriction in nativeCandidateEligible.
-        if(trapdoor && face>=2) {
+        if((trapdoor || strictStairs) && face>=2) {
             auto const half=serializedState(ghost,"upside_down_bit");
             float const y=clickPos.y-static_cast<float>(at.y);
             if((half=="1" && y<=0.5f)||(half=="0" && y>=0.5f))return false;
@@ -2427,10 +2519,14 @@ bool resolveOrientedPlacement(
         // When the real stack exposes its block, predict through that item
         // type instead of the ghost type; a mismatching item must fail closed.
         Block const& predictionSource = itemBlock ? *itemBlock : ghost;
+        reachedPrediction = true;
         Block const& predicted = predictionSource.getBlockType().getPlacementBlock(
             player, cell, face, relativeClick, itemAux
         );
-        if (!placementPredictionMatches(predicted, ghost, expectedDoorUpper)) return false;
+        if (doubleSlab) {
+            if (at == cell || !singleForDouble(predicted,ghost)
+                || slabMergeFace(region.getBlock(at),ghost) == face) return false;
+        } else if (!placementPredictionMatches(predicted, ghost, expectedDoorUpper)) return false;
         if (placementState().easyMultiMode() && itemBlock
             && (coverageGlass(ghost.getTypeName())
                 || (ghost.getBlockType().isSlabBlock() && !isDoubleSlab(ghost))
@@ -2641,7 +2737,9 @@ bool resolveOrientedPlacement(
     auto const kind = detail::placementRotationSearch(
         ghost.getTypeName(), isDoor
     );
-    if (kind == detail::PlacementRotationSearch::None) return false;
+    // Rotation cannot create a reachable support or a legal hit height.
+    // Re-evaluate the geometry on the next tick instead of caching failure.
+    if (!reachedPrediction || kind == detail::PlacementRotationSearch::None) return false;
     auto& logicRotation=const_cast<Vec2&>(player.getRotation());
     auto const candidates=detail::makePlacementRotationProbes(
         kind,logicRotation.x,logicRotation.y
@@ -2716,7 +2814,8 @@ void tickRangePlaceImpl(LocalPlayer& player, PlacementContext const& placementCo
             - static_cast<double>(center.z);
         if (dx*dx + dy*dy + dz*dz
                 <= static_cast<double>(radius)*static_cast<double>(radius)
-            && region.getBlock(focused.cell).isAir()
+            && (region.getBlock(focused.cell).isAir()
+                || observeSlabMerge(focused.cell,region.getBlock(focused.cell),*focused.block))
             && !recentlyPlaced(focused.cell,now)
             && (!suppressionsActive ||
                 !placementState().autoPlacementSuppressed(packBlockPos(focused.cell),now))) {
@@ -2733,7 +2832,7 @@ void tickRangePlaceImpl(LocalPlayer& player, PlacementContext const& placementCo
                             player,target,found.slot,*found.item
                         );
                         if (detail::isPlacementSent(dispatched)) {
-                            markPlaced(focused.cell,now);
+                            markSubmittedPlacement(target,now);
                             if(dispatched==detail::PlacementDispatchResult::NativeApplied
                                 && region.getBlock(focused.cell).mNetworkId==focused.block->mNetworkId)
                                 placementState().recordLocalPlacement(packBlockPos(focused.cell),now,
@@ -2764,7 +2863,7 @@ void tickRangePlaceImpl(LocalPlayer& player, PlacementContext const& placementCo
 
         // Skip stale/already-filled cells before inventory scans and geometry
         // planning. This also handles waterlogged bodies whose solid cell exists.
-        if (!region.getBlock(cell).isAir()) continue;
+        if (!region.getBlock(cell).isAir() && !observeSlabMerge(cell,region.getBlock(cell),*cand.block)) continue;
 
         // Empty suppression state takes one branch for the entire candidate
         // batch; hash lookups happen only during an active ten-second window.
@@ -2831,7 +2930,7 @@ void tickRangePlaceImpl(LocalPlayer& player, PlacementContext const& placementCo
             // logic in tickEasyPlaceImpl.
             if (!canSendAnotherInventorySwap(player, now,/*trustTargetAfterImage=*/false)) continue;
             auto& inventory = player.getInventory();
-            int const hotbarSlot = chooseHotbarSwapTarget(player,/*preferRecentFreeSlot=*/false);
+            int const hotbarSlot = chooseHotbarSwapTarget(player,/*preferRecentFreeSlot=*/true);
             if(hotbarSlot<0)continue;
             auto const& toItem = inventory.getItem(hotbarSlot);
             auto const receipt=makeSwapReceipt(found.slot,hotbarSlot,*found.item,toItem,now);
@@ -2851,27 +2950,46 @@ void tickRangePlaceImpl(LocalPlayer& player, PlacementContext const& placementCo
             return;
         }
         if (player.getSelectedItemSlot() != found.slot) {
-            // Use the same verified PlayerInventory selection as ordinary Easy
-            // Place. Player::setSelectedSlot can silently do nothing on 26.60,
-            // and the native dispatch must see the exact planned stack.
+            // The snapshot holds inventory pointers. Equipment callbacks can
+            // replace the stack in place, so retain values across both calls.
+            auto const identity = [](ItemStack const& item) {
+                return std::tuple{swapAux(item),item.getAuxValue(),swapCount(item),swapBlockId(item),
+                                  swapNetIdentity(item),swapUserData(item)};
+            };
+            auto const expected = identity(*found.item);
+            auto const expectedGhost = target.block->mNetworkId;
+            auto const session = placementState().placementSessionEpoch();
+            auto const support = region.getBlock(target.at).mNetworkId;
+            auto const destination = region.getBlock(cell).mNetworkId;
+            auto const stillValid = [&] {
+                auto client = ll::service::getClientInstance();
+                if (!client || client->getLocalPlayer()!=&player || !client->isInGameInputEnabled()
+                    || structure::isGuiVisible() || placementState().placementSessionEpoch()!=session
+                    || &player.getDimensionBlockSource()!=&region || fast::locked(found.slot)
+                    || player.getSelectedItemSlot()!=found.slot) return false;
+                auto const& live = player.getInventory().getItem(found.slot);
+                return !live.isNull() && identity(live)==expected
+                    && region.getBlock(cell).mNetworkId==destination
+                    && region.getBlock(target.at).mNetworkId==support;
+            };
             if (!selectActualHotbarSlot(player, found.slot)) {
                 telemetry::count(telemetry::Event::SelectedSlotMismatch);
-                continue;
+                return;
             }
-            if (!sendEquipmentBeforeNativeBuild(player, found.slot, *found.item)) {
+            if (!stillValid()) return;
+            if (!sendEquipmentBeforeNativeBuild(player, found.slot, player.getInventory().getItem(found.slot))) {
                 telemetry::count(telemetry::Event::EquipmentFailed);
-                continue;
+                return;
             }
             telemetry::count(telemetry::Event::EquipmentSent);
-            if (player.getSelectedItemSlot() != found.slot) {
-                telemetry::count(telemetry::Event::SelectedSlotMismatch);
-                continue;
-            }
-            if (target.requireNativeRotationSync) return;
+            if (!stillValid() || target.requireNativeRotationSync) return;
+            auto const projected = projection::queryProjection(player,cell);
+            if (!projected.block || projected.block->mNetworkId != expectedGhost) return;
+            target.block = projected.block;
         }
-        auto const result = placeBlock(player, target, found.slot, *found.item);
+        auto const result = placeBlock(player, target, found.slot, player.getInventory().getItem(found.slot));
         if (detail::isPlacementSent(result)) {
-            markPlaced(cell, now);
+            markSubmittedPlacement(target,now);
             if(result==detail::PlacementDispatchResult::NativeApplied
                 && region.getBlock(cell).mNetworkId==target.block->mNetworkId)
                 placementState().recordLocalPlacement(packBlockPos(cell),now,
@@ -2928,6 +3046,7 @@ AimPrepare prepareOrdinaryAimSelection(LocalPlayer& player, ProjectionTarget con
         }
     }
     if (!sameTarget) {
+        fast::easyFailure = 0;
         aim.observed = true;
         aim.targetCell = packBlockPos(target.cell);
         aim.targetRuntimeId = target.block->mNetworkId;
@@ -2940,7 +3059,12 @@ AimPrepare prepareOrdinaryAimSelection(LocalPlayer& player, ProjectionTarget con
         && state.autoPlacementSuppressed(packBlockPos(target.cell), now);
     if (suppressed || recentlyPlaced(target.cell, now)) return finish(AimPrepare::NotReady);
 
-    auto const found = findItemSlot(player, *target.block);
+    bool protectedMatch = false;
+    auto const found = findItemSlot(player, *target.block, &protectedMatch);
+    auto stop = [&](fast::Stop reason) {
+        fast::reportEasy(reason,now,aim.targetFirstSeenAt);
+        return finish(AimPrepare::TickConsumed);
+    };
     if (aim.userOwned) {
         // Honour the player's deliberate choice unless they themselves
         // selected the material this aim requires.
@@ -2950,7 +3074,31 @@ AimPrepare prepareOrdinaryAimSelection(LocalPlayer& player, ProjectionTarget con
         }
         aim.userOwned = false;
     }
-    if (found.slot < 0) return finish(AimPrepare::NotReady);
+    if (found.slot < 0) {
+        telemetry::count(telemetry::Event::NoMaterial);
+        return stop(protectedMatch ? fast::Stop::Locked : fast::Stop::Material);
+    }
+    // These families can never use a floating click. Check for a real
+    // support before selecting the hand or starting a backpack exchange.
+    auto const& name = target.block->getTypeName();
+    bool const door = isTwoBlockDoor(*target.block);
+    if (found.slot != player.getSelectedItemSlot()
+        && (name.ends_with("_stairs") || name.ends_with("_trapdoor") || name=="minecraft:trapdoor" || door)) {
+        auto& region = player.getDimensionBlockSource();
+        bool supported = false;
+        auto const* placing = stackBlock(*found.item);
+        for (uchar side = 0; side < (door ? 1 : 6); ++side) {
+            auto const pos = neighborOf(target.cell,side);
+            if (!region.getBlock(pos).isAir()
+                && detail::isValidPlacementSupport(region,pos,placing ? *placing : *target.block)) {
+                supported = true;
+                break;
+            }
+        }
+        if (!supported) return stop(fast::Stop::Support);
+        if (door && (serializedState(*target.block,"upper_block_bit")!="0"
+            || !region.getBlock(neighborOf(target.cell,1)).isAir())) return stop(fast::Stop::Prediction);
+    }
     // Some directional predictors inspect the actual hand. Only preflight
     // when a block-backed item can be predicted without selecting it first.
     if (found.slot!=player.getSelectedItemSlot() && stackBlock(*found.item)
@@ -2959,13 +3107,13 @@ AimPrepare prepareOrdinaryAimSelection(LocalPlayer& player, ProjectionTarget con
         ProjectionTarget probe{};
         if(!resolveOrientedPlacement(player,player.getDimensionBlockSource(),context,
             target.cell,*target.block,found.item->getAuxValue(),stackBlock(*found.item),probe))
-            return finish(AimPrepare::TickConsumed);
+            return stop(fast::Stop::Prediction);
     }
     auto selectFoundHotbar = [&](ItemFind const& hotbar) -> AimPrepare {
         if (player.getSelectedItemSlot() != hotbar.slot) {
             if (!selectActualHotbarSlot(player, hotbar.slot)) {
                 telemetry::count(telemetry::Event::SelectedSlotMismatch);
-                return finish(AimPrepare::NotReady);
+                return stop(fast::Stop::Equipment);
             }
             aim.selectedSlot = hotbar.slot;
             aim.selectedAux = hotbar.item->getAuxValue();
@@ -2986,7 +3134,7 @@ AimPrepare prepareOrdinaryAimSelection(LocalPlayer& player, ProjectionTarget con
         }
         auto& inventory = player.getInventory();
         int const hotbarSlot = chooseHotbarSwapTarget(player, /*preferRecentFreeSlot=*/true);
-        if(hotbarSlot<0)return finish(AimPrepare::TickConsumed);
+        if(hotbarSlot<0)return stop(fast::protectedSlots.load() ? fast::Stop::Locked : fast::Stop::Inventory);
         bool const nativeEnabled = detail::native_inventory_swap::nativeSwapEnabled(player);
         if (nativeEnabled) {
             // Native Legacy swap runs on the first eligible aim tick; its
@@ -3427,6 +3575,7 @@ void tickEasyPlaceImpl(
             if (prepared == AimPrepare::TickConsumed) return;
         } else {
             // Losing the crosshair target ends the current aim acquisition.
+            fast::easyFailure = 0;
             // A manual-slot override must not survive looking away and back;
             // a pending equipment announcement for an already selected stack
             // is kept until dispatch.
@@ -3639,8 +3788,7 @@ void tickEasyPlaceImpl(
         if (skipLocal()) continue;
         return;
     }
-    // Only ordinary Easy Place uses the round-8 aim pre-selection, its round-7
-    // full-bar exchange policy and the target-only exchange confirmation.
+    // Only ordinary Easy uses aim pre-selection and target-only swap confirmation.
     bool const ordinaryEasy = !manualPlacement && !multiPlacement;
     // Round 8: the player deliberately changed the held slot after LHolo had
     // preselected the material for this same aimed cell. Never override that
@@ -3849,7 +3997,8 @@ void tickEasyPlaceImpl(
     int const plannedItemIdAux = found.item->getIdAux();
     int const plannedItemId = found.item->getId();
     int const plannedCount = swapCount(*found.item);
-    auto const plannedNet = multiPlacement ? swapNetIdentity(*found.item) : std::pair{0,0};
+    auto const plannedNet = (multiPlacement || ordinaryEasy) ? swapNetIdentity(*found.item) : std::pair{0,0};
+    bool const plannedCustom = hasPlacementData(*found.item);
     auto& region = player->getDimensionBlockSource();
     ProjectionTarget placement;
     auto const* placing = stackBlock(*found.item);
@@ -3885,6 +4034,7 @@ void tickEasyPlaceImpl(
             return;
         }
         telemetry::count(telemetry::Event::PlanRejected);
+        if (ordinaryEasy) fast::reportEasy(fast::Stop::Prediction,now,placementState().aimSelection().targetFirstSeenAt);
         if(target->block->getTypeName().ends_with("_stairs"))
             telemetry::count(telemetry::Event::StairPlanRejected);
         if(detail::isVanillaConnectivityPlacementBlock(target->block->getTypeName()))
@@ -4016,6 +4166,7 @@ void tickEasyPlaceImpl(
         // pending rotated transaction must not use a server-side stale slot.
         if (!sendEquipmentBeforeNativeBuild(*player,found.slot,*found.item)) {
             telemetry::count(telemetry::Event::EquipmentFailed);
+            if (ordinaryEasy) fast::reportEasy(fast::Stop::Equipment,now,placementState().aimSelection().targetFirstSeenAt);
             return;
         }
         telemetry::count(telemetry::Event::EquipmentSent);
@@ -4052,10 +4203,12 @@ void tickEasyPlaceImpl(
         // Only admission moves earlier. A queued action still needs genuine
         // orientation proof and, on interactive supports, a prior sneak input.
         if (!nativeCandidate && deferLegacySlot && !nativeExchangeThisAction && !explicitTail
-            && !(multiPlacement && sentInTick == 0
+            && !((multiPlacement || (ordinaryEasy && !plannedCustom)) && sentInTick == 0
                 && placementState().placementSessionEpoch() == burstSession
                 && placementState().manualInputEpoch() == burstInput
                 && &player->getLevel() == burstLevel && player->getDimensionId() == burstDimension
+                && region.getBlock(placement.at).mNetworkId == plannedSupportId
+                && !detail::rotationPlacementBusy(*player) && !detail::nativeBuildBusy(*player)
                 && currentInputPlan(
                 *player, placement, player->getInventory().getItem(found.slot)))) {
             telemetry::count(telemetry::Event::LegacySlotDeferred);
@@ -4088,11 +4241,19 @@ void tickEasyPlaceImpl(
         ItemFind const verified = findItemSlot(*player, *target->block);
         if (verified.slot != found.slot || !verified.item
             || verified.item->getAuxValue() != plannedAux
+            || verified.item->getId() != plannedItemId
+            || stackBlock(*verified.item) != placing
+            || (notifyEquipment && (swapCount(*verified.item) != plannedCount
+                || swapNetIdentity(*verified.item) != plannedNet
+                || hasPlacementData(*verified.item) != plannedCustom))
             || player->getSelectedItemSlot() != found.slot) {
             telemetry::count(telemetry::Event::AimStackStale);
             placementState().clearAimSelection();
             return;
         }
+        if (region.getBlock(placement.at).mNetworkId != plannedSupportId
+            || detail::rotationPlacementBusy(*player) || detail::nativeBuildBusy(*player)) return;
+        found = verified;
     }
 
     // Planning and equipment notification may invoke other inventory owners.
@@ -4170,7 +4331,8 @@ void tickEasyPlaceImpl(
         // the held stack. A net/block runtime ID the engine reassigned is
         // adopted; requiring it unchanged rejected legitimate exchanges.
         auto const& liveCell = region.getBlock(placement.cell);
-        bool const addingFace = !liveCell.isAir() && canAddGlowLichenFace(liveCell, *placement.block);
+        bool const addingFace = !liveCell.isAir() && (canAddGlowLichenFace(liveCell, *placement.block)
+            || (placement.at==placement.cell && slabMergeFace(liveCell,*placement.block)==placement.face));
         if (addingFace) liveGhost = projection::queryProjection(*player, placement.cell);
         if (!liveGhost.block || (!addingFace && (!liveGhost.missing || !liveCell.isAir()))
             || liveGhost.block->mNetworkId != plannedGhostId
@@ -4261,7 +4423,8 @@ void tickEasyPlaceImpl(
     // Queued rotations will mark the cell only in the actual native
     // forwarding hook; the pending manual press remains open meanwhile.
     if (!detail::isPlacementSent(submit)) return;
-    markPlaced(placement.cell, now);
+    if (ordinaryEasy) fast::easyFailure = 0;
+    markSubmittedPlacement(placement,now);
     // Reentrant native callbacks can change the world/owner before return.
     // Do not use the resulting local prediction unless the result was genuinely
     // successful AND the exact projected block is still present in this world.

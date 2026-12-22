@@ -108,10 +108,12 @@ inline void runDeliveryChecks(Player& player) {
     DeliveryModel fullBar(player);tickRangePlaceImpl(player,makePlacementContext({}, {}, 4));
     check(swapSent.size()==1&&swapSent[0].actions.size()==2,"full-hotbar actual NormalTransaction contains two actions");
     auto const& actions=swapSent[0].actions;
-    check(actions[0].slot==20&&actions[1].slot==3,"full hotbar swap targets selected slot only");
+    check(actions[0].slot==20&&actions[1].slot==0,"range keeps selected slot and replaces a duplicate");
     check(actions[0].before.key==1&&actions[0].after.key==2&&actions[1].before.key==2&&actions[1].after.key==1,"actual swap payload preserves both item identities and counts");
     check(fullBar.swap(swapSent[0]),"strict full-hotbar model applies atomically");
-    check(fullBar.server.inventory.items[20].key==2&&fullBar.server.inventory.items[20].count==32&&fullBar.server.inventory.items[3].count==64,"strict model preserves displaced hotbar stack");
+    check(fullBar.server.inventory.items[20].key==2&&fullBar.server.inventory.items[20].count==32
+        &&fullBar.server.inventory.items[0].count==64&&fullBar.server.inventory.items[3].count==32,
+        "strict model preserves displaced and selected hotbar stacks");
 
     // A server-side inventory change refuses the before-image; no success is
     // inferred from the sender call or from a stale local stack.

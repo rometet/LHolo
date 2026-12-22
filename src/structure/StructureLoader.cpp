@@ -1240,8 +1240,10 @@ void renderHud() {
         }
         // Record our rect + corner so the material HUD (drawn right after) can
         // account for an optional placement hint.
-        if (place::isEasyMultiMode() && !place::fast::legacy()) {
-            if (auto reason=place::fast::failureAt(GetTickCount64())) {
+        bool const easy = place::placementMode() == place::PlacementMode::Easy;
+        if (easy || (place::isEasyMultiMode() && !place::fast::legacy())) {
+            auto const now = GetTickCount64();
+            if (auto reason = easy ? place::fast::easyFailureAt(now) : place::fast::failureAt(now)) {
                 using S=place::fast::Stop;
                 using K=i18n::TextKey;
                 auto const key=[&] {

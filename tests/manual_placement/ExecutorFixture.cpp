@@ -5,6 +5,7 @@
 // These doubles supply query/planner/packet results, never native/server success.
 #include "place/PlacementState.h"
 #include "place/HotbarPolicy.h"
+#include "place/PlacementFeedback.h"
 #include "place/NativeBuildPolicy.h"
 #include "place/PlacementSupportPolicy.h"
 #include "place/NativeBuildRouting.h"
@@ -674,6 +675,9 @@ std::optional<uchar> deterministicSupportDirection(Block const& b) {
     return detail::deterministicSupportFace(b.name,facing,serializedState(b,"torch_facing_direction"));
 }
 bool slabTrialEnabled() { return false; }
+bool singleForDouble(Block const& single,Block const& full) {
+    return single.isSlabBlock() && !single.doubleSlab && full.doubleSlab && single.material==full.material;
+}
 bool slabPair(Block const& single,Block const& full,ItemStack const& held) {
     return single.isSlabBlock() && !single.doubleSlab && full.doubleSlab
         && single.material==full.material && held.key==full.material;
@@ -917,6 +921,52 @@ int main() {
         Block half=stone;half.name="minecraft:stone_slab";half.states["top_slot_bit"]="0";
         ItemStack stack{};stack.key=1;stack.count=2;
         check(verifiedBottomSlab(half,full,stack),"legal lower intermediate");
+        reset(player);
+        placementState().setPlacementMode(PlacementMode::Easy);
+        player.region.cells[{0,-1,0}]=stone;
+        ProjectionTarget plan{};
+        auto resolveSlab=[&] {
+            return resolveOrientedPlacementActual(player,player.region,makePlacementContext({.5f,2,.5f},{0,-1,0},5),
+                {},full,0,&half,plan);
+        };
+        check(resolveSlab() && plan.at!=plan.cell,"double slab starts with a single slab on real support");
+        placementState().observePlacementTick(20);
+        markSubmittedPlacement(plan,fixtureTime);
+        player.region.cells[{}]=half;
+        projection::candidates={{0,0,0,&full,false}};
+        auto aimHalf=[&]{return findProjectionTargetActual(player,{.5f,2.5f,.5f},{0,-1,0},5,1);};
+        check(!aimHalf(),"same tick cannot submit two slab clicks");
+        placementState().observePlacementTick(21);
+        fixtureTime+=50;
+        player.region.cells[{}].material=2;
+        check(!aimHalf() && recentlyPlaced({},fixtureTime),"wrong half keeps first click locked");
+        player.region.cells[{}]=half;
+        Block changed=full;
+        ++changed.mNetworkId;
+        projection::candidates={{0,0,0,&changed,false}};
+        check(!aimHalf() && recentlyPlaced({},fixtureTime),"different projection cannot unlock first click");
+        projection::candidates={{0,0,0,&full,false}};
+        auto aimedSlab=aimHalf();
+        check(aimedSlab && aimedSlab->cell==BlockPos{} && aimedSlab->block==&full,
+              "ray selects an occupied half despite non-missing correction");
+        check(resolveSlab() && plan.at==plan.cell && plan.face==1 && plan.clickPos.y==.5f,
+              "second slab uses exposed upper face");
+        stack.mBlock=&half;
+        player.inventory.items[0]=stack;
+        check(detail::isPlacementSent(placeBlock(player,plan,0,stack)),"second slab dispatched");
+        markSubmittedPlacement(plan,fixtureTime);
+        placementState().observePlacementTick(22);
+        fixtureTime+=50;
+        check(!aimHalf() && recentlyPlaced({},fixtureTime),"unconfirmed merge cannot submit a third click");
+        player.region.cells[{}].states["top_slot_bit"]="1";
+        check(placeBlock(player,plan,0,stack)==detail::PlacementDispatchResult::Rejected,
+              "stale slab face cannot dispatch");
+        check(resolveSlab() && plan.face==0,"upper half merges on its underside");
+        player.region.cells[{}].material=2;
+        check(!resolveSlab(),"wrong slab material cannot merge");
+        player.region.cells[{}]=full;
+        check(!resolveSlab(),"completed double slab stops");
+        reset(player);
         half.states["minecraft:vertical_half"]="top";
         check(!verifiedBottomSlab(half,full,stack),"contradictory half");
         half.states["minecraft:vertical_half"]="bottom";half.material=2;
@@ -1025,6 +1075,35 @@ int main() {
             check(!coveragePrediction(player,plan,held),"changed half or axis blocks fresh dispatch");
         }
         reset(player);
+    }
+    for (auto name : {"minecraft:spruce_leaves", "minecraft:azalea_leaves_flowered"}) {
+        reset(player);
+        placementState().setPlacementMode(PlacementMode::Easy);
+        Block ghost=stone;
+        ghost.name=name;
+        ghost.states={{"persistent_bit","1"},{"update_bit","1"}};
+        Block predicted=ghost;
+        predicted.mNetworkId=301;
+        predicted.states={{"persistent_bit","0"},{"update_bit","0"}};
+        check(placementPredictionMatches(predicted,ghost) && coverageMatches(ghost,predicted),
+              "leaf decay flags are not required for placement or confirmation");
+        auto& held=player.inventory.items[2];
+        held={55,4,8};
+        held.itemName=name;
+        held.mBlock=&predicted;
+        check(findItemSlot(player,ghost).slot==2 && findItemSlot(snapshotInventory(player),ghost).slot==2,
+              "leaf species selects inventory material independently of decay flags");
+        player.region.cells[{0,-1,0}]=stone;
+        ProjectionTarget plan{};
+        check(resolveOrientedPlacementActual(player,player.region,makePlacementContext({}, {},5),
+              {},ghost,4,&predicted,plan),"easy placement accepts leaf update differences");
+        predicted.states["variant"]="other";
+        check(!placementPredictionMatches(predicted,ghost) && !coverageMatches(ghost,predicted),
+              "unknown leaf states remain strict");
+        predicted=ghost;
+        predicted.name=held.itemName="minecraft:oak_leaves";
+        check(!placementPredictionMatches(predicted,ghost) && findItemSlot(player,ghost).slot<0,
+              "leaf species must match");
     }
     // The planner must reject even a permissive predictor when the real
     // clicked face cannot produce the requested axis or signed direction.

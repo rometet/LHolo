@@ -1,8 +1,8 @@
 # Third-party notices
 
-## 26.60 client rc.9
+## 26.60 client rc.10
 
-The rc.9 client retains the rc.8 dependency declarations. The accompanying
+The rc.10 client retains the rc.9 dependency declarations. The accompanying
 `third-party-sources-26.60-reviewed.zip` has SHA-256
 `263fdee1ac799ec3e3f1454998942b0863bdae696dbdf52688cacc0daf3eb1c8`.
 See the licenses directory for the individual notices.

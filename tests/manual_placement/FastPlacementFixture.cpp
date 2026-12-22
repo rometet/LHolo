@@ -66,7 +66,8 @@ struct Item {
     int generation{};
     bool mUserData{};
     bool isNull() const{return !count;}
-    int getIdAux() const{return int(b.mNetworkId);}
+    int combinedId{};
+    int getIdAux() const{return combinedId ? combinedId : int(b.mNetworkId);}
     int getAuxValue() const{return 0;}
 };
 struct Region {
@@ -210,6 +211,7 @@ std::string serializedState(Block const& b,char const* key){
 bool coverageConnection(std::string_view){return false;}
 bool coverageMatches(Block const&,Block const&){return false;}
 bool isDoubleSlab(Block const& b){return b.name=="minecraft:double_stone_slab";}
+bool singleForDouble(Block const& a,Block const& b){return a.name==slab.name && isDoubleSlab(b);}
 bool slabPair(Block const& a,Block const& b,Item const& i){
     return a.name==slab.name && isDoubleSlab(b) && i.b.name==a.name;
 }
@@ -291,7 +293,7 @@ NativeBuildResult nativeBuildFromHit(LocalPlayer& p,NativeBuildRequest const&,Hi
     CHECK(!live.isAir() && (merge || live.name==grass.name || p.world.getBlock(a).isAir()));
     if (++p.uses==p.rejectAt) return {};
     auto& item=p.slots[p.selected];
-    CHECK(item.count>0 && (merge || p.world.ghost[a].name==item.b.name));
+    CHECK(item.count>0 && (merge || p.world.ghost[a].name==item.b.name || singleForDouble(item.b,p.world.ghost[a])));
     p.supports.push_back(h.mBlock); p.targets.push_back(a);
     p.materials.push_back(item.b.mNetworkId);
     if (!p.missingPlace) ++fastSend->places;
@@ -363,6 +365,17 @@ struct Scene {
 };
 #include "FastPreparationChecks.h"
 void checkParity(){
+    {
+        Scene a;
+        Block alternate=stone;
+        alternate.mNetworkId=220;
+        a.p.slots[0]={alternate,64};
+        a.p.slots[0].combinedId=1;
+        a.p.slots[3]={stone,2};
+        a.p.world.ghost.erase({6,0,0});
+        a.start();
+        CHECK(a.p.uses==1 && a.p.selected==3 && a.p.slots[0].count==64 && a.p.slots[3].count==1);
+    }
     for(unsigned face=0;face<6;++face) {
         Scene a;
         Block rod{20+face,"minecraft:end_rod"};
@@ -535,6 +548,14 @@ void checkParity(){
           [](LocalPlayer&){CHECK(false);return false;}));CHECK(!p.uses); }
     { Scene a;a.p.world.blocks[{7,0,0}]=grass;a.start();
       CHECK(a.p.uses==6 && a.p.targets[0]==a.p.supports[0]); }
+    for (auto dir:{Vec3{0,-1,0},Vec3{0,1,0}}) {
+        Scene a(dir);BlockPos at{0,int(dir.y*7),0};
+        a.p.world.ghost[at]=full;
+        a.p.slots[0]={slab,2};a.start();
+        CHECK(a.p.uses==1 && singleForDouble(a.p.world.getBlock(at),full) && a.p.slots[0].count==1);
+        ++a.p.tick;runFastPlacement(a.p);
+        CHECK(a.p.uses==2 && a.p.world.getBlock(at).mNetworkId==8 && !a.p.slots[0].count);
+    }
     for (auto dir:{Vec3{0,-1,0},Vec3{0,1,0}}) {
         Scene a(dir);BlockPos at{0,int(dir.y*4),0};
         a.p.world.blocks[at]=dir.y<0?slab:upper;a.p.world.ghost[at]=full;a.p.world.ghost.erase(neighborOf(at,dir.y<0?1:0));

@@ -1330,6 +1330,18 @@ void testLayoutRules() {
 
     // Praxis appearance contract: preserve native RGB/AO, multiply native
     // alpha, and leave alpha zero transparent.
+    constexpr auto spruce = 0x00619961U;
+    LHOLO_CHECK(applySpruceLeafTintAbgr(0xFFAB3323U) == 0xFF619961U);
+    LHOLO_CHECK(applySpruceLeafTintAbgr(0x80FF0080U) == 0x80619961U);
+    LHOLO_CHECK(applySpruceLeafTintAbgr(0xFF000000U) == 0xFF619961U);
+    LHOLO_CHECK(applySpruceLeafTintAbgr(0x00619961U) == spruce);
+    LHOLO_CHECK(applySpruceLeafTintAbgr(0x80314D31U) == 0x80314D31U);
+    LHOLO_CHECK(applySpruceLeafTintAbgr(0x80808080U) == 0x80314D31U);
+    LHOLO_CHECK(applyFoliageTintAbgr(0x80619961U, spruce, spruce) == 0x80619961U);
+    LHOLO_CHECK(applyFoliageTintAbgr(0x80808080U, spruce, spruce) == 0x80314D31U);
+    LHOLO_CHECK(applyFoliageTintAbgr(0x80000000U, 0, spruce) == 0x80619961U);
+    LHOLO_CHECK(applyFoliageTintAbgr(0x80FFFFFFU, 0xFFFFFFFFU, spruce) == 0x80619961U);
+    LHOLO_CHECK(applyFoliageTintAbgr(0x80000000U, spruce, 0) == 0x80000000U);
     LHOLO_CHECK(applyGhostAppearanceAbgr(0xFF563412U, 0.5f) == 0x7F563412U);
     LHOLO_CHECK(applyGhostAppearanceAbgr(0x80563412U, 0.5f) == 0x40563412U);
     LHOLO_CHECK(applyGhostAppearanceAbgr(0x00563412U, 0.5f) == 0x00563412U);
@@ -3211,6 +3223,16 @@ void testBlockPlacementRules() {
     LHOLO_CHECK(materialKey("minecraft:powered_repeater") == "item:minecraft:repeater");
     LHOLO_CHECK(materialKey("minecraft:flowing_water") == "minecraft:water");
     LHOLO_CHECK(materialKey("minecraft:moving_block").empty());
+    for (auto id : {"minecraft:cake","minecraft:trapped_chest","minecraft:birch_log",
+                    "minecraft:white_wool_stairs","minecraft:diorite_wall","minecraft:spruce_leaves"}) {
+        LHOLO_CHECK(materialKey(id) == std::string{"item:"} + id);
+    }
+    LHOLO_CHECK(materialKey("minecraft:trapped_chest") != materialKey("minecraft:chest"));
+    LHOLO_CHECK(materialKey("minecraft:spruce_double_slab") == materialKey("minecraft:spruce_slab"));
+    LHOLO_CHECK(materialKey("minecraft:spruce_double_slab") != materialKey("minecraft:oak_slab"));
+    LHOLO_CHECK(materialKey("minecraft:white_wool_double_slab") == "item:minecraft:white_wool_slab");
+    LHOLO_CHECK(materialKey("minecraft:double_stone_block_slab2") == "item:minecraft:stone_block_slab2");
+    LHOLO_CHECK(materialKey("custom:oak_double_slab") == "item:custom:oak_double_slab");
 }
 
 void testJavaTextComponents() {
@@ -3502,6 +3524,33 @@ void testUnifiedMaterialLedger() {
         MaterialUnits full{};
         for(auto value:cells)addUnits(full,observedUnits(4,value,false));
         LHOLO_CHECK(ledger==full);
+    }
+    MaterialRequirement slab{.itemId=lholo::block::slabItemName("minecraft:spruce_double_slab"),
+        .count=2,.progressKnown=true};
+    auto slabs=computeGrabBudget({slab},{},true);
+    LHOLO_CHECK(grabAmountForSlot(slabs,"minecraft:spruce_slab",64)==2);
+    LHOLO_CHECK(grabAmountForSlot(slabs,"minecraft:oak_slab",64)==0);
+    LHOLO_CHECK(computeGrabBudget({slab},{{"minecraft:spruce_slab",1}},true).at(slab.itemId)==1);
+    slab.placed=1;
+    LHOLO_CHECK(computeGrabBudget({slab},{},true).at(slab.itemId)==1);
+    LHOLO_CHECK(computeGrabBudget({slab},{{"minecraft:spruce_slab",1}},true).empty());
+    slab.placed=2;
+    LHOLO_CHECK(computeGrabBudget({slab},{},true).empty());
+    {
+        MaterialRequirement cake{.itemId="minecraft:cake",.count=2,.stackSize=1};
+        MaterialRequirement trapped{.itemId="minecraft:trapped_chest",.count=3};
+        MaterialRequirement leaves{.itemId="minecraft:spruce_leaves",.count=5};
+        std::map<std::string,int> stock{{cake.itemId,1},{trapped.itemId,2},
+            {"minecraft:chest",64},{leaves.itemId,5}};
+        LHOLO_CHECK(availableMaterialCount(cake,stock,true)==1);
+        LHOLO_CHECK(availableMaterialCount(trapped,stock,true)==2);
+        auto remaining=computeGrabBudget({cake,trapped,leaves},stock,true);
+        LHOLO_CHECK(remaining.size()==2 && remaining.at(cake.itemId)==1 && remaining.at(trapped.itemId)==1);
+        auto moves=planGrabBatch(remaining,{{0,"minecraft:chest",64},{1,cake.itemId,1,1},
+            {2,trapped.itemId,64},{3,leaves.itemId,64}},{5,6,7});
+        LHOLO_CHECK(moves.size()==2 && moves[0].sourceSlot==1 && moves[0].amount==1
+            && moves[1].sourceSlot==2 && moves[1].amount==1);
+        LHOLO_CHECK(computeGrabBudget({cake,trapped,leaves},stock,false).empty());
     }
     MaterialRequirement stone{.displayName="Stone",.typeName="minecraft:stone",
         .itemId="minecraft:stone",.count=100,.key="item:minecraft:stone",

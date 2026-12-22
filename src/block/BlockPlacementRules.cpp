@@ -16,7 +16,7 @@ bool hasUsableItem(ItemStackBase const& item) {
 }
 
 ItemStack makePlacementItem(Block const& block) {
-    std::string const blockName{placeableBaseName(block.getTypeName())};
+    auto const blockName = slabItemName(placeableBaseName(block.getTypeName()));
     auto const itemName = placementItemName(blockName);
     std::string_view const name = itemName.empty() ? std::string_view{blockName} : itemName;
     // 26.40 removed the ItemStack(name, count, aux, tag) constructor; the
@@ -31,7 +31,8 @@ ItemStack makeManualPlacementItem(Block const& block) {
     // Runtime-name/item aliases still use their neutral, explicit mapping.
     // For ordinary blocks, native conversion preserves true material aux and
     // resolves wall-mounted forms. Reinit copies no world block-state data.
-    if (placeableBaseName(name) == name && placementItemName(name).empty()) {
+    if (placeableBaseName(name) == name && placementItemName(name).empty()
+        && !isVanillaDoubleSlab(name)) {
         ItemStack gameItem{ItemStack::EMPTY_ITEM()};
         gameItem.reinit(block, 1);
         if (hasUsableItem(gameItem)) return gameItem;
