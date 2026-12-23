@@ -54,7 +54,9 @@ struct FastAdapter {
             natural->passThrough=true;
             return std::optional<FastTarget>{};
         }
-        auto target=fastPick(p,eye,reach,reason,initial,session.first,true);
+        bool const follow=natural && !natural->freshPress && session.first.has_value()
+            && (GetAsyncKeyState(VK_RBUTTON)&0x8000)!=0;
+        auto target=fastPick(p,eye,reach,reason,initial,session.first,true,follow);
         if (target && natural) natural->claimed=true;
         if (!target && natural) {
             // Off-projection admission is decided by routeFast's shared target
@@ -69,10 +71,11 @@ struct FastAdapter {
     }
 
     int destination() {
-        if (!fast::locked(selected) && p.getInventory().getItem(selected).isNull()) return selected;
         auto& inventory=p.getInventory();
-        for(int i=0;i<9;++i)
-            if(!fast::locked(i) && inventory.getItem(i).isNull()) return i;
+        int const empty=fast::emptySlot(selected,[&](int i){return inventory.getItem(i).isNull();});
+        if (empty>=0) return empty;
+        auto const history=placementState().materialHistory();
+        auto const now=GetTickCount64();
         return fast::replacementSlot(selected,[&](int i){
             auto const& item=inventory.getItem(i);
             return stackBlock(item) && !isNonBuildingHotbarItem(item) && !item.mUserData;
@@ -88,7 +91,9 @@ struct FastAdapter {
         },[&](int i){
             // Share use history with ordinary Easy. A sequence number breaks
             // ties between rapid placements in the same clock interval.
-            return std::pair{placementState().hotbarSlotUsedAt(i),session.lastUsed[i]};
+            auto const& stack=inventory.getItem(i);
+            return std::tuple{history.recurring(stack.getIdAux(),now),placementState().hotbarSlotUsedAt(i),
+                session.lastUsed[i],swapCount(stack)};
         });
     }
 
@@ -133,22 +138,21 @@ struct FastAdapter {
             bool const tested=reason==Stop::Prediction;
             // Prefer the largest stack within each tier. Reuse the prediction
             // only when a larger stack is the same block and variant.
-            slot=-1;
-            for (int i=0;i<36;++i) {
-                if (i==9 && slot>=0) break;
-                if (i==selected || !usable(i)) continue;
-                auto const& candidate=p.getInventory().getItem(i);
-                if (tested && candidate.getIdAux()==hand.getIdAux()
-                    && swapBlockId(candidate)==swapBlockId(hand)) continue;
-                if (slot>=0) {
-                    auto const& best=p.getInventory().getItem(slot);
-                    if (!fast::preferStack(swapCount(candidate),swapCount(best))) continue;
-                    if (candidate.getIdAux()==best.getIdAux() && swapBlockId(candidate)==swapBlockId(best)) {
-                        slot=i;continue;
-                    }
-                }
-                if (compatible(i)) slot=i;
-            }
+            auto tier=[&](int begin,int end) {
+                return fast::bestInTier(begin,end,selected,
+                    [&](int i){return swapCount(p.getInventory().getItem(i));},
+                    [&](int i,int best) {
+                        if (!usable(i)) return false;
+                        auto const& candidate=p.getInventory().getItem(i);
+                        auto same=[&](auto const& other) {
+                            return candidate.getIdAux()==other.getIdAux() && swapBlockId(candidate)==swapBlockId(other);
+                        };
+                        if (tested && same(hand)) return false;
+                        return (best>=0 && same(p.getInventory().getItem(best))) || compatible(i);
+                    });
+            };
+            slot=tier(0,9);
+            if (slot<0) slot=tier(9,36);
             if (slot<0) {
                 if (protectedMatch && reason==Stop::Material) reason=Stop::Locked;
                 return false;
@@ -163,7 +167,8 @@ struct FastAdapter {
                 // with the same empty cell, support, item and legal prediction.
                 if (!pending.unspent || slot!=pending.slot || selected!=slot
                     || session.tick<=pending.tick || session.tick-pending.tick<2
-                    || fast::slotUpdates[slot].load()==pending.revision
+                    || (fast::slotUpdates[slot].load()==pending.revision
+                        && fast::inventorySync.load()==pending.fullRevision)
                     || !session.retried.insert(t.key).second) return false;
                 if (session.tick-pending.tick>=4) {
                     session.slowTick=session.tick;
@@ -303,7 +308,7 @@ struct FastAdapter {
                     && p.getPlayerGameType()==GameType::Survival && observed==before
                     && region.getBlock(t.plan.cell).isAir();
                 session.uncertain[t.key]={observed.count ? observed : before,selected,
-                    fast::slotUpdates[selected].load(),session.tick,unspent};
+                    fast::slotUpdates[selected].load(),session.tick,unspent,fast::inventorySync.load()};
             }
             return Result::NoProgress;
         }
@@ -311,7 +316,9 @@ struct FastAdapter {
         if (t.second) placementState().recordLocalPlacement(packBlockPos(t.companion),GetTickCount64(),session.tick);
         ++completed;
         session.lastUsed[selected]=++session.useSequence;
-        placementState().noteHotbarSlotUsed(selected,GetTickCount64());
+        auto const now=GetTickCount64();
+        placementState().noteHotbarSlotUsed(selected,now);
+        placementState().recordMaterialUse(before.item,now);
         telemetry::count(telemetry::Event::NativeLocalConfirm);
         auto const& after=p.getInventory().getItem(selected);
         int expected=request.itemCount-(p.getPlayerGameType()==GameType::Survival);

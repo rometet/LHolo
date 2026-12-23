@@ -85,7 +85,8 @@ constexpr std::array<HotkeyDefinition, input::kHotkeyCount> kHotkeyDefinitions{{
     {HotkeyId::OpenMaterials, i18n::TextKey::HotkeyOpenMaterials},
     {HotkeyId::ToggleEasyPlace, i18n::TextKey::HotkeyToggleEasyPlace},
     {HotkeyId::ToggleRangePlace, i18n::TextKey::HotkeyToggleRangePlace},
-    {HotkeyId::ToggleEasyPlaceMulti, i18n::TextKey::HotkeyToggleEasyPlaceMulti}
+    {HotkeyId::ToggleEasyPlaceMulti, i18n::TextKey::HotkeyToggleEasyPlaceMulti},
+    {HotkeyId::Radial, i18n::TextKey::HotkeyRadial}
 }};
 
 } // namespace
@@ -211,6 +212,7 @@ MenuModel buildStructureMenuModel(float effectiveUiScale) {
     model.placementModesRevision = placementModes.revision;
     model.experimentalConsent = structure::experimentalConsentGiven();
     model.clientOnlyGrabEnabled=structure::detail::clientOnlyGrabEnabled();
+    model.radialActions = uiState().radialLayout();
     model.clientOnlyGrabModifiers=structure::detail::clientOnlyGrabModifiers();
     model.materialHudEnabled = structure::materialHudEnabled();
     model.materialHudPosition = std::clamp(structure::materialHudPosition(), 0, 3);
@@ -303,7 +305,8 @@ MenuModel buildStructureMenuModel(float effectiveUiScale) {
         input::hotkeyIndex(input::HotkeyId::OpenPlaced),
         input::hotkeyIndex(input::HotkeyId::OpenFiles),
         input::hotkeyIndex(input::HotkeyId::OpenVerification),
-        input::hotkeyIndex(input::HotkeyId::OpenMaterials)
+        input::hotkeyIndex(input::HotkeyId::OpenMaterials),
+        input::hotkeyIndex(input::HotkeyId::Radial)
     };
     static_assert(kHotkeyDisplayOrder.size() == input::kHotkeyCount,
         "every hotkey slot needs exactly one display row");
@@ -381,6 +384,7 @@ void applyStructureMenuModel(MenuModel const& model, float effectiveUiScale) {
         projection::setMissingSeeThrough(model.missingSeeThrough);
         changed = true;
     }
+    changed = uiState().setRadialLayout(model.radialActions) || changed;
     if (structure::detail::clientOnlyGrabEnabled()!=model.clientOnlyGrabEnabled) {
         structure::detail::setClientOnlyGrabEnabled(model.clientOnlyGrabEnabled);
         changed=true;

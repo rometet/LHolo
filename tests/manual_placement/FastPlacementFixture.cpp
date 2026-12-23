@@ -160,6 +160,9 @@ struct State {
     bool pendingInventorySwap(){return pending;}
     bool autoPlacementSuppressed(int64_t,int){return false;}
     bool rollbackCooldown{};
+    fast::MaterialHistory history{};
+    auto materialHistory() const { return history; }
+    void recordMaterialUse(int item,fast::U64 now){history.record(item,now);}
     std::array<fast::U64,9> recent{};
     void noteHotbarSlotUsed(int i,fast::U64 now){recent.at(i)=now;}
     fast::U64 hotbarSlotUsedAt(int i){return recent.at(i);}
@@ -365,6 +368,42 @@ struct Scene {
 };
 #include "FastPreparationChecks.h"
 void checkParity(){
+    // Replay the same full-bar sweep with and without preceding alternating
+    // material history. Only slot 3 is a one-off building material.
+    for (bool remember : {false,true}) {
+        Scene a;
+        fast::protectedSlots=0x1f0;
+        a.p.slots[0]={fence,12}; a.p.slots[1]={glass,12};
+        a.p.slots[2]={pane,12}; a.p.slots[3]={chest,12};
+        a.p.slots[9]={stone,12};
+        for (int i : {1,2,1,2,3,0}) {
+            if (remember) state.recordMaterialUse(a.p.slots[i].getIdAux(),0);
+            state.noteHotbarSlotUsed(i,i+1);
+        }
+        a.p.world.ghost[{6,0,0}]=glass;
+        a.p.world.ghost[{5,0,0}]=pane;
+        a.p.world.ghost.erase({4,0,0});
+        a.start();
+        std::printf("full bar history=%d uses=%d swaps=%d\n",int(remember),a.p.uses,a.p.swaps);
+        CHECK(a.p.uses==3 && (remember ? a.p.swaps==1 : a.p.swaps>1));
+        fast::protectedSlots=0;
+    }
+    for (bool fresh : {false,true}) {
+        Scene a;
+        a.p.world.ghost.erase({6,0,0});
+        a.start();
+        CHECK(a.p.uses==1);
+        auto const old=ll::service::client.latest;
+        a.p.eye.z=1.5f;
+        a.p.world.blocks[{8,0,1}]=stone;
+        a.p.world.ghost[{7,0,1}]=stone;
+        ++a.p.tick;
+        fast::NaturalUse moved{old.mBlock,old.mFacing,false,[&]{++a.originals;return true;}};
+        moved.freshPress=fresh;
+        runFastPlacement(a.p,&moved);
+        CHECK(a.originals==1 && moved.rebuilt==!fresh && a.p.uses==(fresh?1:2));
+        CHECK(a.p.world.getBlock({7,0,1}).isAir()==fresh);
+    }
     {
         Scene a;
         Block alternate=stone;
@@ -447,7 +486,13 @@ void checkParity(){
     { Scene a;state.rollbackCooldown=true;a.start();CHECK(!a.p.uses);
       state.rollbackCooldown=false;runFastPlacement(a.p);CHECK(a.p.uses==6); }
     { Scene a;a.p.rollbackAt=1;a.start();++a.p.tick;runFastPlacement(a.p);CHECK(a.p.uses==1);
-      ++fast::inventorySync;runFastPlacement(a.p);CHECK(a.p.uses==7); }
+      // A full inventory refresh alone cannot replay a spent stack.
+      ++fast::inventorySync;runFastPlacement(a.p);CHECK(a.p.uses==1);
+      ++a.p.slots[0].count; ++a.p.tick;runFastPlacement(a.p);CHECK(a.p.uses==7); }
+    { Scene a;a.p.rollbackAt=a.p.badCount=1;a.start();
+      ++fast::inventorySync;++a.p.tick;runFastPlacement(a.p);CHECK(a.p.uses==1);
+      a.p.rollbackAt=a.p.badCount=2;++a.p.tick;runFastPlacement(a.p);CHECK(a.p.uses==2);
+      ++fast::inventorySync;a.p.tick+=5;runFastPlacement(a.p);CHECK(a.p.uses==2); }
     { Scene a;
       for (int i=0;i<9;++i) a.p.slots[i]={stone,12};
       a.p.slots[12]={glass,6};a.p.slots[13]={pane,6};

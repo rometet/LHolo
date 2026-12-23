@@ -265,6 +265,22 @@ bool loadSettingsFile(std::filesystem::path const& path, Settings& out) {
     // Additive field: an older v14 file simply has no binding here, and the
     // default (unassigned) preserves its previous input behavior. Never infer
     // this key or the EasyMulti mode from the legacy burst/depth values.
+    auto const readBinding = [&](char const* key, int maxValue) {
+        auto const value = json.find(key);
+        if (value == json.end() || !value->is_number_integer() || *value < 0 || *value > maxValue) return 0;
+        return value->get<int>();
+    };
+    parsed.radialHotkey = readBinding("radialHotkey",255);
+    parsed.radialHotkeyModifiers = readBinding("radialHotkeyModifiers",7);
+    parsed.radialActions = input::defaultRadial;
+    if (auto it = json.find("radialActions"); it != json.end() && it->is_array()
+        && it->size() == parsed.radialActions.size()) {
+        for (std::size_t i = 0; i < parsed.radialActions.size(); ++i) {
+            auto const& item = (*it)[i];
+            if (item.is_number_integer() && item >= 0 && item < static_cast<int>(input::RadialAction::Count))
+                parsed.radialActions[i] = item.get<int>();
+        }
+    }
     parsed.toggleEasyPlaceMultiHotkey = json.value(
         "toggleEasyPlaceMultiHotkey", parsed.toggleEasyPlaceMultiHotkey);
     parsed.toggleEasyPlaceMultiHotkeyModifiers = json.value(
@@ -427,6 +443,9 @@ void saveSettingsFile(std::filesystem::path const& path, Settings const& setting
         {"toggleEasyPlaceHotkeyModifiers", settings.toggleEasyPlaceHotkeyModifiers},
         {"toggleRangePlaceHotkey", settings.toggleRangePlaceHotkey},
         {"toggleRangePlaceHotkeyModifiers", settings.toggleRangePlaceHotkeyModifiers},
+        {"radialHotkey", settings.radialHotkey},
+        {"radialHotkeyModifiers", settings.radialHotkeyModifiers},
+        {"radialActions", settings.radialActions},
         {"toggleEasyPlaceMultiHotkey", settings.toggleEasyPlaceMultiHotkey},
         {"toggleEasyPlaceMultiHotkeyModifiers", settings.toggleEasyPlaceMultiHotkeyModifiers},
         {"placementMode", place::isValidPlacementMode(settings.placementMode)

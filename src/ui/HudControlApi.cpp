@@ -44,7 +44,8 @@ uint32_t __cdecl readHotkey(uint32_t id,HudControlHotkeyV1* out) {
             lholo::i18n::TextKey::HotkeyOpenPlaced, lholo::i18n::TextKey::HotkeyOpenFiles,
             lholo::i18n::TextKey::HotkeyOpenVerification, lholo::i18n::TextKey::HotkeyOpenMaterials,
             lholo::i18n::TextKey::HotkeyToggleEasyPlace, lholo::i18n::TextKey::HotkeyToggleRangePlace,
-            lholo::i18n::TextKey::HotkeyToggleEasyPlaceMulti
+            lholo::i18n::TextKey::HotkeyToggleEasyPlaceMulti,
+        lholo::i18n::TextKey::HotkeyRadial
         };
         static_assert(labels.size()==lholo::input::kHotkeyCount,
             "every persistent hotkey slot needs an HUD-control label");

@@ -316,18 +316,16 @@ ItemFind findItemSlot(Player& player, Block const& block, bool* protectedMatch =
     // backpack items ahead of the hotbar or changing manual placement order.
     bool const ordinary=placementState().placementMode()==PlacementMode::Easy;
     auto bestMatch=[&](int begin,int end,auto matches) -> ItemFind {
-        ItemFind best{-1,nullptr};
-        for(int slot=begin;slot<end;++slot) {
-            auto const& item=inventory.getItem(slot);
-            if(item.isNull() || !matches(item)) continue;
-            if (fast::locked(slot)) {
-                if (protectedMatch) *protectedMatch = true;
-                continue;
-            }
-            if(!ordinary) return {slot,&item};
-            if(!best.item || fast::preferStack(swapCount(item),swapCount(*best.item))) best={slot,&item};
-        }
-        return best;
+        int const best = fast::bestInTier(begin,end,-1,
+            [&](int i){return swapCount(inventory.getItem(i));},
+            [&](int i,int) {
+                auto const& item=inventory.getItem(i);
+                if (item.isNull() || !matches(item)) return false;
+                if (!fast::locked(i)) return true;
+                if (protectedMatch) *protectedMatch=true;
+                return false;
+            },ordinary);
+        return {best,best<0 ? nullptr : &inventory.getItem(best)};
     };
     // Sticky pistons must not accidentally match an ordinary piston through a
     // runtime combined-ID collision or a bad block->item conversion. Resolve
@@ -547,11 +545,8 @@ int chooseHotbarSwapTarget(Player& player, bool preferRecentFreeSlot) {
     auto& inventory = player.getInventory();
     // An empty selected slot avoids a second selected-slot round trip.
     auto const selected = player.getSelectedItemSlot();
-    if (selected >= 0 && selected < kHotbarSlots && !fast::locked(selected) && inventory.getItem(selected).isNull())
-        return selected;
-    for (int slot = 0; slot < kHotbarSlots; ++slot) {
-        if (!fast::locked(slot) && inventory.getItem(slot).isNull()) return slot;
-    }
+    int const empty=fast::emptySlot(selected,[&](int i){return inventory.getItem(i).isNull();});
+    if (empty>=0) return empty;
     if (!preferRecentFreeSlot) {
         // Preserve the established selected-slot route when it is safe.
         if(selected>=0 && selected<kHotbarSlots && !fast::locked(selected) && !isNonBuildingHotbarItem(inventory.getItem(selected)))return selected;
@@ -559,13 +554,19 @@ int chooseHotbarSwapTarget(Player& player, bool preferRecentFreeSlot) {
             if(!fast::locked(slot) && !isNonBuildingHotbarItem(inventory.getItem(slot)))return slot;
         return -1;
     }
+    auto const history=placementState().materialHistory();
+    auto const now=GetTickCount64();
     return fast::replacementSlot(selected,
         [&](int i){
             auto const& item = inventory.getItem(i);
             return !hasPlacementData(item) && !isNonBuildingHotbarItem(item);
         },
         [&](int i){return hotbarCopyCount(player,inventory.getItem(i))>=2;},
-        [&](int i){return placementState().hotbarSlotUsedAt(i);});
+        [&](int i){
+            auto const& item=inventory.getItem(i);
+            return std::tuple{placementState().placementMode()==PlacementMode::Easy
+                && history.recurring(item.getIdAux(),now), placementState().hotbarSlotUsedAt(i),swapCount(item)};
+        });
 }
 
 // As soon as a server-synchronized transfer is sent to a spare empty hotbar
@@ -816,7 +817,10 @@ PendingInventorySwap reconcilePendingInventorySwap(
     if (!observed && now < receipt->retryAt) {
         return PendingInventorySwap::Waiting;
     }
-    if(trustTargetAfterImage && observed) state.observeSwapDelay(*receipt,now);
+    if (trustTargetAfterImage) {
+        if (observed) state.observeSwapDelay(*receipt,now);
+        else state.observeSwapTimeout(*receipt,now);
+    }
     // Completed, or the bounded retry window expired. Clearing the receipt also
     // clears its scheduling floor, so neither outcome can delay a later swap.
     state.clearInventorySwap();
@@ -1190,6 +1194,9 @@ std::optional<ProjectionTarget> findProjectionTarget(
     std::optional<BlockPos> farCell;
     Block const* farBlock = nullptr;
     bool const farRay = farRayEnabled && !pickMode;
+    // A voxel occupied by a partial block need not intersect the crosshair.
+    // Only pass it when the engine positively hits a farther tile on this ray.
+    std::optional<float> liveHitDistance;
 
     for (int step = 0; step < 512; ++step) {
         double tEnter;
@@ -1223,6 +1230,26 @@ std::optional<ProjectionTarget> findProjectionTarget(
                     auto selected = selectPlacementTarget(region,cell,dir,ghost.block);
                     if (farRay) selected.rayAnchor = cell;
                     return selected;
+                }
+            }
+            if (!pickMode && !farRay && placementState().placementMode() == PlacementMode::Easy) {
+                auto const& live = region.getBlock(cell);
+                auto const& name = live.getTypeName();
+                if (live.getBlockType().isSlabBlock() || name.ends_with("_stairs")
+                    || name.ends_with("_fence") || name == "minecraft:fence" || name.ends_with("_wall")) {
+                    if (!liveHitDistance) {
+                        liveHitDistance = 0.f;
+                        auto const hit = player.traceRay(maxDist,true,true);
+                        if (hit.mType == HitResultType::Tile && !hit.mIsHitLiquid && !hit.mIndirectHit
+                            && hit.mBlock != cell) {
+                            float const dx=hit.mPos.x-origin.x, dy=hit.mPos.y-origin.y, dz=hit.mPos.z-origin.z;
+                            float const d=dx*dir.x+dy*dir.y+dz*dir.z;
+                            if (d>0 && d<=maxDist && std::abs(dx-d*dir.x)<.002f
+                                && std::abs(dy-d*dir.y)<.002f && std::abs(dz-d*dir.z)<.002f)
+                                liveHitDistance = d;
+                        }
+                    }
+                    if (*liveHitDistance > std::min({tMaxX,tMaxY,tMaxZ}) + .001) continue;
                 }
             }
             if (farRay) {
@@ -3022,7 +3049,7 @@ bool sameAimTarget(detail::AimSelectionState const& aim, ProjectionTarget const&
 }
 
 AimPrepare prepareOrdinaryAimSelection(LocalPlayer& player, ProjectionTarget const& target,
-                                       std::uint64_t now, PlacementContext const& context) {
+                                       std::uint64_t now, PlacementContext const& context, Vec3 const& rawView) {
     if (!target.block) return AimPrepare::NotReady;
     auto& state = placementState();
     auto aim = state.aimSelection();
@@ -3082,8 +3109,11 @@ AimPrepare prepareOrdinaryAimSelection(LocalPlayer& player, ProjectionTarget con
     // support before selecting the hand or starting a backpack exchange.
     auto const& name = target.block->getTypeName();
     bool const door = isTwoBlockDoor(*target.block);
+    bool const needsHand = detail::placementRotationSearch(name,door)
+        != detail::PlacementRotationSearch::None;
     if (found.slot != player.getSelectedItemSlot()
-        && (name.ends_with("_stairs") || name.ends_with("_trapdoor") || name=="minecraft:trapdoor" || door)) {
+        && (name.ends_with("_stairs") || name.ends_with("_trapdoor") || name=="minecraft:trapdoor"
+            || name=="minecraft:ladder" || door)) {
         auto& region = player.getDimensionBlockSource();
         bool supported = false;
         auto const* placing = stackBlock(*found.item);
@@ -3091,19 +3121,24 @@ AimPrepare prepareOrdinaryAimSelection(LocalPlayer& player, ProjectionTarget con
             auto const pos = neighborOf(target.cell,side);
             if (!region.getBlock(pos).isAir()
                 && detail::isValidPlacementSupport(region,pos,placing ? *placing : *target.block)) {
-                supported = true;
-                break;
+                forEachClickCandidate(target.cell, side, [&](Vec3 const& point) {
+                    if (isWithinPlacementReach(context,point)) supported = true;
+                });
+                if (supported) break;
             }
         }
         if (!supported) return stop(fast::Stop::Support);
         if (door && (serializedState(*target.block,"upper_block_bit")!="0"
-            || !region.getBlock(neighborOf(target.cell,1)).isAir())) return stop(fast::Stop::Prediction);
+            || !region.getBlock(neighborOf(target.cell,1)).isAir()
+            || !target.block->getBlockType().mayPlace(region,target.cell))) return stop(fast::Stop::Prediction);
     }
     // Some directional predictors inspect the actual hand. Only preflight
     // when a block-backed item can be predicted without selecting it first.
-    if (found.slot!=player.getSelectedItemSlot() && stackBlock(*found.item)
-        && detail::placementRotationSearch(target.block->getTypeName(),isTwoBlockDoor(*target.block))
-            ==detail::PlacementRotationSearch::None) {
+    // Leave directional hotbar changes to the reversible prediction step.
+    // Otherwise its originalSelectedSlot would already be the speculative slot.
+    if (needsHand && found.slot < kHotbarSlots && found.slot != player.getSelectedItemSlot())
+        return finish(AimPrepare::Ready);
+    if (found.slot!=player.getSelectedItemSlot() && stackBlock(*found.item) && !needsHand) {
         ProjectionTarget probe{};
         if(!resolveOrientedPlacement(player,player.getDimensionBlockSource(),context,
             target.cell,*target.block,found.item->getAuxValue(),stackBlock(*found.item),probe))
@@ -3158,11 +3193,27 @@ AimPrepare prepareOrdinaryAimSelection(LocalPlayer& player, ProjectionTarget con
                 return AimPrepare::TickConsumed;
             }
             state.noteHotbarSlotUsed(hotbarSlot, now);
-            auto const arrived = findItemSlot(player, *target.block);
-            if (arrived.slot != hotbarSlot) {
+            // Both slots were verified by the native transaction. Recheck
+            // only its actual destination here. Dispatch still re-reads the
+            // live inventory, selection and ghost after callback boundaries.
+            auto const& live=player.getInventory().getItem(hotbarSlot);
+            auto const want=block::makePlacementItem(*target.block);
+            if (live.isNull() || !matchesPlacementItem(live,*target.block,want,want)) {
                 detail::native_inventory_swap::failed = true;
                 return finish(AimPrepare::TickConsumed);
             }
+            if (hotbarSlot==selected) {
+                aim.selectedSlot=selected;
+                aim.selectedAux=live.getAuxValue();
+                aim.equipmentPending=true;
+            }
+            // A completed transfer is independent of the old crosshair.
+            // Keep the stack cached, without selecting it on a stale aim.
+            auto const eye=player.getEyePos(), view=player.getViewVector(1.f);
+            if (fast::locked(hotbarSlot) || eye.x!=context.eye.x || eye.y!=context.eye.y
+                || eye.z!=context.eye.z || view.x!=rawView.x || view.y!=rawView.y || view.z!=rawView.z)
+                return finish(AimPrepare::TickConsumed);
+            ItemFind const arrived{hotbarSlot,&live};
             auto const result = selectFoundHotbar(arrived);
             if (result != AimPrepare::Ready) { detail::native_inventory_swap::failed = true; return finish(AimPrepare::TickConsumed); }
             // The held stack changed even if the selected slot number did not.
@@ -3193,11 +3244,10 @@ AimPrepare prepareOrdinaryAimSelection(LocalPlayer& player, ProjectionTarget con
         armInventoryResume(player, target, recorded, /*ordinaryEasy=*/true);
         telemetry::count(telemetry::Event::SwapRequested);
         telemetry::count(telemetry::Event::AimPreselectSwap);
-        // An integrated/local server can apply the whole exchange before the
-        // sender returns. Continue only when BOTH slot after-images are
-        // already visible; a target-only echo still waits for the packet event
-        // or the next tick. The receipt's floor is cleared with that proof.
-        if (inventorySwapAfterImage(player, recorded, now, /*trustTargetAfterImage=*/false)
+        // A target echo may be delivered inside sendInventorySwap, before
+        // the ticket exists. Use the same exact proof as the packet callback
+        // without waiting for the source echo or another simulation tick.
+        if (inventorySwapAfterImage(player, recorded, now, /*trustTargetAfterImage=*/true)
             && exactResumeTarget(player, recorded, now)) {
             tSwapTraceSerial = recorded.serial;
             telemetry::swapPhases().mark(recorded.serial, telemetry::SwapPhase::Ready, now);
@@ -3497,7 +3547,7 @@ void tickEasyPlaceImpl(
     // It cannot select an unrelated stack or start another exchange here.
     if (resumeTicket && (!target || !sameResumeAim(*resumeTicket, *target))) {
         bool sameMaterial = false;
-        if (target && target->block && !pendingResume) {
+        if (target && target->block) {
             auto const found = findItemSlot(*player, *target->block);
             sameMaterial = found.item && found.slot == resumeTicket->targetSlot
                 && found.slot >= 0 && found.slot < kHotbarSlots
@@ -3559,7 +3609,7 @@ void tickEasyPlaceImpl(
     PlacementContext placementContext = makePlacementContext(origin, dir, pickRange);
     if (ordinaryEasyAim) {
         if (target) {
-            auto const prepared = prepareOrdinaryAimSelection(*player, *target, tickNow,placementContext);
+            auto const prepared = prepareOrdinaryAimSelection(*player, *target, tickNow,placementContext,rawDir);
             if (prepared == AimPrepare::Ready) {
                 auto aim = placementState().aimSelection();
                 if (!traceCandidate && tSwapTraceSerial) traceCandidate = aim.swapTrace;
@@ -4449,6 +4499,7 @@ void tickEasyPlaceImpl(
         connection ? region.getBlock(placement.cell).mNetworkId : plannedGhostId,
         chainProof && !connection, connection});
     placementState().noteHotbarSlotUsed(found.slot,now);
+    if (ordinaryEasy) placementState().recordMaterialUse(plannedItemIdAux,now);
     if (sentInTick==0) nativeBurst=nativeCandidate;
     burstSlot=found.slot;
     burstAux=plannedItemIdAux;

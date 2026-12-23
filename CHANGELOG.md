@@ -1,5 +1,16 @@
 # Changelog
 
+## v26.60.0-sync-v1-rc.11 (Windows x64 client candidate)
+
+- Add an optional eight-way radial menu with independent action bindings on the Hotkeys page. Hold to open and release to execute. Return to center or press Escape to cancel.
+- Check reachable supports before changing slots for stairs, trapdoors, ladders and doors. Restore the original hotbar selection if a directional prediction fails.
+- Allow ordinary Easy Place to aim through partial blocks when the game confirms a farther hit on the same ray.
+- Share stack ranking and hotbar placement between ordinary and fast Easy Place. Keep recurring materials available during alternating builds and follow fresh hits during a continuous press.
+- Resume a verified target-slot exchange immediately. Back off repeated unconfirmed requests up to 500 ms, then recover as confirmations arrive.
+- Fix repeated opening of the radial menu with Tab.
+- Speed up client-only material grabbing by ranking compatible source stacks and combining independent materials in one request. Continue on a verified game-thread response once the live counts and stack IDs match. Keep the tick fallback for deferred responses.
+- Preserve pending high-speed placement checks across inventory refreshes and limit retries to verified unspent attempts.
+
 ## v26.60.0-sync-v1-rc.10 (Windows x64 client candidate)
 
 - Count each double slab as two matching slabs. Include an existing half in progress and use the exposed face to complete the pair.

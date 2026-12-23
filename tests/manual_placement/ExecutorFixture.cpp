@@ -182,8 +182,16 @@ struct BlockSource {
 };
 struct Inventory { std::array<ItemStack,36> items{}; ItemStack const& getItem(int i) const { return items.at(i); } };
 enum class GameType { Survival, Creative };
+enum class HitResultType { Miss, Tile };
 class Player {
 public:
+    struct FixtureHit {
+        HitResultType mType{};
+        bool mIsHitLiquid{}, mIndirectHit{};
+        BlockPos mBlock{};
+        Vec3 mPos{};
+    } liveHit;
+    FixtureHit traceRay(float, bool, bool) const { return liveHit; }
     GameType gameType{GameType::Survival};
     GameType getPlayerGameType() const { return gameType; }
     Vec2 rotation{17,0};
@@ -466,7 +474,7 @@ bool useActualPlanner{};
 bool fixtureRealSupportForNative{};
 bool fixtureDependentSupport{};
 bool queueRotationOnPlan{};
-bool fixtureApplySwapSynchronously{};
+bool fixtureApplySwapSynchronously{},fixtureTargetEchoOnly{};
 bool fixtureThrowAfterUseSend{};
 Player* fixtureSwapPlayer{};
 struct PacketSender {
@@ -493,7 +501,8 @@ struct PacketSender {
             ++swaps;swapSent.push_back({actions,fixtureTime});
             if(fixtureApplySwapSynchronously && fixtureSwapPlayer)
                 for(auto const& action:actions)
-                    fixtureSwapPlayer->inventory.items.at(action.slot)=action.after;
+                    if (!fixtureTargetEchoOnly || action.slot==actions.back().slot)
+                        fixtureSwapPlayer->inventory.items.at(action.slot)=action.after;
             return;
         }
         auto const& tx=static_cast<ItemUseInventoryTransaction const&>(*packet.payload.tx);
@@ -711,6 +720,7 @@ bool recentlyPlaced(BlockPos const& cell,std::uint64_t now);
 #define findProjectionTarget findProjectionTargetActual
 #include "RaycastBody.inc"
 #undef findProjectionTarget
+template<class Stack> int swapCount(Stack const& stack);
 #include "SwapBody.inc"
 #include "EasyMultiZeroSwapMock.h"
 std::int64_t packBlockPos(BlockPos const& p);
@@ -809,7 +819,7 @@ void reset(Player& p) {
     placementState().resetWorldSession();placementState().setEasyPlaceMaxPerTick(1);
     p=Player{};p.mInventory.get()->owner=&p;
     fixtureSwapPlayer=&p;
-    fixtureApplySwapSynchronously=false;fixtureThrowAfterUseSend=false;
+    fixtureTargetEchoOnly=false;fixtureApplySwapSynchronously=false;fixtureThrowAfterUseSend=false;
     fixtureNativeSwapEnabled=false;fixtureNativeSwapReject=false;fixtureNativeSwapAmbiguous=false;
     fixtureNativeSwapAttempts=0;fixtureNativeSwapSlots.clear();fixtureDuringNativeSwap=nullptr;
     fixtureNativeSwapFault=0;fixtureNativeSwapReassignsNetId=true;
@@ -1277,6 +1287,13 @@ int main() {
     {
         reset(player);
         for(int i=0;i<9;++i)player.inventory.items[i]={i+1,0,64};
+        placementState().setPlacementMode(PlacementMode::Easy);
+        auto const now=GetTickCount64();
+        auto use=[&](int slot){placementState().recordMaterialUse(player.inventory.items[slot].getIdAux(),now);};
+        use(1);use(2);use(1);use(2);
+        check(chooseHotbarSwapTarget(player,true)==3,"retain alternating A/B over one-off C");
+        placementState().resetDimensionSession();
+        check(chooseHotbarSwapTarget(player,true)==1,"world reset forgets recurring materials");
         player.inventory.items[0].itemName="minecraft:firework_rocket";
         check(chooseHotbarSwapTarget(player,false)==1 && chooseHotbarSwapTarget(player,true)!=0,
             "full bar never evicts selected rocket in either exchange policy");
@@ -1612,6 +1629,25 @@ int main() {
     tickEasyPlaceImpl(player);fixtureTime=1050;tickEasyPlaceImpl(player);
     check(sent.size()==1&&!state.manualPlaceRequested(),"quick tap sends once after release");
 
+    {
+        reset(player);
+        placementState().setPlacementMode(PlacementMode::Easy);
+        player.eye={2.5f,67.5f,1.5f}; player.view={0,0,1};
+        projection::columnBlocks[{2,67,4}]=&stone;
+        projection::candidates={{2,67,4,&stone}};
+        player.region.cells[{2,67,2}].name="minecraft:oak_fence";
+        player.region.cells[{2,67,5}]=stone;
+        auto pick=[&]{return findProjectionTargetActual(player,player.eye,player.view,5);};
+        check(!pick(),"partial block stays opaque without native hit evidence");
+        player.liveHit={HitResultType::Tile,false,false,{2,67,5},{2.5f,67.5f,5.f}};
+        auto through=pick();
+        check(through && through->cell==BlockPos{2,67,4},"native hit through fence gap");
+        player.liveHit.mPos.x+=.2f;
+        check(!pick(),"off-axis hit cannot bypass fence");
+        player.liveHit.mPos.x=2.5f;
+        player.region.cells[{2,67,2}]=stone;
+        check(!pick(),"solid wall stays opaque");
+    }
     // The production raycaster (not the test's aimedSequence double) must
     // translate a top Y-layer crosshair hit into bottom->top column cells.
     // A solid support wall is present one block behind the hidden projection.
@@ -2491,13 +2527,11 @@ int main() {
         orientationProbe=true;fixtureObserverNeedsSelectedItem=true;
         useActualPlanner=true;
         tickEasyPlaceImpl(player);
-        // Round 8: ordinary Easy Place selects the aimed material before the
-        // orientation plan, so a failed plan leaves that material held instead
-        // of restoring the previous slot after a prediction-only probe. No
-        // placement or equipment announcement is made by the failed attempt.
-        check(player.selected==1 && fixtureSuppliesSelectCalls==1
+        // The predictor requires the real item. A rejected probe restores
+        // the original slot locally and announces neither selection.
+        check(player.selected==0 && fixtureSuppliesSelectCalls==2
             && fixtureWireOrder.empty() && detail::rotatedQueueCalls==0,
-            "failed observer prediction keeps the aimed material without equipment or placement");
+            "failed observer prediction restores the hand without equipment or placement");
     }
 
     // A one-item stack cannot be spent twice even if selected away and back

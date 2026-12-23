@@ -8,6 +8,7 @@
 #pragma once
 
 #include "place/PlacementModes.h"
+#include "place/HotbarPolicy.h"
 
 #include <atomic>
 #include <array>
@@ -240,6 +241,7 @@ public:
     [[nodiscard]] std::optional<InventorySwapReceipt> pendingInventorySwap() const;
     void clearInventorySwap();
     void observeSwapDelay(InventorySwapReceipt const& receipt,std::uint64_t now);
+    void observeSwapTimeout(InventorySwapReceipt const& receipt, std::uint64_t now);
     [[nodiscard]] std::uint64_t swapRetryWindow() const;
     void armInventoryResume(InventoryResumeTicket ticket);
     [[nodiscard]] std::optional<InventoryResumeTicket> inventoryResumeTicket() const;
@@ -255,6 +257,14 @@ public:
     // GetTickCount64 timestamps.
     static constexpr int kTrackedHotbarSlots = 9;
     [[nodiscard]] std::uint64_t hotbarSlotUsedAt(int slot) const;
+    void recordMaterialUse(int item, std::uint64_t now) {
+        std::lock_guard lock(mSessionCacheMutex);
+        mMaterialHistory.record(item,now);
+    }
+    fast::MaterialHistory materialHistory() const {
+        std::lock_guard lock(mSessionCacheMutex);
+        return mMaterialHistory;
+    }
     void noteHotbarSlotUsed(int slot, std::uint64_t time);
 
     // Round 8: ordinary-Easy aim pre-selection bookkeeping (see
@@ -337,6 +347,7 @@ private:
     bool mOrdinaryPlacementTickClaimed{};
     std::uint64_t mOrdinaryPlacementTick{};
     std::optional<InventorySwapReceipt> mPendingInventorySwap;
+    fast::MaterialHistory mMaterialHistory{};
     std::uint64_t mSwapWindowMs{200};
     std::optional<InventoryResumeTicket> mInventoryResume;
     std::uint64_t                        mInventorySwapSerial{};

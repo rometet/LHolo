@@ -1,6 +1,7 @@
 // LHolo - Fluent-style menu pages
 
 #include "ui/MenuPages.h"
+#include "ui/RadialMenu.h"
 #include "ui/HotkeyFormat.h"
 #include "ui/MaterialsPage.h"
 #include "ui/PresentationText.h"
@@ -1480,6 +1481,7 @@ void renderHotkeysPage(MenuModel& model, MenuActions const& actions, UiMetrics c
         ImGui::PopStyleVar();
         if(!model.directMenuRoutesReady)ImGui::TextWrapped("%s",i18n::tr(i18n::TextKey::HotkeyRouteUnavailable));
         ImGui::Separator();
+        radialEditor(model.radialActions);
         // Wheel-triggered and mouse-triggered gestures are not HotkeyId slots,
         // so their modifier chords are listed here with the key bindings. They
         // use the same model fields the controller persists; the feature pages
@@ -1498,7 +1500,7 @@ void renderHotkeysPage(MenuModel& model, MenuActions const& actions, UiMetrics c
             if(ImGui::Button(i18n::tr(i18n::TextKey::ButtonCancel)))ImGui::CloseCurrentPopup();
             if(ImGui::GetContentRegionAvail().x>ImGui::CalcTextSize(resetTitle).x+metrics.gap*4.f)ImGui::SameLine();
             if(ImGui::Button(resetTitle)&&actions.resetHotkeys){
-                actions.resetHotkeys();model.clientOnlyGrabModifiers=2;
+                actions.resetHotkeys();model.radialActions=input::defaultRadial;model.clientOnlyGrabModifiers=2;
                 model.projectionOffsetWheelEnabled=true;model.projectionOffsetModifiers=static_cast<int>(kHotkeyModifierAlt);
                 ImGui::CloseCurrentPopup();
             }

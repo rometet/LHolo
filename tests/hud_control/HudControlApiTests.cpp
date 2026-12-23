@@ -60,7 +60,8 @@ int main() {
         lholo::i18n::TextKey::HotkeyOpenPlaced, lholo::i18n::TextKey::HotkeyOpenFiles,
         lholo::i18n::TextKey::HotkeyOpenVerification, lholo::i18n::TextKey::HotkeyOpenMaterials,
         lholo::i18n::TextKey::HotkeyToggleEasyPlace, lholo::i18n::TextKey::HotkeyToggleRangePlace,
-        lholo::i18n::TextKey::HotkeyToggleEasyPlaceMulti
+        lholo::i18n::TextKey::HotkeyToggleEasyPlaceMulti,
+        lholo::i18n::TextKey::HotkeyRadial
     };
     for(unsigned id=0;id<lholo::input::kHotkeyCount;++id) {
         HudControlHotkeyV1 value{};value.size=sizeof(value);

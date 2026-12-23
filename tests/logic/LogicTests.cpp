@@ -1448,6 +1448,24 @@ void testComparisonSettings() {
     if (!owned[0]) return;
     std::filesystem::path const path{owned};
     lholo::settings::Settings settings;
+    using namespace lholo::input;
+    LHOLO_CHECK(radialSector(0,0,10)==-1 && radialSector(10,0,10)==-1);
+    for (int i=0;i<8;++i) {
+        float a=i*.7853981634f;
+        LHOLO_CHECK(radialSector(50*std::sin(a),-50*std::cos(a),10)==i);
+    }
+    settings.radialHotkey='G';
+    settings.radialHotkeyModifiers=2;
+    settings.radialActions={12,0,3,2,1,5,6,9};
+    lholo::settings::saveSettingsFile(path,settings);
+    lholo::settings::Settings roundTrip;
+    LHOLO_CHECK(lholo::settings::loadSettingsFile(path,roundTrip));
+    LHOLO_CHECK(roundTrip.radialActions==settings.radialActions && roundTrip.radialHotkey=='G'
+        && roundTrip.radialHotkeyModifiers==2);
+    { std::ofstream output(path); output << R"({"radialHotkey":null,"radialHotkeyModifiers":99,"radialActions":[-1,12,0,999,null,"x",false,8]})"; }
+    LHOLO_CHECK(lholo::settings::loadSettingsFile(path,roundTrip));
+    RadialLayout const repaired{1,12,0,4,5,6,7,8};
+    LHOLO_CHECK(roundTrip.radialActions==repaired && !roundTrip.radialHotkey && !roundTrip.radialHotkeyModifiers);
     auto const inf = std::numeric_limits<float>::infinity();
     for (float bad : {std::numeric_limits<float>::quiet_NaN(), inf, -inf}) {
         settings.comparisonStrength = bad;
@@ -1516,7 +1534,9 @@ void testBundledDefaultConfig() {
     std::string const original{
         std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>{}};
     auto const expected = nlohmann::json::parse(original);
-    LHOLO_CHECK(expected.is_object() && expected.size() == 96);
+    LHOLO_CHECK(expected.is_object() && expected.size() == 99);
+    LHOLO_CHECK(expected.at("radialHotkey")==0 && expected.at("radialHotkeyModifiers")==0);
+    LHOLO_CHECK(expected.at("radialActions")==lholo::input::defaultRadial);
     LHOLO_CHECK(expected.at("protectedSlots")==0 && expected.at("failureHud")==true);
     LHOLO_CHECK(expected.at("autoLayer")==false && expected.at("restoreHand")==false);
     LHOLO_CHECK(expected.at("fastRestriction")==0 && expected.at("fastRetain")==false);
@@ -2489,7 +2509,8 @@ void testStructureUiState() {
         {lholo::input::hotkeyIndex(lholo::input::HotkeyId::OpenMaterials), 0, 0},
         {toggleEasySlot, 0, 0},
         {toggleRangeSlot, 0, 0},
-        {toggleMultiSlot, 0, 0}
+        {toggleMultiSlot, 0, 0},
+        {lholo::input::hotkeyIndex(lholo::input::HotkeyId::Radial), 0, 0}
     }};
     for (auto const& expected : expectedDefaults) {
         LHOLO_CHECK(expected.slot < lholo::input::kHotkeyCount);

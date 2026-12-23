@@ -96,7 +96,6 @@ struct Session {
     // repeated presses and failed dispatches on the same game tick.
     static constexpr unsigned maxAttempts=16;
     unsigned attempts{};
-    U64 inventoryRevision{};
     std::optional<FirstClick> first;
     int hand{-1};
     int originalHand{-1};
@@ -115,6 +114,7 @@ struct Session {
         int slot;
         U64 revision,tick;
         bool unspent;
+        U64 fullRevision;
     };
     std::unordered_map<std::int64_t,Unconfirmed> uncertain;
     std::unordered_set<std::int64_t> retried;
@@ -130,8 +130,6 @@ struct Session {
             attemptLimit=slowTick && now>=slowTick && now-slowTick<4
                 ? 1u<<static_cast<unsigned>(now-slowTick) : maxAttempts;
         }
-        auto const revision=inventorySync.load();
-        if (inventoryRevision!=revision) { inventoryRevision=revision; uncertain.clear(); }
         if (gesture!=press) { press=gesture; first.reset(); uncertain.clear(); retried.clear(); hand=originalHand=-1; }
     }
 };

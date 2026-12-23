@@ -161,6 +161,14 @@
     LHOLO_TEXT_KEY("hotkey.toggleManualPlace", HotkeyToggleManualPlace, "")                              \
     LHOLO_TEXT_KEY("hotkey.toggleEasyPlace", HotkeyToggleEasyPlace, "")                                  \
     LHOLO_TEXT_KEY("hotkey.toggleRangePlace", HotkeyToggleRangePlace, "")                                \
+    LHOLO_TEXT_KEY("hotkey.radial", HotkeyRadial, "") \
+    LHOLO_TEXT_KEY("radial.hint", RadialHint, "") \
+    LHOLO_TEXT_KEY("radial.visibility", RadialVisibility, "") \
+    LHOLO_TEXT_KEY("radial.all", RadialAll, "") \
+    LHOLO_TEXT_KEY("radial.reset", RadialReset, "") \
+    LHOLO_TEXT_KEY("radial.none", RadialNone, "") \
+    LHOLO_TEXT_KEY("radial.next", RadialNext, "") \
+    LHOLO_TEXT_KEY("radial.prev", RadialPrev, "") \
     LHOLO_TEXT_KEY("hotkey.toggleEasyPlaceMulti", HotkeyToggleEasyPlaceMulti, "")                        \
     LHOLO_TEXT_KEY("key.notSet", KeyNotSet, "")                                                          \
     LHOLO_TEXT_KEY("key.unknown", KeyUnknown, "")                                                        \

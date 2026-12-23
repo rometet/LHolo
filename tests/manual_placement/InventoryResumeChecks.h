@@ -170,6 +170,21 @@ inline void runInventoryResumeChecks(Player& player) {
     check(!state.pendingInventorySwap(),
         "synchronous continuation clears the receipt immediately");
 
+    // Target echo during send, before the notification can see a ticket.
+    reset(player);
+    state.setEnabled(true);
+    fixtureApplySwapSynchronously=fixtureTargetEchoOnly=true;
+    player.inventory.items[12]={1,0,64};
+    aimed=ProjectionTarget{{7,0,0},{7,0,0},1,&stone,{7.5f,.25f,.5f}};
+    planOutcomes[7]=true;
+    fixtureTime=8100;
+    tickEasyPlaceImpl(player);
+    check(sent.size()==1 && sent.front().time==8100 && !state.pendingInventorySwap()
+        && !player.inventory.items[12].isNull(),"exact target echo resumes before source echo");
+    applySwapActions(player,true,false);
+    notifySlot(player,12,8110);
+    check(sent.size()==1 && swapSent.size()==1,"later source packet cannot replay an early target");
+
     // Coalesced fallback path: the event validated on a foreign thread stores
     // exactly one request; the next tick performs the same validated dispatch.
     reset(player);
@@ -204,6 +219,17 @@ inline void runInventoryResumeChecks(Player& player) {
     check(sent.empty() && state.pendingInventorySwap().has_value()
             && state.nextSwapAt() == 10200,
         "an unapplied packet neither places nor releases the 200 ms retry floor");
+    for (int delay : {300,450,500,500}) {
+        fixtureTime=state.nextSwapAt();
+        tickEasyPlaceImpl(player);
+        check(state.swapRetryWindow()==static_cast<unsigned>(delay)
+            && state.nextSwapAt()==fixtureTime+delay && sent.empty(),
+            "unconfirmed retries back off but stay bounded");
+    }
+    applySwapActions(player,true,true);
+    notifySlot(player,0,fixtureTime+30);
+    check(sent.size()==1 && !state.nextSwapAt() && state.swapRetryWindow()<500,
+        "proof bypasses backoff immediately and starts recovery");
 
     // Exercise the actual public notification boundary. Neither foreign-thread
     // nor reentrant callbacks may look up the client before coalescing. Duplicate

@@ -40,6 +40,7 @@ enum class HotkeyId : std::uint8_t {
     // published slots so every prior HotkeyId value and HUD-control slot keeps
     // its meaning. Pressing it selects EasyMulti, or returns to ordinary Easy.
     ToggleEasyPlaceMulti,
+    Radial,
     Count
 };
 

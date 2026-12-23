@@ -7,7 +7,7 @@ namespace lholo::tests {
 template<class Check> void runDirectMenuChecks(Check check) {
     using namespace input;
     check(static_cast<std::size_t>(HotkeyId::OpenPlaced)==12);
-    check(kHotkeyCount==19 && kDirectMenuHotkeyCount==4);
+    check(kHotkeyCount==20 && kDirectMenuHotkeyCount==4);
     check(static_cast<std::size_t>(HotkeyId::ToggleManualPlacement)==11);
     check(static_cast<std::size_t>(HotkeyId::ToggleEasyPlace)==16);
     check(static_cast<std::size_t>(HotkeyId::ToggleRangePlace)==17);
@@ -59,6 +59,25 @@ template<class Check> void runDirectMenuChecks(Check check) {
     for(auto const index : {std::size_t{16},std::size_t{17}}) {
         check(state.hotkey(index).key==0);check(state.hotkey(index).modifiers==0);
     }
+    // Tab emits WM_CHAR after the wheel opens. The full menu is closed,
+    // so no MenuController frame will reset the transient text-input guard.
+    constexpr auto wheel = hotkeyIndex(HotkeyId::Radial);
+    constexpr unsigned tab = 0x09;
+    state.setHotkey(wheel,tab,0);
+    for (unsigned press=0; press<4; ++press) {
+        check(directMenuInputAllowed({true,false,false,true,
+            state.uiInteractionBlocked(),state.nativeTextInputBlocked()}));
+        check(state.tryPressHotkey(wheel));
+        state.setUiInteractionBlocked(true);
+        check(!state.uiInteractionBlocked());
+        check(state.releaseHotkeysForKey(tab,1000+press*50));
+    }
+    state.clearHotkey(wheel);
+    state.setGuiVisible(true);
+    state.setUiInteractionBlocked(true);
+    check(state.uiInteractionBlocked());
+    state.setGuiVisible(false);
+    check(!state.uiInteractionBlocked());
     auto const guiBefore=state.hotkey(0);
     state.bindCapturedHotkey(12,guiBefore.key,guiBefore.modifiers);
     check(state.hotkey(0).key==guiBefore.key);

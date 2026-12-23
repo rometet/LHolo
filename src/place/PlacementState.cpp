@@ -315,6 +315,15 @@ void PlacementState::observeSwapDelay(InventorySwapReceipt const& receipt,std::u
     auto const sample=std::min<std::uint64_t>(now-receipt.issuedAt,450)+50;
     mSwapWindowMs=std::max<std::uint64_t>(200,std::max(sample,(3*mSwapWindowMs+sample)/4));
 }
+void PlacementState::observeSwapTimeout(InventorySwapReceipt const& receipt,std::uint64_t now) {
+    std::lock_guard lock(mSessionCacheMutex);
+    if (!mPendingInventorySwap || receipt.serial!=mPendingInventorySwap->serial
+        || now<receipt.retryAt || receipt.retryAt<=receipt.issuedAt) return;
+    // Repeated timeouts otherwise keep the initial 200 ms window forever:
+    // a late confirmation can arrive after its receipt was superseded.
+    // Only the next unconfirmed exchange backs off. Proof always wins.
+    mSwapWindowMs=std::min<std::uint64_t>(500,mSwapWindowMs+mSwapWindowMs/2);
+}
 std::uint64_t PlacementState::swapRetryWindow() const {
     std::lock_guard lock(mSessionCacheMutex);
     return mSwapWindowMs;
@@ -560,6 +569,7 @@ void PlacementState::resetDimensionSession() {
         mObservedPlacementTick=0;
         mOrdinaryPlacementTickClaimed = false;
         mOrdinaryPlacementTick = 0;
+        mMaterialHistory = {};
         mSwapWindowMs = 200;
         mPendingInventorySwap.reset();
         mInventoryResume.reset();

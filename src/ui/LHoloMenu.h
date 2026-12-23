@@ -1,5 +1,6 @@
 // LHolo - Fluent-style menu
 #pragma once
+#include "input/RadialMenu.h"
 
 #include "i18n/Translator.h"
 #include "ui/FluentTheme.h"
@@ -127,6 +128,7 @@ struct MenuModel {
     std::uint64_t placementModesRevision{};
     bool experimentalConsent{};
     bool clientOnlyGrabEnabled{};
+    input::RadialLayout radialActions = input::defaultRadial;
     int clientOnlyGrabModifiers{2};
     std::vector<std::string> manualPlacementAllowedItems;
     int placementRadius{4};

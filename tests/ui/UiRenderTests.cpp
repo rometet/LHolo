@@ -1,4 +1,5 @@
 #include "ui/LHoloMenu.h"
+#include "ui/RadialMenu.h"
 #include "ui/MenuPages.h"
 #include "ui/MenuRoutePresentation.h"
 #include "ui/ProjectionEditModelBinding.h"
@@ -1206,6 +1207,14 @@ void testFeatureHotkeyControls() {
     io.ConfigFlags|=ImGuiConfigFlags_NavEnableKeyboard;io.Fonts->AddFontDefault();io.Fonts->Build();
     lholo::i18n::setLanguageByCode("en_US");
 
+    for (int selected=-1;selected<8;++selected) {
+        auto layout = lholo::input::defaultRadial;
+        layout[0] = 0;
+        ImGui::NewFrame();
+        drawRadial(layout,selected);
+        ImGui::Render();
+        check(ImGui::GetDrawData()->TotalVtxCount > 0, "radial overlay draws without menu window");
+    }
     auto& state=StructureUiState::getInstance();
     state.resetHotkeys();state.resetHotkeyState();state.setGuiVisible(false);
     state.setProjectionOffsetWheelEnabled(true);
@@ -1225,7 +1234,8 @@ void testFeatureHotkeyControls() {
         lholo::i18n::TextKey::HotkeyOpenPlaced,lholo::i18n::TextKey::HotkeyOpenFiles,
         lholo::i18n::TextKey::HotkeyOpenVerification,lholo::i18n::TextKey::HotkeyOpenMaterials,
         lholo::i18n::TextKey::HotkeyToggleEasyPlace,lholo::i18n::TextKey::HotkeyToggleRangePlace,
-        lholo::i18n::TextKey::HotkeyToggleEasyPlaceMulti};
+        lholo::i18n::TextKey::HotkeyToggleEasyPlaceMulti,
+        lholo::i18n::TextKey::HotkeyRadial};
     check(labels.size()==lholo::input::kHotkeyCount,"every hotkey slot has a label");
 
     MenuModel model;

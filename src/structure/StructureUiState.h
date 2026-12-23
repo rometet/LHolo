@@ -5,6 +5,8 @@
 // concrete operations; atomics, mutexes and mutable containers never escape.
 
 #pragma once
+#include "input/RadialMenu.h"
+#include <mutex>
 
 #include "i18n/Message.h"
 #include "structure/MaterialList.h"
@@ -86,6 +88,17 @@ struct PendingHotkeyActions {
 class StructureUiState {
 public:
     static StructureUiState& getInstance();
+
+    input::RadialLayout radialLayout() const {
+        std::lock_guard lock(mRadialMutex);
+        return mRadialLayout;
+    }
+    bool setRadialLayout(input::RadialLayout const& layout) {
+        std::lock_guard lock(mRadialMutex);
+        if (layout == mRadialLayout) return false;
+        mRadialLayout = layout;
+        return true;
+    }
 
     StructureUiState(StructureUiState const&)            = delete;
     StructureUiState(StructureUiState&&)                 = delete;
@@ -238,6 +251,8 @@ public:
     void resetWorldSession();
 
 private:
+    mutable std::mutex mRadialMutex;
+    input::RadialLayout mRadialLayout = input::defaultRadial;
     StructureUiState();
 
     struct HotkeyStorage {

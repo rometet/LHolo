@@ -91,7 +91,7 @@ struct BatchReceipt {
     std::optional<ItemStackNetId> approvedNetId;
 };
 struct SilentSession {
-    enum class Phase {Idle, Armed, Open, Ready, Waiting, AwaitingInventory, Closing};
+    enum class Phase {Idle, Armed, Open, Ready, Waiting, ApplyingResponse, AwaitingInventory, Closing};
     Phase phase{Phase::Idle};
     std::uint64_t begun{},lastSent{};
     ContainerID containerId{ContainerID::None};
@@ -102,9 +102,14 @@ struct SilentSession {
     std::optional<ItemStackRequestId> requestId;
     std::vector<BatchReceipt> batch;
     int successfulRequests{};
+    DWORD ownerThread{};
+    std::uint64_t ownerRuntime{};
+    int ownerDimension{};
 };
 std::mutex mutex;
 SilentSession sess;
+thread_local bool advancingGrab{};
+void advanceGrab(LocalPlayer& player, std::optional<ItemStackRequestId> response = std::nullopt);
 
 // A name is not stack identity: distinguish aux, block variants, custom data,
 // enchantments and container contents using Bedrock's own descriptor encoding.
@@ -392,6 +397,7 @@ LL_TYPE_INSTANCE_HOOK(SilentResponseHook,ll::memory::HookPriority::Normal,
     ClientNetworkHandler,&ClientNetworkHandler::$handle,void,
     NetworkIdentifier const& source,ItemStackResponsePacket const& packet) {
     app::hook_lifecycle::DetourGuard guard;
+    std::optional<ItemStackRequestId> acceptedId;
     if(guard && installed.load(std::memory_order_acquire)) {
         std::lock_guard lock(mutex);
         if(sess.phase==SilentSession::Phase::Waiting && sess.requestId) {
@@ -454,14 +460,43 @@ LL_TYPE_INSTANCE_HOOK(SilentResponseHook,ll::memory::HookPriority::Normal,
                     }
                     sess.successfulRequests+=static_cast<int>(sess.batch.size());
                 }
+                if(accepted)acceptedId=sess.requestId;
                 sess.phase=accepted
-                    ? SilentSession::Phase::AwaitingInventory
+                    ? SilentSession::Phase::ApplyingResponse
                     : SilentSession::Phase::Closing;
                 break;
             }
         }
     }
+    // Finish vanilla packet processing before inspecting the live inventory.
+    // Never retain a player pointer across packets or send under the session lock.
     origin(source,packet);
+    if(!acceptedId || !installed.load(std::memory_order_acquire))return;
+    app::invokeNativeCallback([&] {
+        std::uint64_t runtime{};
+        int dimension{};
+        {
+            std::lock_guard lock(mutex);
+            if(sess.phase!=SilentSession::Phase::ApplyingResponse || !sess.requestId
+                || sess.requestId->mRawId!=acceptedId->mRawId)return;
+            sess.phase=SilentSession::Phase::AwaitingInventory;
+            bool const verified=!sess.batch.empty() && std::all_of(sess.batch.begin(),sess.batch.end(),
+                [](BatchReceipt const& move) {
+                    return move.approvedNetId && move.approvedNetId->mRawId>0
+                        && grabReceiptCountMatches(move.beforeCount,move.amount,move.approvedAmount);
+                });
+            if(!canContinueGrab(sess.ownerThread,GetCurrentThreadId(),advancingGrab,verified))return;
+            runtime=sess.ownerRuntime;
+            dimension=sess.ownerDimension;
+        }
+        auto client=ll::service::getClientInstance();
+        auto* player=client ? client->getLocalPlayer() : nullptr;
+        if(!player || static_cast<std::uint64_t>(player->getRuntimeID())!=runtime
+            || static_cast<int>(player->getDimensionId())!=dimension)return;
+        advanceGrab(*player,acceptedId);
+    }, [](char const* err) noexcept {
+        app::reportNativeCallbackFailure("client-only material response",err);
+    });
 }
 LL_TYPE_INSTANCE_HOOK(SilentUseHook,ll::memory::HookPriority::High,
     GameMode,&GameMode::$useItemOn,InteractionResult,
@@ -595,6 +630,9 @@ bool submitBatch(LocalPlayer& player) {
                     ? ItemStackNetIdVariant{} : inventory.getItem(plan[i].destinationSlot).mNetIdVariant.get()
             });
         for(auto const& move:sess.batch)destinationIds.push_back(move.beforeNetId);
+        sess.ownerThread=GetCurrentThreadId();
+        sess.ownerRuntime=static_cast<std::uint64_t>(player.getRuntimeID());
+        sess.ownerDimension=static_cast<int>(player.getDimensionId());
         sess.phase=SilentSession::Phase::Waiting;
         sess.lastSent=GetTickCount64();
     }
@@ -639,15 +677,20 @@ bool submitBatch(LocalPlayer& player) {
     log("SENT_BATCH_REQUEST",static_cast<int>(plan.size()));
     return true;
 }
-LL_TYPE_INSTANCE_HOOK(SilentTickHook,ll::memory::HookPriority::Low,
-    LocalPlayer,&LocalPlayer::$tickWorld,void,Tick const& tick) {
-    app::hook_lifecycle::DetourGuard guard;
-    origin(tick);
-    if(!guard || !installed.load(std::memory_order_acquire))return;
+// Tick and response paths share the same verification and single-flight
+// state machine. Synchronous responses during send are resumed next tick.
+void advanceGrab(LocalPlayer& player, std::optional<ItemStackRequestId> response) {
+    if(advancingGrab)return;
+    struct Scope {
+        Scope(){advancingGrab=true;}
+        ~Scope(){advancingGrab=false;}
+    } scope;
     auto now=GetTickCount64();
     SilentSession::Phase phase;std::uint64_t start=0,last=0;
     {
         std::lock_guard lock(mutex);
+        if(response && (sess.phase!=SilentSession::Phase::AwaitingInventory
+            || !sess.requestId || sess.requestId->mRawId!=response->mRawId))return;
         phase=sess.phase;start=sess.begun;last=sess.lastSent;
     }
     if(phase!=SilentSession::Phase::Idle && now-start>kMaxSessionMs) {
@@ -655,19 +698,26 @@ LL_TYPE_INSTANCE_HOOK(SilentTickHook,ll::memory::HookPriority::Low,
         return;
     }
     if(phase==SilentSession::Phase::Ready) {
-        app::invokeNativeCallback([&]{submitBatch(*this);},
+        app::invokeNativeCallback([&]{submitBatch(player);},
             [](char const* err) noexcept {
                 app::reportNativeCallbackFailure("client-only material transfer",err);
             });
     } else if(phase==SilentSession::Phase::AwaitingInventory) {
         app::invokeNativeCallback([&] {
             std::vector<BatchReceipt> moves;
+            std::optional<ItemStackRequestId> current;
             {
                 std::lock_guard lock(mutex);
-                if(sess.phase!=SilentSession::Phase::AwaitingInventory)return;
+                if(sess.phase!=SilentSession::Phase::AwaitingInventory || !sess.requestId)return;
+                if(sess.ownerRuntime!=static_cast<std::uint64_t>(player.getRuntimeID())
+                    || sess.ownerDimension!=static_cast<int>(player.getDimensionId())) {
+                    sess.phase=SilentSession::Phase::Closing;
+                    return;
+                }
+                current=sess.requestId;
                 moves=sess.batch;
             }
-            auto& inventory=this->getInventory();
+            auto& inventory=player.getInventory();
             bool complete=true;
             bool conflicted=false;
             int present=0;
@@ -734,7 +784,8 @@ LL_TYPE_INSTANCE_HOOK(SilentTickHook,ll::memory::HookPriority::Low,
                     if(received.isNull() || received.getAuxValue()!=itemEntry.mAuxValue
                         || received.getTypeName()!=move.itemId) {
                         conflicted=true;break;
-                    }                    received.mNetIdVariant->mVariant=*move.approvedNetId;
+                    }
+                    received.mNetIdVariant->mVariant=*move.approvedNetId;
                     inventory.setItem(move.destinationSlot,received);
                     ++present;
                 } else complete=false;
@@ -744,19 +795,33 @@ LL_TYPE_INSTANCE_HOOK(SilentTickHook,ll::memory::HookPriority::Low,
                 closeSession();
                 return;
             }
+            // Do not allocate an empty slot based on a merge that has not
+            // actually reached the inventory. Re-read after setItem callbacks.
+            if(complete)for(auto const& move:moves) {
+                auto const& live=inventory.getItem(move.destinationSlot);
+                if(live.isNull() || live.getTypeName()!=move.itemId
+                    || static_cast<int>(live.mCount)!=move.beforeCount+move.amount
+                    || !positiveGrabNetId(live.mNetIdVariant.get())
+                    || (move.approvedNetId && std::get<ItemStackNetId>(
+                        live.mNetIdVariant->mVariant.get()).mRawId!=move.approvedNetId->mRawId)) {
+                    complete=false;
+                    break;
+                }
+            }
             if(complete && present==static_cast<int>(moves.size())) {
                 {
                     std::lock_guard lock(mutex);
-                    if(sess.phase!=SilentSession::Phase::AwaitingInventory)return;
+                    if(sess.phase!=SilentSession::Phase::AwaitingInventory || !sess.requestId
+                        || sess.requestId->mRawId!=current->mRawId)return;
                     sess.phase=SilentSession::Phase::Ready;
                     sess.requestId.reset();
                     sess.batch.clear();
                 }
-                log("BATCH_INVENTORY_CONFIRMED",present);
+                log("BATCH_INVENTORY_CONFIRMED",present,response ? 1 : 0);
                 requestMaterialHudAvailabilityRefresh();
                 // The acknowledged inventory is now the next batch's baseline.
                 // No artificial 50ms delay; remain on the game tick thread.
-                if(!submitBatch(*this)) {
+                if(!submitBatch(player)) {
                     bool closing=false;
                     {std::lock_guard lock(mutex);closing=sess.phase==SilentSession::Phase::Closing;}
                     if(closing)closeSession();
@@ -776,6 +841,13 @@ LL_TYPE_INSTANCE_HOOK(SilentTickHook,ll::memory::HookPriority::Low,
         || (phase==SilentSession::Phase::Waiting && now-last>kRequestTimeout)) {
         closeSession();
     }
+}
+LL_TYPE_INSTANCE_HOOK(SilentTickHook,ll::memory::HookPriority::Low,
+    LocalPlayer,&LocalPlayer::$tickWorld,void,Tick const& tick) {
+    app::hook_lifecycle::DetourGuard guard;
+    origin(tick);
+    if(!guard || !installed.load(std::memory_order_acquire))return;
+    advanceGrab(*this);
 }
 }
 bool clientOnlyGrabEnabled() noexcept { return enabled(); }

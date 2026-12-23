@@ -78,6 +78,12 @@ inline bool grabReceiptCountMatches(int before,int amount,int approved) noexcept
     return before>=0 && before<=255 && amount>0 && amount<=255-before
         && approved==before+amount;
 }
+// A packet handler may only advance work owned by this simulation thread.
+// Reentrant or incomplete responses stay on the normal tick path.
+inline bool canContinueGrab(unsigned ownerThread,unsigned currentThread,
+    bool busy,bool allReceiptsVerified) noexcept {
+    return ownerThread!=0 && ownerThread==currentThread && !busy && allReceiptsVerified;
+}
 inline std::vector<GrabBatchMove> planGrabBatchWithMerges(
     MaterialGrabBudget remaining,
     std::vector<GrabBatchSource> const& sources,
@@ -88,35 +94,43 @@ inline std::vector<GrabBatchMove> planGrabBatchWithMerges(
     maxActions=std::min<std::size_t>(maxActions,36);
     bool usedSource[108]{};
     bool usedDestination[36]{};
-    // Fill compatible occupied slots before allocating any empty slot.
-    // A split remainder may be used only in a later acknowledged batch.
-    std::map<std::string,bool> partialNewStack;
+    // Reserve only the material being merged. Other items can use empty
+    // destinations in this request, but no source or destination is reused.
+    std::map<std::string,bool> deferNewStack;
     for(bool merge : {true,false}) {
-        // Wait for the authoritative receipt before spending a source twice or
-        // allocating another stack while an existing one can still be filled.
-        if(!merge && !result.empty())return result;
         for(auto const& dest:destinations) {
             if(result.size()>=maxActions) return result;
             if(dest.slot<0 || dest.slot>=36 || usedDestination[dest.slot]
                 || dest.count<0 || dest.capacity<=dest.count || dest.capacity>255
                 || (dest.count>0)!=merge)continue;
+            GrabBatchSource const* best=nullptr;
+            int amount=0, room=0;
             for(auto const& source:sources) {
                 if(source.slot<0 || source.slot>=108 || usedSource[source.slot]
-                    || source.amount<=0 || source.itemId.empty())continue;
+                    || source.amount<=0 || source.itemId.empty()
+                    || source.maxStack<=0 || source.maxStack>255)continue;
+                // Keep the original material order when inventory space is
+                // limited. Rank only sources of the same requested material.
+                if(best && source.itemId!=best->itemId)continue;
+                if(!merge && deferNewStack.contains(source.itemId))continue;
                 if(merge && std::find(dest.compatibleSources.begin(),
                     dest.compatibleSources.end(),source.slot)==dest.compatibleSources.end())continue;
-                if(source.maxStack<=0 || source.maxStack>255)continue;
-                int const room=std::min(dest.capacity,source.maxStack)-dest.count;
-                const int amount=grabAmountForSlot(remaining,source.itemId,source.amount,room);
-                if(!merge && amount<room && partialNewStack.contains(source.itemId))continue;
-                if(amount<=0)continue;
-                if(!merge && amount<room)partialNewStack[source.itemId]=true;
-                usedSource[source.slot]=true;
-                usedDestination[dest.slot]=true;
-                result.push_back({source.slot,dest.slot,amount,source.itemId,dest.count});
-                remaining.at(source.itemId)-=static_cast<std::uint64_t>(amount);
-                break;
+                int const capacity=std::min(dest.capacity,source.maxStack)-dest.count;
+                int const take=grabAmountForSlot(remaining,source.itemId,source.amount,capacity);
+                // Prefer the largest useful move. On ties consume a whole
+                // source to avoid depending on an updated remainder NetId.
+                if(!take || take<amount)continue;
+                if(best && take==amount && (best->amount==amount || source.amount!=take))continue;
+                best=&source;
+                amount=take;
+                room=capacity;
             }
+            if(!best)continue;
+            if(merge || amount<room)deferNewStack[best->itemId]=true;
+            usedSource[best->slot]=true;
+            usedDestination[dest.slot]=true;
+            result.push_back({best->slot,dest.slot,amount,best->itemId,dest.count});
+            remaining.at(best->itemId)-=static_cast<std::uint64_t>(amount);
         }
     }
     return result;

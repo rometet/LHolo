@@ -5,6 +5,7 @@
 #include "i18n/LanguageStore.h"
 #include <imgui_internal.h>
 #include <atomic>
+#include <array>
 #include <cstdio>
 #include <fstream>
 #include <thread>
@@ -24,7 +25,51 @@ std::vector<MaterialRequirement> fixture() {
         {"水",{},"minecraft:water",{},8,64,"liquid:water|item="}};
 }
 std::string read(std::filesystem::path const& path) {std::ifstream stream(path,std::ios::binary);return {std::istreambuf_iterator<char>(stream),{}};}
+// Replay acknowledged batches with split sources and changing hand counts.
+// Every round rebuilds the destination list exactly as a fresh inventory read.
+void testGrabPacking() {
+    for(int cap : {1,16,64}) for(int initial : {0,1,cap-1}) {
+        for(int need=1;need<=2*cap+1;++need) {
+            std::vector<GrabBatchSource> sources;
+            for(int amount : {1,cap/2,cap,1,cap,cap/4}) {
+                if(amount) sources.push_back({int(sources.size()),"a",amount,cap});
+            }
+            std::array<int,5> counts{initial};
+            int remaining=need;
+            for(int round=0;remaining && round<20;++round) {
+                std::vector<GrabBatchDestination> slots;
+                for(int i=0;i<5;++i) {
+                    GrabBatchDestination dest{i,counts[i],counts[i] ? cap : 64,{}};
+                    if(counts[i])for(auto const& source:sources)dest.compatibleSources.push_back(source.slot);
+                    slots.push_back(dest);
+                }
+                auto plan=planGrabBatchWithMerges({{"a",static_cast<std::uint64_t>(remaining)}},sources,slots);
+                check(!plan.empty(),"batch makes progress while space and sources remain");
+                bool usedSrc[6]{}, usedDest[5]{};
+                for(auto const& move:plan) {
+                    auto& source=sources.at(move.sourceSlot);
+                    auto& count=counts.at(move.destinationSlot);
+                    check(!usedSrc[move.sourceSlot] && !usedDest[move.destinationSlot],
+                        "each confirmed action owns distinct slots");
+                    usedSrc[move.sourceSlot]=usedDest[move.destinationSlot]=true;
+                    check(move.beforeCount==count && move.amount>0 && move.amount<=remaining
+                        && move.amount<=source.amount && count+move.amount<=cap,"bounded exact transfer");
+                    source.amount-=move.amount;
+                    count+=move.amount;
+                    remaining-=move.amount;
+                }
+            }
+            check(remaining==0,"all requested items transferred");
+            int total=initial+need;
+            for(int count:counts) {
+                check(count==std::min(cap,total),"all earlier stacks full before new stack");
+                total-=count;
+            }
+        }
+    }
+}
 void testMaterialGrabRules() {
+    testGrabPacking();
     auto req=fixture();
     req.push_back({"double stone",{},"minecraft:stone_stairs","minecraft:stone",32,64,"extra"});
     auto budget=computeGrabBudget(req,{{"minecraft:stone",100},{"item_a",12},{"item_b",64}},true);
@@ -93,7 +138,25 @@ void testMaterialGrabRules() {
         && merge[0].beforeCount==60 && merge[1].destinationSlot==2 && merge[1].amount==4,
         "merge phase completes before allocating empty slots");
     auto partialBatch=planGrabBatchWithMerges({{"a",64}},{{0,"a",16},{1,"a",16},{2,"a",32}},{{0,0,64,{}},{1,0,64,{}},{2,0,64,{}}});
-    check(partialBatch.size()==1 && partialBatch[0].amount==16,"one partial new stack before next confirmed merge");
+    check(partialBatch.size()==1 && partialBatch[0].amount==32 && partialBatch[0].sourceSlot==2,"one partial new stack before next confirmed merge");
+    auto mixed=planGrabBatchWithMerges({{"a",80},{"b",64},{"c",16}},
+        {{0,"a",64},{1,"a",4},{2,"b",1},{3,"b",64},{4,"c",16,16}},
+        {{0,0,64,{}},{1,60,64,{0,1}},{2,0,64,{}},{3,0,64,{}}});
+    check(mixed.size()==3 && mixed[0].sourceSlot==1 && mixed[0].destinationSlot==1
+        && mixed[0].beforeCount==60 && mixed[0].amount==4
+        && mixed[1].sourceSlot==3 && mixed[1].amount==64 && mixed[1].destinationSlot==0
+        && mixed[2].sourceSlot==4 && mixed[2].destinationSlot==2,
+        "merge A before allocating B and C, never allocate a second A before receipt");
+    auto restricted=planGrabBatchWithMerges({{"a",60}},{{0,"a",64},{1,"a",3},{2,"a",32}},
+        {{0,20,64,{1,2}},{1,0,64,{}}});
+    check(restricted.size()==1 && restricted[0].sourceSlot==2 && restricted[0].amount==32,
+        "larger incompatible stack cannot displace a compatible merge");
+    auto priority=planGrabBatch({{"a",4},{"b",64}},{{0,"a",2},{1,"b",64},{2,"a",4}},{0});
+    check(priority.size()==1 && priority[0].sourceSlot==2 && priority[0].amount==4,
+        "ranking preserves material priority on a nearly full bar");
+    check(canContinueGrab(11,11,false,true) && !canContinueGrab(0,0,false,true)
+        && !canContinueGrab(11,12,false,true) && !canContinueGrab(11,11,true,true)
+        && !canContinueGrab(11,11,false,false),"only verified same-thread nonrecursive receipt may continue");
     check(grabUserDataEquivalent({},std::string(10,'\0'))
         && !grabUserDataEquivalent({},std::string(10,'x'))
         && !grabUserDataEquivalent({},std::string(2,'\0')),

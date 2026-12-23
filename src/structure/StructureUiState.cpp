@@ -46,6 +46,7 @@ constexpr DefaultHotkey kDefaultHotkeyList[]{
     {0,       0},                                          // ToggleEasyPlace (appended)
     {0,       0},                                          // ToggleRangePlace  (appended)
     {0,       0},                                          // ToggleEasyPlaceMulti (appended)
+    {0,       0},                                          // Radial
 };
 // A missing row is a compile error instead of a silent value-initialized zero
 // that could put a default binding on the wrong slot.
@@ -156,8 +157,10 @@ void StructureUiState::discardMenuRoute(input::MenuRouteIntent const& intent) {
 }
 void StructureUiState::setUiInteractionBlocked(bool blocked) {
     std::lock_guard lock(mMenuRouteMutex);
-    mUiInteractionBlocked.store(blocked, std::memory_order_release);
-    if(blocked)cancelMenuRoutesLocked();
+    // Only the full menu owns ImGui widgets. The radial overlay also captures
+    // input, but it never runs MenuController to clear WM_CHAR (e.g. Tab).
+    if (blocked && guiVisible()) cancelMenuRoutesLocked();
+    mUiInteractionBlocked.store(blocked && guiVisible(), std::memory_order_release);
 }
 bool StructureUiState::uiInteractionBlocked() const {
     return mUiInteractionBlocked.load(std::memory_order_acquire);

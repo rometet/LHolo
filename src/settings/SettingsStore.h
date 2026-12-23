@@ -5,6 +5,7 @@
 // plain Settings value; applying values to runtime state stays in the caller.
 
 #pragma once
+#include "input/RadialMenu.h"
 
 #include "input/HotkeyTypes.h"
 #include "ui/HudLayout.h"
@@ -83,6 +84,9 @@ struct Settings {
     int toggleRangePlaceHotkey{0};
     int toggleRangePlaceHotkeyModifiers{0};
     // Dedicated explicit high-speed variant key. Missing in older files => 0.
+    int radialHotkey{};
+    int radialHotkeyModifiers{};
+    input::RadialLayout radialActions = input::defaultRadial;
     int toggleEasyPlaceMultiHotkey{0};
     int toggleEasyPlaceMultiHotkeyModifiers{0};
     std::array<int, input::kDirectMenuHotkeyCount> directMenuHotkeys{};

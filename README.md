@@ -1,6 +1,6 @@
 # LHolo
 
-> **v26.60.0-sync-v1-rc.10** は Minecraft Bedrock 1.26.60.05 / LeviLamina Client 26.60.8 / Windows x64 向けのクライアント版リリース候補です。[変更点・実機確認項目](RELEASE_CANDIDATE.md)
+> **v26.60.0-sync-v1-rc.11** は Minecraft Bedrock 1.26.60.05 / LeviLamina Client 26.60.8 / Windows x64 向けのクライアント版リリース候補です。[変更点・実機確認項目](RELEASE_CANDIDATE.md)
 
 **Minecraft Bedrock Edition 向けの設計図投影・建築支援 Mod**
 

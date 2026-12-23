@@ -41,6 +41,13 @@ inline void runEasyMultiZeroSwapChecks(Player& player) {
     check(fixtureNativeSwapAttempts==1&&swaps==0&&!detail::native_inventory_swap::failed,
         "ordinary Easy invokes the native exchange without a conventional swap");
     setup(1);state.setPlacementMode(PlacementMode::Easy);player.inventory.items[0]={};
+    player.inventory.items[0]={2,0,4};
+    fixtureDuringNativeSwap=[&]{player.view={0,0,1};};
+    tickEasyPlaceImpl(player);
+    check(player.selected==0 && fixtureNativeSwapAttempts==1 && !detail::native_inventory_swap::failed
+        && player.inventory.items[1].key==1 && nativeSent.empty() && sent.empty(),
+        "a moving view keeps the verified transfer but does not switch to the old target");
+    setup(1);state.setPlacementMode(PlacementMode::Easy);player.inventory.items[0]={};
     fixtureDuringNativeSwap=[&]{state.resetWorldSession();};
     tickEasyPlaceImpl(player);
     check(nativeSent.empty()&&sent.empty()&&detail::native_inventory_swap::failed,

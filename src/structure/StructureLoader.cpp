@@ -75,6 +75,7 @@
 
 #include "ll/api/mod/NativeMod.h"
 #include "imgui.h"
+#include "ui/RadialMenu.h"
 
 namespace lholo::structure {
 namespace {
@@ -92,6 +93,22 @@ constexpr std::size_t kToggleRangePlaceHotkeyIndex
     = input::hotkeyIndex(input::HotkeyId::ToggleRangePlace);
 constexpr std::size_t kToggleEasyPlaceMultiHotkeyIndex
     = input::hotkeyIndex(input::HotkeyId::ToggleEasyPlaceMulti);
+
+constexpr auto kRadialSlot = input::hotkeyIndex(input::HotkeyId::Radial);
+std::atomic_uint radialKey{};
+std::atomic<HWND> radialWindow{};
+std::atomic_uint64_t radialEpoch{};
+std::atomic<input::RadialAction> pendingRadial{};
+LayerDisplayMode previousLayerMode = LayerDisplayMode::UpToCurrent;
+
+int radialSelection(HWND window) {
+    POINT p{};
+    RECT bounds{};
+    if (!window || GetForegroundWindow() != window || !GetCursorPos(&p)
+        || !ScreenToClient(window, &p) || !GetClientRect(window, &bounds) || !PtInRect(&bounds, p)) return -1;
+    return input::radialSector(p.x - bounds.right*.5f, p.y - bounds.bottom*.5f,
+        input::radialDeadZone(bounds.right,bounds.bottom));
+}
 
 constexpr float kActionHintVerticalScreenRatio = 0.80f;
 // Background alpha shared by the projection HUD, the material HUD and the
@@ -536,6 +553,7 @@ void requestMaterialList() {
 }
 
 void requestOpenGui() {
+    if (radialKey.exchange(0)) return;
     auto const opening = uiState().toggleGuiVisible();
     if (opening) {
         uiState().setOpeningInputBlockFrames(3);
@@ -547,7 +565,7 @@ void requestOpenGui() {
     }
 }
 
-bool isGuiVisible() { return uiState().guiVisible(); }
+bool isGuiVisible() { return radialKey.load() || uiState().guiVisible(); }
 
 bool isHotkeyCaptureActive() {
     return uiState().capturingHotkey().has_value();
@@ -633,6 +651,7 @@ bool handleGuiHotkeyKeyDown(unsigned int virtualKey, bool allowDirectRoutes,std:
     if (modifierKey) return false;
 
     auto const modifiers = currentHotkeyModifiers();
+    if (radialKey.load()) return virtualKey == radialKey.load();
     auto const guiHotkey = uiState().inputHotkey(kGuiHotkeyIndex);
     if (guiHotkey.key != 0 && virtualKey == guiHotkey.key
         && modifiers == guiHotkey.modifiers) {
@@ -650,6 +669,25 @@ bool handleGuiHotkeyKeyDown(unsigned int virtualKey, bool allowDirectRoutes,std:
         allowDirectRoutes,false,isGuiVisible(),gameInput,
         uiState().uiInteractionBlocked(),uiState().nativeTextInputBlocked()};
     if(input::directMenuInputAllowed(directContext) && virtualKey!=VK_F11) {
+        auto const binding = uiState().inputHotkey(kRadialSlot);
+        if (!isGuiVisible() && gameInput && binding.key && binding.key == virtualKey
+            && binding.modifiers == modifiers && !uiState().firstHotkeyConflict(kRadialSlot)
+            && now >= uiState().ignoreHotkeyUntil()) {
+            auto window = reinterpret_cast<HWND>(gameWindow);
+            RECT bounds{};
+            if (!window || GetForegroundWindow() != window || !GetClientRect(window, &bounds)) return false;
+            if (!uiState().tryPressHotkey(kRadialSlot)) return true;
+            POINT center{bounds.right/2, bounds.bottom/2};
+            ClipCursor(nullptr);
+            if (!ClientToScreen(window, &center) || !SetCursorPos(center.x,center.y)) {
+                uiState().releaseHotkey(kRadialSlot);
+                return false;
+            }
+            radialEpoch = view->worldEpoch;
+            radialWindow = window;
+            radialKey = virtualKey;
+            return true;
+        }
         for(std::size_t index=input::kDirectMenuHotkeyFirst;
             index<input::kDirectMenuHotkeyFirst+input::kDirectMenuHotkeyCount;++index) {
             auto const hotkey=uiState().inputHotkey(index);
@@ -770,7 +808,35 @@ bool handleGuiHotkeyKeyUp(unsigned int virtualKey) {
         return false;
     }
 
-    return uiState().releaseHotkeysForKey(virtualKey, GetTickCount64());
+    bool const handled = uiState().releaseHotkeysForKey(virtualKey, GetTickCount64());
+    if (!virtualKey || radialKey.load() != virtualKey || !radialKey.exchange(0)) return handled;
+    auto const window = radialWindow.load();
+    auto const sector = radialSelection(window);
+    auto const view = capture::getClientViewSnapshot();
+    auto const now = GetTickCount64();
+    if (sector < 0 || !view || view->worldEpoch != radialEpoch.load() || !view->gameplayInputEnabled
+        || now < view->sampledAtMillis || now-view->sampledAtMillis > 250 || overlay::companion::isVisible()
+        || isGuiVisible() || uiState().nativeTextInputBlocked() || uiState().uiInteractionBlocked()) return true;
+    using A = input::RadialAction;
+    using R = input::MenuRoute;
+    auto const action = static_cast<A>(uiState().radialLayout()[sector]);
+    auto open = [&](R route) { requestMenuRoute(route, true, reinterpret_cast<std::uintptr_t>(window)); };
+    switch (action) {
+    case A::Materials: open(R::Materials); break;
+    case A::Verification: open(R::Verification); break;
+    case A::Files: open(R::Files); break;
+    case A::Placed: open(R::Placed); break;
+    case A::Next: uiState().queueLayerDelta(1); break;
+    case A::Previous: uiState().queueLayerDelta(-1); break;
+    case A::Easy: uiState().queueToggleEasyPlace(); break;
+    case A::Fast: uiState().queueToggleEasyPlaceMulti(); break;
+    case A::Manual: uiState().queueToggleManualPlacement(); break;
+    case A::Range: uiState().queueToggleRangePlace(); break;
+    case A::Visibility:
+    case A::AllLayers: pendingRadial = action; break;
+    default: break;
+    }
+    return true;
 }
 
 bool handleProjectionOffsetWheel(short wheelDelta) {
@@ -792,6 +858,7 @@ bool handleProjectionOffsetWheel(short wheelDelta) {
 }
 
 void resetHotkeyState() {
+    radialKey = 0;
     uiState().resetHotkeyState();
 }
 
@@ -852,6 +919,15 @@ void processPendingActions() {
     auto const layerActionEnabled = pending.layerDelta != 0
         && session.transform().layerDisplayMode != LayerDisplayMode::All;
     bool changed = pending.offsetX != 0 || pending.offsetY != 0 || pending.offsetZ != 0 || layerActionEnabled;
+    auto const radial = pendingRadial.exchange(input::RadialAction::None);
+    if (session.hasLoaded() && radial == input::RadialAction::Visibility)
+        changed = session.setVisible(!session.visible()) || changed;
+    if (session.hasLoaded() && radial == input::RadialAction::AllLayers) {
+        auto const mode = session.transform().layerDisplayMode;
+        if (mode != LayerDisplayMode::All) previousLayerMode = mode;
+        changed = session.setLayerDisplayMode(mode == LayerDisplayMode::All
+            ? previousLayerMode : LayerDisplayMode::All) || changed;
+    }
     session.adjustOffsets(pending.offsetX, pending.offsetY, pending.offsetZ);
     if (layerActionEnabled) session.adjustDisplayLayer(pending.layerDelta);
     if (advanceCompletedLayer(session,changed || pending.loadProjection || pending.closeProjection)) changed=true;
@@ -1405,7 +1481,11 @@ void renderMaterialHud() {
 }
 
 void renderGui() {
-    lholo::ui::renderStructureMenu();
+    if (radialKey.load()) {
+        ui::drawRadial(uiState().radialLayout(), radialSelection(radialWindow.load()));
+        return;
+    }
+    if (uiState().guiVisible()) lholo::ui::renderStructureMenu();
 }
 
 void loadSettings() {
@@ -1537,6 +1617,10 @@ void loadSettings() {
             std::clamp(settings.toggleRangePlaceHotkeyModifiers, 0, 7)
         );
         uiState().setHotkey(
+            kRadialSlot, std::clamp(settings.radialHotkey, 0, 255),
+            std::clamp(settings.radialHotkeyModifiers, 0, 7));
+        uiState().setRadialLayout(settings.radialActions);
+        uiState().setHotkey(
             kToggleEasyPlaceMultiHotkeyIndex,
             std::clamp(settings.toggleEasyPlaceMultiHotkey, 0, 255),
             std::clamp(settings.toggleEasyPlaceMultiHotkeyModifiers, 0, 7)
@@ -1653,6 +1737,10 @@ void saveSettings() {
         settings.toggleEasyPlaceHotkeyModifiers = toggleEasyHotkey.modifiers;
         settings.toggleRangePlaceHotkey = toggleRangeHotkey.key;
         settings.toggleRangePlaceHotkeyModifiers = toggleRangeHotkey.modifiers;
+        auto const radial = uiState().hotkey(kRadialSlot);
+        settings.radialHotkey = radial.key;
+        settings.radialHotkeyModifiers = radial.modifiers;
+        settings.radialActions = uiState().radialLayout();
         settings.toggleEasyPlaceMultiHotkey = toggleEasyMultiHotkey.key;
         settings.toggleEasyPlaceMultiHotkeyModifiers = toggleEasyMultiHotkey.modifiers;
         settings.placementMode = static_cast<int>(place::desiredPlacementMode());
@@ -1840,6 +1928,9 @@ void clearProjectionSession(i18n::Message status) {
 } // namespace
 
 void resetWorldSession() {
+    radialKey = 0;
+    pendingRadial = input::RadialAction::None;
+    previousLayerMode = LayerDisplayMode::UpToCurrent;
     gRegionSourceCache.reset();
     clearProjectionSession(i18n::Message{i18n::TextKey::StatusWorldExited});
     // A world edit plan and its journal belong to the world that produced them.

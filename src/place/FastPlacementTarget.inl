@@ -31,7 +31,7 @@ bool exposedHalf(Block const& slab, unsigned face, float y) {
 
 std::optional<FastTarget> fastPick(LocalPlayer& p, Vec3 eye,float reach,
     fast::Stop& reason, HitResult const* initial,std::optional<fast::FirstClick> const& first,
-    bool allowLiveHit=false) {
+    bool allowLiveHit=false, bool followHeldAim=false) {
     using fast::Stop;
     reason=Stop::Hit;
     auto& region=p.getDimensionBlockSource();
@@ -40,9 +40,12 @@ std::optional<FastTarget> fastPick(LocalPlayer& p, Vec3 eye,float reach,
     if (initial) {
         // Cached hits can survive a correction, movement or an earlier callback.
         if (hit.mType!=HitResultType::Tile || hit.mIsHitLiquid || hit.mIndirectHit
-            || initial->mIsHitLiquid || initial->mIndirectHit
-            || hit.mBlock!=initial->mBlock || hit.mFacing!=initial->mFacing) return {};
-        rebuildHit=!(std::abs(hit.mPos.x-initial->mPos.x)<.002f
+            || initial->mIsHitLiquid || initial->mIndirectHit) return {};
+        // Only the initial pick of an established hold may follow a new
+        // face. After selection, a changed target invalidates the whole plan.
+        bool const moved=hit.mBlock!=initial->mBlock || hit.mFacing!=initial->mFacing;
+        if (moved && !followHeldAim) return {};
+        rebuildHit=moved || !(std::abs(hit.mPos.x-initial->mPos.x)<.002f
               && std::abs(hit.mPos.y-initial->mPos.y)<.002f
               && std::abs(hit.mPos.z-initial->mPos.z)<.002f);
         // A moving cursor can change slab half. Predict and dispatch from
